@@ -4,6 +4,11 @@
 //! Safe Rust facade over `cpp/renku_shell_bridge.cpp`.
 
 use crate::anchor::DesktopLayout;
+use crate::devices::{
+    BluetoothDeviceInfo, WifiNetwork, merge_and_sort_wifi_networks, sort_bluetooth_devices,
+};
+#[cfg(target_os = "haiku")]
+use crate::devices::BtConnState;
 #[cfg(target_os = "haiku")]
 use crate::notifications::{NotificationItem, NotificationKind};
 use crate::notifications::NotificationSnapshot;
@@ -97,6 +102,23 @@ mod sys {
         user_data: *mut c_void,
     );
 
+    pub type RenkuWifiCallback = unsafe extern "C" fn(
+        ssid: *const c_char,
+        bssid: *const c_char,
+        signal: u8,
+        encrypted: u8,
+        connected: u8,
+        user_data: *mut c_void,
+    );
+
+    pub type RenkuBtCallback = unsafe extern "C" fn(
+        name: *const c_char,
+        address: *const c_char,
+        major_class: u8,
+        conn_state: u8,
+        user_data: *mut c_void,
+    );
+
     unsafe extern "C" {
         pub fn renku_shell_query_notifications(
             out_dnd: *mut u8,
@@ -127,6 +149,20 @@ mod sys {
         ) -> i32;
         pub fn renku_shell_install_tray(addon_path: *const c_char) -> i32;
         pub fn renku_shell_remove_tray() -> i32;
+        pub fn renku_shell_list_wifi_networks(
+            do_scan: u8,
+            cb: Option<RenkuWifiCallback>,
+            user_data: *mut c_void,
+        ) -> i32;
+        pub fn renku_shell_join_wifi_network(ssid: *const c_char) -> i32;
+        pub fn renku_shell_leave_wifi_network(ssid: *const c_char) -> i32;
+        pub fn renku_shell_set_bluetooth_enabled(enabled: u8) -> i32;
+        pub fn renku_shell_list_bluetooth_devices(
+            do_scan: u8,
+            cb: Option<RenkuBtCallback>,
+            user_data: *mut c_void,
+        ) -> i32;
+        pub fn renku_shell_bluetooth_connect(address: *const c_char, connect: u8) -> i32;
     }
 
     pub unsafe fn c_buf_to_string(buf: &[c_char]) -> String {
@@ -418,6 +454,156 @@ pub fn media_control(action: MediaAction) -> bool {
     #[cfg(not(target_os = "haiku"))]
     {
         let _ = action;
+        false
+    }
+}
+
+/// Lists deduplicated, signal-sorted Wi-Fi networks on the primary wireless
+/// interface (`do_scan = true` runs an active scan first).
+pub fn list_wifi_networks(do_scan: bool) -> Vec<WifiNetwork> {
+    #[cfg(target_os = "haiku")]
+    {
+        use std::os::raw::{c_char, c_void};
+
+        let mut raw = Vec::new();
+        unsafe extern "C" fn collect_wifi(
+            ssid: *const c_char,
+            bssid: *const c_char,
+            signal: u8,
+            encrypted: u8,
+            connected: u8,
+            user_data: *mut c_void,
+        ) {
+            if user_data.is_null() {
+                return;
+            }
+            let out = unsafe { &mut *(user_data as *mut Vec<WifiNetwork>) };
+            out.push(WifiNetwork {
+                ssid: unsafe { sys::c_ptr_to_string(ssid) },
+                bssid: unsafe { sys::c_ptr_to_string(bssid) },
+                signal,
+                encrypted: encrypted != 0,
+                connected: connected != 0,
+            });
+        }
+
+        unsafe {
+            sys::renku_shell_list_wifi_networks(
+                u8::from(do_scan),
+                Some(collect_wifi),
+                (&mut raw as *mut Vec<WifiNetwork>).cast::<c_void>(),
+            );
+        }
+        merge_and_sort_wifi_networks(raw)
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = do_scan;
+        merge_and_sort_wifi_networks(Vec::new())
+    }
+}
+
+pub fn join_wifi_network(ssid: &str) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        let Some(cs) = sys::to_cstring(ssid) else {
+            return false;
+        };
+        unsafe { sys::renku_shell_join_wifi_network(cs.as_ptr()) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = ssid;
+        false
+    }
+}
+
+pub fn leave_wifi_network(ssid: &str) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        let Some(cs) = sys::to_cstring(ssid) else {
+            return false;
+        };
+        unsafe { sys::renku_shell_leave_wifi_network(cs.as_ptr()) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = ssid;
+        false
+    }
+}
+
+pub fn set_bluetooth_enabled(enabled: bool) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_set_bluetooth_enabled(u8::from(enabled)) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = enabled;
+        false
+    }
+}
+
+/// Lists known / paired Bluetooth devices, optionally running a 5-second HCI
+/// inquiry scan when `do_scan` is true.
+pub fn list_bluetooth_devices(do_scan: bool) -> Vec<BluetoothDeviceInfo> {
+    #[cfg(target_os = "haiku")]
+    {
+        use std::os::raw::{c_char, c_void};
+
+        let mut raw = Vec::new();
+        unsafe extern "C" fn collect_bt(
+            name: *const c_char,
+            address: *const c_char,
+            major_class: u8,
+            conn_state: u8,
+            user_data: *mut c_void,
+        ) {
+            if user_data.is_null() {
+                return;
+            }
+            let out = unsafe { &mut *(user_data as *mut Vec<BluetoothDeviceInfo>) };
+            let state = match conn_state {
+                0 => BtConnState::Connected,
+                1 => BtConnState::Connecting,
+                _ => BtConnState::Disconnected,
+            };
+            out.push(BluetoothDeviceInfo {
+                name: unsafe { sys::c_ptr_to_string(name) },
+                address: unsafe { sys::c_ptr_to_string(address) },
+                major_class,
+                state,
+            });
+        }
+
+        unsafe {
+            sys::renku_shell_list_bluetooth_devices(
+                u8::from(do_scan),
+                Some(collect_bt),
+                (&mut raw as *mut Vec<BluetoothDeviceInfo>).cast::<c_void>(),
+            );
+        }
+        sort_bluetooth_devices(raw)
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = do_scan;
+        sort_bluetooth_devices(Vec::new())
+    }
+}
+
+pub fn bluetooth_connect(address: &str, connect: bool) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        let Some(ca) = sys::to_cstring(address) else {
+            return false;
+        };
+        unsafe { sys::renku_shell_bluetooth_connect(ca.as_ptr(), u8::from(connect)) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (address, connect);
         false
     }
 }

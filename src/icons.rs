@@ -32,6 +32,10 @@ pub enum ShellIcon {
     MusicNote,
     VideoReel,
     Bell,
+    ChevronRight,
+    ChevronLeft,
+    Lock,
+    Check,
 }
 
 const ICON_CACHE_TAG: u32 = 0x5253_4943; // "RSIC"
@@ -79,6 +83,10 @@ pub fn draw_icon_canvas(icon: ShellIcon, size_px: u32, fg: u32, bg: u32) -> AaCa
         ShellIcon::MusicNote => draw_music_note(&mut c, s, fg),
         ShellIcon::VideoReel => draw_video_reel(&mut c, s, fg),
         ShellIcon::Bell => draw_bell(&mut c, s, fg),
+        ShellIcon::ChevronRight => draw_chevron(&mut c, s, fg, true),
+        ShellIcon::ChevronLeft => draw_chevron(&mut c, s, fg, false),
+        ShellIcon::Lock => draw_lock(&mut c, s, fg),
+        ShellIcon::Check => draw_check(&mut c, s, fg),
     }
 
     c
@@ -406,6 +414,47 @@ fn draw_bell(c: &mut AaCanvas, s: f32, fg: u32) {
     c.fill_circle(cx, s * 0.81, (s * 0.085).max(1.5), fg);
 }
 
+fn draw_chevron(c: &mut AaCanvas, s: f32, fg: u32, right: bool) {
+    let stroke = (s * 0.125).max(1.6);
+    let (x_back, x_tip) = if right {
+        (s * 0.34, s * 0.68)
+    } else {
+        (s * 0.66, s * 0.32)
+    };
+    c.stroke_line(x_back, s * 0.22, x_tip, s * 0.50, stroke, fg);
+    c.stroke_line(x_tip, s * 0.50, x_back, s * 0.78, stroke, fg);
+}
+
+fn draw_lock(c: &mut AaCanvas, s: f32, fg: u32) {
+    let stroke = (s * 0.105).max(1.4);
+    let cx = s * 0.50;
+    // Shackle arch
+    stroke_arc(
+        c,
+        ArcSpec {
+            cx,
+            cy: s * 0.38,
+            radius: s * 0.17,
+            start_rad: -PI,
+            end_rad: 0.0,
+            width: stroke,
+            color: fg,
+            segments: 10,
+        },
+    );
+    // Shackle legs
+    c.stroke_line(cx - s * 0.17, s * 0.38, cx - s * 0.17, s * 0.50, stroke, fg);
+    c.stroke_line(cx + s * 0.17, s * 0.38, cx + s * 0.17, s * 0.50, stroke, fg);
+    // Padlock body
+    fill_rect(c, s * 0.22, s * 0.48, s * 0.78, s * 0.84, fg);
+}
+
+fn draw_check(c: &mut AaCanvas, s: f32, fg: u32) {
+    let stroke = (s * 0.135).max(1.7);
+    c.stroke_line(s * 0.20, s * 0.53, s * 0.41, s * 0.75, stroke, fg);
+    c.stroke_line(s * 0.41, s * 0.75, s * 0.82, s * 0.28, stroke, fg);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,6 +493,10 @@ mod tests {
             ShellIcon::MusicNote,
             ShellIcon::VideoReel,
             ShellIcon::Bell,
+            ShellIcon::ChevronRight,
+            ShellIcon::ChevronLeft,
+            ShellIcon::Lock,
+            ShellIcon::Check,
         ];
         for icon in icons {
             let canvas = draw_icon_canvas(icon, 20, 0xffffff, 0x336698);

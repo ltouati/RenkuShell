@@ -167,12 +167,9 @@ impl SystemStatus {
 
     /// Discrete `0..=3` signal-strength level for the Wi-Fi icon arcs.
     pub fn wifi_signal_bars(&self) -> u8 {
-        match self.wifi_signal_percent() {
-            Some(0) | None => 0,
-            Some(1..=33) => 1,
-            Some(34..=66) => 2,
-            Some(_) => 3,
-        }
+        self.wifi_signal_percent()
+            .map(crate::devices::wifi_signal_bars_for)
+            .unwrap_or(0)
     }
 
     /// Human-friendly audio output subtitle that hides raw device paths.

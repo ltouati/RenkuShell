@@ -53,3 +53,20 @@ September	Shell		9月
 October	Shell		10月
 November	Shell		11月
 December	Shell		12月
+Scan	Shell		スキャン
+Scanning…	Shell		スキャン中…
+Connecting…	Shell		接続中…
+Other Networks	Shell		その他のネットワーク
+Disconnect	Shell		接続解除
+Network Settings	Shell		ネットワーク設定
+Bluetooth Settings	Shell		Bluetooth 設定
+Bluetooth is Off	Shell		Bluetooth はオフです
+Turn On Bluetooth	Shell		Bluetooth をオンにする
+No Networks Found	Shell		ネットワークが見つかりません
+No Devices Found	Shell		デバイスが見つかりません
+Computer	Shell		コンピュータ
+Phone	Shell		電話
+Audio	Shell		オーディオ
+Input Device	Shell		入力デバイス
+Bluetooth Device	Shell		Bluetooth デバイス
+Back	Shell		戻る

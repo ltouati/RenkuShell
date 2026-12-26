@@ -17,6 +17,7 @@ fn main() {
             .include(&inc)
             .include(&inc_os)
             .include(format!("{}/app", inc_os))
+            .include(format!("{}/bluetooth", inc_os))
             .include(format!("{}/device", inc_os))
             .include(format!("{}/drivers", inc_os))
             .include(format!("{}/interface", inc_os))
@@ -30,6 +31,7 @@ fn main() {
             .flag("-Wextra")
             .compile("renku_shell_bridge");
         println!("cargo:rustc-link-lib=be");
+        println!("cargo:rustc-link-lib=bluetooth");
         println!("cargo:rustc-link-lib=bnetapi");
         println!("cargo:rustc-link-lib=media");
         println!("cargo:rustc-link-lib=network");

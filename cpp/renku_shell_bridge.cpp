@@ -31,12 +31,20 @@
 #include <NetworkInterface.h>
 #include <NetworkRoster.h>
 #include <Notification.h>
+#include <OS.h>
 #include <ParameterWeb.h>
 #include <Path.h>
 #include <Roster.h>
 #include <Screen.h>
 #include <String.h>
 #include <SupportDefs.h>
+
+#include <bluetooth/DeviceClass.h>
+#include <bluetooth/DiscoveryAgent.h>
+#include <bluetooth/DiscoveryListener.h>
+#include <bluetooth/LocalDevice.h>
+#include <bluetooth/RemoteDevice.h>
+#include <bluetooth/bdaddrUtils.h>
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -53,13 +61,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <new>
+#include <string>
 #include <vector>
 
 namespace {
 
 static const char* kNotificationServerSig = "application/x-vnd.Haiku-notification_server";
-static const char* kBluetoothServerSig = "application/x-vnd.Be-BTSV";
+static const char* kBluetoothServerSig = "application/x-vnd.Haiku-bluetooth_server";
 static const char* kMediaPlayerSig = "application/x-vnd.Haiku-MediaPlayer";
 static const char* kTrayItemName = "RenkuShellTray";
 
@@ -334,6 +344,111 @@ find_media_player_window(BMessenger& player, int32* outIndex,
 	}
 	return true;
 }
+
+static bool
+find_primary_wireless_device(char* outName, size_t cap)
+{
+	if (outName == nullptr || cap == 0)
+		return false;
+	outName[0] = '\0';
+
+	BNetworkRoster& roster = BNetworkRoster::Default();
+	BNetworkInterface iface;
+	uint32 cookie = 0;
+	while (roster.GetNextInterface(&cookie, iface) == B_OK) {
+		if ((iface.Flags() & IFF_LOOPBACK) != 0)
+			continue;
+		const char* name = iface.Name();
+		if (name == nullptr || name[0] == '\0')
+			continue;
+		BNetworkDevice dev(name);
+		if (dev.IsWireless()) {
+			copy_str(outName, cap, name);
+			return true;
+		}
+	}
+	return false;
+}
+
+static std::mutex gBtLocalMutex;
+static Bluetooth::LocalDevice* gBtLocalDevice = nullptr;
+
+static Bluetooth::LocalDevice*
+acquire_bt_local_device(void)
+{
+	std::lock_guard<std::mutex> guard(gBtLocalMutex);
+	if (be_roster == nullptr || !be_roster->IsRunning(kBluetoothServerSig)) {
+		gBtLocalDevice = nullptr;
+		return nullptr;
+	}
+	if (gBtLocalDevice == nullptr) {
+		if (Bluetooth::LocalDevice::GetLocalDeviceCount() > 0)
+			gBtLocalDevice = Bluetooth::LocalDevice::GetLocalDevice();
+	}
+	return gBtLocalDevice;
+}
+
+struct BtDiscoveredItem {
+	std::string name;
+	std::string addr;
+	uint8_t majorClass = 0;
+};
+
+class ShellBtDiscoveryListener : public Bluetooth::DiscoveryListener {
+public:
+	explicit ShellBtDiscoveryListener(sem_id sem)
+		:
+		Bluetooth::DiscoveryListener(),
+		fSem(sem)
+	{
+	}
+
+	virtual ~ShellBtDiscoveryListener()
+	{
+		for (Bluetooth::RemoteDevice* rd : fOwned)
+			delete rd;
+		fOwned.clear();
+	}
+
+	void DeviceDiscovered(Bluetooth::RemoteDevice* btDevice,
+		Bluetooth::DeviceClass cod) override
+	{
+		if (btDevice == nullptr)
+			return;
+		std::lock_guard<std::mutex> guard(fMutex);
+		fOwned.push_back(btDevice);
+		BString addr = Bluetooth::bdaddrUtils::ToString(
+			btDevice->GetBluetoothAddress());
+		BString name = btDevice->GetCachedFriendlyName();
+		if (name.IsEmpty())
+			name = addr;
+		BtDiscoveredItem item;
+		item.name = name.String();
+		item.addr = addr.String();
+		item.majorClass = cod.MajorDeviceClass();
+		fItems.push_back(std::move(item));
+	}
+
+	void InquiryResponse(int /*discType*/) override
+	{
+		std::lock_guard<std::mutex> guard(fMutex);
+		if (fSem >= 0)
+			release_sem(fSem);
+	}
+
+	std::vector<BtDiscoveredItem> TakeItemsAndDetachSem()
+	{
+		std::lock_guard<std::mutex> guard(fMutex);
+		fSem = -1;
+		return fItems;
+	}
+
+private:
+	std::mutex fMutex;
+	sem_id fSem;
+	std::vector<BtDiscoveredItem> fItems;
+	std::vector<Bluetooth::RemoteDevice*> fOwned;
+};
 
 } // namespace
 
@@ -1059,6 +1174,230 @@ renku_shell_remove_tray(void)
 	if (!deskbar.HasItem(kTrayItemName))
 		return 0;
 	return (deskbar.RemoveItem(kTrayItemName) == B_OK) ? 0 : -2;
+}
+
+typedef void (*RenkuWifiCallback)(
+	const char* ssid,
+	const char* bssid,
+	uint8_t signal,
+	uint8_t encrypted,
+	uint8_t connected,
+	void* user_data);
+
+int32_t
+renku_shell_list_wifi_networks(uint8_t do_scan, RenkuWifiCallback cb,
+	void* user_data)
+{
+	char devName[IF_NAMESIZE] = {};
+	if (!find_primary_wireless_device(devName, sizeof(devName)))
+		return -1;
+
+	BNetworkDevice device(devName);
+	if (do_scan != 0)
+		device.Scan(true, true);
+
+	std::vector<BNetworkAddress> associated;
+	{
+		uint32 cookie = 0;
+		BNetworkAddress addr;
+		while (device.GetNextAssociatedNetwork(cookie, addr) == B_OK)
+			associated.push_back(addr);
+	}
+
+	wireless_network* nets = nullptr;
+	uint32 count = 0;
+	status_t st = device.GetNetworks(nets, count);
+	if (st != B_OK || nets == nullptr)
+		return 0;
+
+	if (cb != nullptr) {
+		for (uint32 i = 0; i < count; ++i) {
+			char ssidBuf[33] = {};
+			std::memcpy(ssidBuf, nets[i].name, 32);
+			BString bssid = nets[i].address.ToString(false);
+			bool isConn = false;
+			for (const BNetworkAddress& a : associated) {
+				if (a == nets[i].address) {
+					isConn = true;
+					break;
+				}
+			}
+			uint8_t sig = std::min<uint8_t>(nets[i].signal_strength, 100);
+			uint8_t enc = ((nets[i].flags & B_NETWORK_IS_ENCRYPTED) != 0
+				|| nets[i].authentication_mode != B_NETWORK_AUTHENTICATION_NONE)
+				? 1 : 0;
+			cb(ssidBuf, bssid.String(), sig, enc, isConn ? 1 : 0, user_data);
+		}
+	}
+
+	delete[] nets;
+	return 0;
+}
+
+int32_t
+renku_shell_join_wifi_network(const char* ssid)
+{
+	if (ssid == nullptr || ssid[0] == '\0')
+		return -1;
+	char devName[IF_NAMESIZE] = {};
+	if (!find_primary_wireless_device(devName, sizeof(devName)))
+		return -2;
+	BNetworkDevice device(devName);
+	return (device.JoinNetwork(ssid) == B_OK) ? 0 : -3;
+}
+
+int32_t
+renku_shell_leave_wifi_network(const char* ssid)
+{
+	if (ssid == nullptr || ssid[0] == '\0')
+		return -1;
+	char devName[IF_NAMESIZE] = {};
+	if (!find_primary_wireless_device(devName, sizeof(devName)))
+		return -2;
+	BNetworkDevice device(devName);
+	return (device.LeaveNetwork(ssid) == B_OK) ? 0 : -3;
+}
+
+int32_t
+renku_shell_set_bluetooth_enabled(uint8_t enabled)
+{
+	if (be_roster == nullptr)
+		return -1;
+
+	if (enabled != 0) {
+		if (!be_roster->IsRunning(kBluetoothServerSig)) {
+			status_t st = be_roster->Launch(kBluetoothServerSig);
+			if (st != B_OK && st != B_ALREADY_RUNNING)
+				return -2;
+		}
+		return 0;
+	}
+
+	{
+		std::lock_guard<std::mutex> guard(gBtLocalMutex);
+		gBtLocalDevice = nullptr;
+	}
+	if (be_roster->IsRunning(kBluetoothServerSig)) {
+		BMessenger bt(kBluetoothServerSig);
+		if (bt.SendMessage(B_QUIT_REQUESTED) != B_OK)
+			return -3;
+	}
+	return 0;
+}
+
+typedef void (*RenkuBtCallback)(
+	const char* name,
+	const char* address,
+	uint8_t major_class,
+	uint8_t conn_state,
+	void* user_data);
+
+int32_t
+renku_shell_list_bluetooth_devices(uint8_t do_scan, RenkuBtCallback cb,
+	void* user_data)
+{
+	Bluetooth::LocalDevice* local = acquire_bt_local_device();
+	if (local == nullptr)
+		return -1;
+
+	// 1. Emit known / paired devices immediately.
+	BObjectList<Bluetooth::RemoteDevice> known
+		= Bluetooth::RemoteDevice::GetRemoteDevices(local);
+	for (int32 i = 0; i < known.CountItems(); ++i) {
+		Bluetooth::RemoteDevice* rd = known.ItemAt(i);
+		if (rd == nullptr)
+			continue;
+		if (cb != nullptr) {
+			BString addr = Bluetooth::bdaddrUtils::ToString(
+				rd->GetBluetoothAddress());
+			BString name = rd->GetCachedFriendlyName();
+			if (name.IsEmpty())
+				name = addr;
+			uint8_t maj = rd->GetDeviceClass().MajorDeviceClass();
+			uint8_t st = 2;
+			switch (rd->GetConnectionState()) {
+				case Bluetooth::RemoteDevice::CONNECTED:
+					st = 0;
+					break;
+				case Bluetooth::RemoteDevice::CONNECTING:
+					st = 1;
+					break;
+				default:
+					st = 2;
+					break;
+			}
+			cb(name.String(), addr.String(), maj, st, user_data);
+		}
+		delete rd;
+	}
+
+	// 2. Optionally run a bounded 5-second Bluetooth HCI discovery scan.
+	if (do_scan != 0 && cb != nullptr) {
+		Bluetooth::DiscoveryAgent* agent = local->GetDiscoveryAgent();
+		if (agent != nullptr) {
+			sem_id doneSem = create_sem(0, "renku_bt_scan");
+			if (doneSem >= 0) {
+				auto* listener = new (std::nothrow) ShellBtDiscoveryListener(doneSem);
+				if (listener != nullptr) {
+					const uint32 kGiacAccessCode = 0x9E8B33U;
+					if (agent->StartInquiry(kGiacAccessCode, listener, 5) == B_OK) {
+						status_t waitSt = acquire_sem_etc(doneSem, 1,
+							B_RELATIVE_TIMEOUT, 6200000LL);
+						if (waitSt != B_OK)
+							agent->CancelInquiry(listener);
+					}
+					std::vector<BtDiscoveredItem> discovered;
+					if (listener->Lock()) {
+						discovered = listener->TakeItemsAndDetachSem();
+						listener->Quit();
+					}
+					for (const BtDiscoveredItem& item : discovered) {
+						cb(item.name.c_str(), item.addr.c_str(),
+							item.majorClass, 2, user_data);
+					}
+				}
+				delete_sem(doneSem);
+			}
+		}
+	}
+
+	return 0;
+}
+
+int32_t
+renku_shell_bluetooth_connect(const char* address, uint8_t connect)
+{
+	if (address == nullptr || address[0] == '\0')
+		return -1;
+	Bluetooth::LocalDevice* local = acquire_bt_local_device();
+	if (local == nullptr)
+		return -2;
+
+	bdaddr_t targetAddr = Bluetooth::bdaddrUtils::FromString(address);
+	BObjectList<Bluetooth::RemoteDevice> known
+		= Bluetooth::RemoteDevice::GetRemoteDevices(local);
+
+	Bluetooth::RemoteDevice* match = nullptr;
+	for (int32 i = 0; i < known.CountItems(); ++i) {
+		Bluetooth::RemoteDevice* rd = known.ItemAt(i);
+		if (rd == nullptr)
+			continue;
+		if (match == nullptr
+			&& Bluetooth::bdaddrUtils::Compare(rd->GetBluetoothAddress(), targetAddr)) {
+			match = rd;
+		} else {
+			delete rd;
+		}
+	}
+
+	if (match == nullptr)
+		match = new (std::nothrow) Bluetooth::RemoteDevice(BString(address));
+	if (match == nullptr)
+		return -3;
+
+	status_t st = (connect != 0) ? match->Connect() : match->Disconnect(false);
+	delete match;
+	return (st == B_OK) ? 0 : -4;
 }
 
 } // extern "C"

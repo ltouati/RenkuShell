@@ -9,14 +9,17 @@
 use gpui::{
     App, AppContext, Application, Bounds, Context, ImageSource, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
-    RenderImage, SharedString, Styled, Window, WindowBounds, WindowKind, WindowOptions, div, img,
-    point, px, rgb, size,
+    RenderImage, SharedString, StatefulInteractiveElement, Styled, Window, WindowBounds,
+    WindowKind, WindowOptions, div, img, point, px, rgb, size,
 };
 use renku_kit::{
     B_DARKEN_2_TINT, ControlState, HaikuTheme, SliderState, renku_smooth_slider, tint_color,
 };
 use renku_shell::anchor::{SurfaceRect, compute_popover_rect};
 use renku_shell::bridge;
+use renku_shell::devices::{
+    BluetoothDeviceInfo, BtConnState, WifiNetwork, bt_device_class_label, wifi_signal_bars_for,
+};
 use renku_shell::i18n::Catalog;
 use renku_shell::icons::{ShellIcon, icon_image};
 use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, toggle_acquire};
@@ -49,10 +52,46 @@ fn slider_track_metrics(popover_width: f32, font_scale: f32) -> (f32, f32) {
     (track_left, track_width)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivePane {
+    Main,
+    Wifi,
+    Bluetooth,
+}
+
+#[derive(Clone, Copy)]
+struct PaneStyle {
+    font_scale: f32,
+    plain_font: f32,
+    sub_font: f32,
+    card_pad: f32,
+    gap_sm: f32,
+    gap_md: f32,
+    circle_sm: f32,
+    icon_sm: u32,
+    panel_text: u32,
+    muted: u32,
+    card_bg: u32,
+    card_border: u32,
+    circle_off: u32,
+    accent: u32,
+    on_accent: u32,
+    btn_bg: u32,
+    btn_hover: u32,
+    row_hover: u32,
+}
+
 struct ControlCenterView {
     theme: HaikuTheme,
     catalog: Catalog,
     status: SystemStatus,
+    active_pane: ActivePane,
+    wifi_networks: Vec<WifiNetwork>,
+    wifi_scanning: bool,
+    wifi_connecting_ssid: Option<String>,
+    bt_devices: Vec<BluetoothDeviceInfo>,
+    bt_scanning: bool,
+    bt_connecting_addr: Option<String>,
     brightness_slider: SliderState,
     volume_slider: SliderState,
     last_sent_brightness: f32,
@@ -70,6 +109,7 @@ impl ControlCenterView {
         catalog: Catalog,
         dismiss_on_blur: bool,
         popover_width: f32,
+        initial_pane: ActivePane,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -105,6 +145,13 @@ impl ControlCenterView {
             theme,
             catalog,
             status,
+            active_pane: initial_pane,
+            wifi_networks: Vec::new(),
+            wifi_scanning: false,
+            wifi_connecting_ssid: None,
+            bt_devices: Vec::new(),
+            bt_scanning: false,
+            bt_connecting_addr: None,
             brightness_slider: SliderState::with_limits(initial_brightness, 0.05, 1.0),
             volume_slider: SliderState::new(initial_volume),
             last_sent_brightness: initial_brightness,
@@ -116,7 +163,198 @@ impl ControlCenterView {
             popover_width,
         };
         view.refresh_media_thumbnail(cx);
+        match initial_pane {
+            ActivePane::Wifi => view.load_wifi_networks(false, cx),
+            ActivePane::Bluetooth => {
+                if view.status.bluetooth_running {
+                    view.load_bluetooth_devices(false, cx);
+                }
+            }
+            ActivePane::Main => {
+                if view.status.bluetooth_running {
+                    view.load_bluetooth_devices(false, cx);
+                }
+            }
+        }
         view
+    }
+
+    fn open_wifi_pane(&mut self, cx: &mut Context<Self>) {
+        self.active_pane = ActivePane::Wifi;
+        self.load_wifi_networks(false, cx);
+        cx.notify();
+    }
+
+    fn open_bluetooth_pane(&mut self, cx: &mut Context<Self>) {
+        self.active_pane = ActivePane::Bluetooth;
+        if self.status.bluetooth_running {
+            self.load_bluetooth_devices(false, cx);
+        } else {
+            self.bt_devices.clear();
+        }
+        cx.notify();
+    }
+
+    fn go_back_main(&mut self, cx: &mut Context<Self>) {
+        self.active_pane = ActivePane::Main;
+        let refreshed = bridge::query_status();
+        self.status.network_kind = refreshed.network_kind;
+        self.status.wifi_connected = refreshed.wifi_connected;
+        self.status.wifi_label = refreshed.wifi_label;
+        self.status.wifi_ssid = refreshed.wifi_ssid;
+        self.status.wifi_signal = refreshed.wifi_signal;
+        self.status.ipv4 = refreshed.ipv4;
+        self.status.bluetooth_running = refreshed.bluetooth_running;
+        cx.notify();
+    }
+
+    fn load_wifi_networks(&mut self, do_scan: bool, cx: &mut Context<Self>) {
+        if self.wifi_scanning && do_scan {
+            return;
+        }
+        self.wifi_scanning = true;
+        cx.notify();
+        let bg = cx
+            .background_executor()
+            .spawn(async move {
+                let nets = bridge::list_wifi_networks(do_scan);
+                let status = bridge::query_status();
+                (nets, status)
+            });
+        cx.spawn(async move |weak, cx| {
+            let (nets, status) = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.wifi_networks = nets;
+                this.wifi_scanning = false;
+                this.status.network_kind = status.network_kind;
+                this.status.wifi_connected = status.wifi_connected;
+                this.status.wifi_ssid = status.wifi_ssid;
+                this.status.wifi_signal = status.wifi_signal;
+                this.status.ipv4 = status.ipv4;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn select_wifi_network(&mut self, ssid: String, cx: &mut Context<Self>) {
+        self.wifi_connecting_ssid = Some(ssid.clone());
+        cx.notify();
+        let bg = cx.background_executor().spawn(async move {
+            let _ = bridge::join_wifi_network(&ssid);
+            std::thread::sleep(Duration::from_millis(600));
+            let nets = bridge::list_wifi_networks(false);
+            let status = bridge::query_status();
+            (nets, status)
+        });
+        cx.spawn(async move |weak, cx| {
+            let (nets, status) = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.wifi_connecting_ssid = None;
+                this.wifi_networks = nets;
+                this.status.wifi_connected = status.wifi_connected;
+                this.status.wifi_ssid = status.wifi_ssid;
+                this.status.wifi_signal = status.wifi_signal;
+                this.status.ipv4 = status.ipv4;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn disconnect_wifi(&mut self, cx: &mut Context<Self>) {
+        let ssid = self.status.wifi_ssid.clone();
+        if ssid.trim().is_empty() {
+            return;
+        }
+        let bg = cx.background_executor().spawn(async move {
+            let _ = bridge::leave_wifi_network(&ssid);
+            std::thread::sleep(Duration::from_millis(300));
+            let nets = bridge::list_wifi_networks(false);
+            let status = bridge::query_status();
+            (nets, status)
+        });
+        cx.spawn(async move |weak, cx| {
+            let (nets, status) = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.wifi_networks = nets;
+                this.status.wifi_connected = status.wifi_connected;
+                this.status.wifi_ssid = status.wifi_ssid;
+                this.status.wifi_signal = status.wifi_signal;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_bluetooth(&mut self, cx: &mut Context<Self>) {
+        let next = !self.status.bluetooth_running;
+        self.status.bluetooth_running = next;
+        if !next {
+            self.bt_devices.clear();
+            self.bt_scanning = false;
+            self.bt_connecting_addr = None;
+        }
+        cx.notify();
+        let bg = cx.background_executor().spawn(async move {
+            let _ = bridge::set_bluetooth_enabled(next);
+            std::thread::sleep(Duration::from_millis(if next { 450 } else { 200 }));
+            let st = bridge::query_status();
+            let devs = if st.bluetooth_running {
+                bridge::list_bluetooth_devices(false)
+            } else {
+                Vec::new()
+            };
+            (st.bluetooth_running, devs)
+        });
+        cx.spawn(async move |weak, cx| {
+            let (running, devs) = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.status.bluetooth_running = running;
+                this.bt_devices = devs;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_bluetooth_devices(&mut self, do_scan: bool, cx: &mut Context<Self>) {
+        if self.bt_scanning && do_scan {
+            return;
+        }
+        self.bt_scanning = true;
+        cx.notify();
+        let bg = cx
+            .background_executor()
+            .spawn(async move { bridge::list_bluetooth_devices(do_scan) });
+        cx.spawn(async move |weak, cx| {
+            let devs = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.bt_devices = devs;
+                this.bt_scanning = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_bluetooth_device(&mut self, address: String, connect: bool, cx: &mut Context<Self>) {
+        self.bt_connecting_addr = Some(address.clone());
+        cx.notify();
+        let bg = cx.background_executor().spawn(async move {
+            let _ = bridge::bluetooth_connect(&address, connect);
+            std::thread::sleep(Duration::from_millis(500));
+            bridge::list_bluetooth_devices(false)
+        });
+        cx.spawn(async move |weak, cx| {
+            let devs = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.bt_connecting_addr = None;
+                this.bt_devices = devs;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn refresh_media_thumbnail(&mut self, cx: &mut Context<Self>) {
@@ -280,8 +518,837 @@ impl ControlCenterView {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" {
-            cx.quit();
+            if self.active_pane != ActivePane::Main {
+                self.go_back_main(cx);
+            } else {
+                cx.quit();
+            }
         }
+    }
+
+    fn render_wifi_pane(&self, st: PaneStyle, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let chevron_sz = (14.0 * st.font_scale).round() as u32;
+        let back_sz = (24.0 * st.font_scale).round();
+        let lock_sz = (12.0 * st.font_scale).round() as u32;
+        let check_sz = (14.0 * st.font_scale).round() as u32;
+        let row_pad_y = (7.0 * st.font_scale).round();
+
+        let header = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(st.gap_sm))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(st.gap_sm))
+                    .child(
+                        div()
+                            .id("cc-wifi-back")
+                            .cursor_pointer()
+                            .w(px(back_sz))
+                            .h(px(back_sz))
+                            .rounded(px(4.0))
+                            .bg(rgb(st.btn_bg))
+                            .hover(|s| s.bg(rgb(st.btn_hover)))
+                            .border_1()
+                            .border_color(rgb(st.card_border))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.go_back_main(cx);
+                                }),
+                            )
+                            .child(
+                                img(icon_image(
+                                    ShellIcon::ChevronLeft,
+                                    chevron_sz,
+                                    st.panel_text,
+                                    st.btn_bg,
+                                ))
+                                .w(px(chevron_sz as f32))
+                                .h(px(chevron_sz as f32)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(st.plain_font + 1.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(st.panel_text))
+                            .child(SharedString::from(self.catalog.tr("Wi-Fi").to_string())),
+                    ),
+            )
+            .child(
+                div()
+                    .id("cc-wifi-scan")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(st.btn_bg))
+                    .hover(|s| s.bg(rgb(st.btn_hover)))
+                    .border_1()
+                    .border_color(rgb(st.card_border))
+                    .text_size(px(st.sub_font))
+                    .text_color(rgb(st.panel_text))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.load_wifi_networks(true, cx);
+                        }),
+                    )
+                    .child(SharedString::from(
+                        if self.wifi_scanning {
+                            self.catalog.tr("Scanning…")
+                        } else {
+                            self.catalog.tr("Scan")
+                        }
+                        .to_string(),
+                    )),
+            );
+
+        let connected_net = self.wifi_networks.iter().find(|n| n.connected);
+        let other_nets: Vec<&WifiNetwork> =
+            self.wifi_networks.iter().filter(|n| !n.connected).collect();
+
+        let mut list_body = div()
+            .id("cc-wifi-list")
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(st.gap_sm));
+
+        if self.wifi_networks.is_empty() {
+            list_body = list_body.child(
+                div()
+                    .w_full()
+                    .p(px(st.card_pad * 1.5))
+                    .rounded(px(4.0))
+                    .bg(rgb(st.card_bg))
+                    .border_1()
+                    .border_color(rgb(st.card_border))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(st.gap_sm))
+                    .child(
+                        div()
+                            .text_size(px(st.plain_font))
+                            .text_color(rgb(st.muted))
+                            .child(SharedString::from(
+                                if self.wifi_scanning {
+                                    self.catalog.tr("Scanning…")
+                                } else {
+                                    self.catalog.tr("No Networks Found")
+                                }
+                                .to_string(),
+                            )),
+                    ),
+            );
+        } else {
+            if let Some(net) = connected_net {
+                let bars = wifi_signal_bars_for(net.signal);
+                let mut right_meta = div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0));
+                if net.encrypted {
+                    right_meta = right_meta.child(
+                        img(icon_image(ShellIcon::Lock, lock_sz, st.muted, st.card_bg))
+                            .w(px(lock_sz as f32))
+                            .h(px(lock_sz as f32)),
+                    );
+                }
+                right_meta = right_meta
+                    .child(
+                        div()
+                            .text_size(px(st.sub_font))
+                            .text_color(rgb(st.muted))
+                            .child(format!("{}%", net.signal)),
+                    )
+                    .child(
+                        img(icon_image(
+                            ShellIcon::Check,
+                            check_sz,
+                            st.accent,
+                            st.card_bg,
+                        ))
+                        .w(px(check_sz as f32))
+                        .h(px(check_sz as f32)),
+                    );
+
+                list_body = list_body.child(
+                    div()
+                        .w_full()
+                        .px(px(st.card_pad))
+                        .py(px(row_pad_y))
+                        .rounded(px(4.0))
+                        .bg(rgb(st.card_bg))
+                        .border_1()
+                        .border_color(rgb(st.accent))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(st.gap_sm))
+                        .child(
+                            div()
+                                .w(px(st.circle_sm))
+                                .h(px(st.circle_sm))
+                                .rounded(px(st.circle_sm * 0.5))
+                                .flex_shrink_0()
+                                .bg(rgb(st.accent))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    img(icon_image(
+                                        ShellIcon::WifiSignal(bars),
+                                        st.icon_sm,
+                                        st.on_accent,
+                                        st.accent,
+                                    ))
+                                    .w(px(st.icon_sm as f32))
+                                    .h(px(st.icon_sm as f32)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(st.plain_font))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(st.panel_text))
+                                .child(SharedString::from(net.ssid.clone())),
+                        )
+                        .child(right_meta),
+                );
+            }
+
+            if !other_nets.is_empty() {
+                list_body = list_body.child(
+                    div()
+                        .pt(px(2.0))
+                        .px(px(2.0))
+                        .text_size(px(st.sub_font))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(st.muted))
+                        .child(SharedString::from(
+                            self.catalog.tr("Other Networks").to_string(),
+                        )),
+                );
+
+                let mut others_card = div()
+                    .w_full()
+                    .rounded(px(4.0))
+                    .bg(rgb(st.card_bg))
+                    .border_1()
+                    .border_color(rgb(st.card_border))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col();
+
+                for (idx, net) in other_nets.iter().enumerate() {
+                    let ssid_click = net.ssid.clone();
+                    let is_joining = self.wifi_connecting_ssid.as_deref() == Some(net.ssid.as_str());
+                    let bars = wifi_signal_bars_for(net.signal);
+
+                    let mut right_meta = div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0));
+                    if is_joining {
+                        right_meta = right_meta.child(
+                            div()
+                                .text_size(px(st.sub_font))
+                                .text_color(rgb(st.accent))
+                                .child(SharedString::from(
+                                    self.catalog.tr("Connecting…").to_string(),
+                                )),
+                        );
+                    } else {
+                        if net.encrypted {
+                            right_meta = right_meta.child(
+                                img(icon_image(ShellIcon::Lock, lock_sz, st.muted, st.card_bg))
+                                    .w(px(lock_sz as f32))
+                                    .h(px(lock_sz as f32)),
+                            );
+                        }
+                        right_meta = right_meta.child(
+                            div()
+                                .text_size(px(st.sub_font))
+                                .text_color(rgb(st.muted))
+                                .child(format!("{}%", net.signal)),
+                        );
+                    }
+
+                    let mut row = div()
+                        .id(("cc-wifi-net", idx))
+                        .cursor_pointer()
+                        .w_full()
+                        .px(px(st.card_pad))
+                        .py(px(row_pad_y))
+                        .hover(|s| s.bg(rgb(st.row_hover)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(st.gap_sm))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.select_wifi_network(ssid_click.clone(), cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(st.circle_sm))
+                                .h(px(st.circle_sm))
+                                .rounded(px(st.circle_sm * 0.5))
+                                .flex_shrink_0()
+                                .bg(rgb(st.circle_off))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    img(icon_image(
+                                        ShellIcon::WifiSignal(bars),
+                                        st.icon_sm,
+                                        st.panel_text,
+                                        st.circle_off,
+                                    ))
+                                    .w(px(st.icon_sm as f32))
+                                    .h(px(st.icon_sm as f32)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(st.plain_font))
+                                .text_color(rgb(st.panel_text))
+                                .child(SharedString::from(net.ssid.clone())),
+                        )
+                        .child(right_meta);
+                    if idx > 0 {
+                        row = row.border_t_1().border_color(rgb(st.card_border));
+                    }
+                    others_card = others_card.child(row);
+                }
+                list_body = list_body.child(others_card);
+            }
+        }
+
+        let mut footer = div()
+            .w_full()
+            .pt(px(2.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between();
+        if self.status.wifi_connected && !self.status.wifi_ssid.trim().is_empty() {
+            footer = footer.child(
+                div()
+                    .id("cc-wifi-disconnect")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(st.btn_bg))
+                    .hover(|s| s.bg(rgb(st.btn_hover)))
+                    .border_1()
+                    .border_color(rgb(st.card_border))
+                    .text_size(px(st.sub_font))
+                    .text_color(rgb(st.panel_text))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.disconnect_wifi(cx);
+                        }),
+                    )
+                    .child(SharedString::from(
+                        self.catalog.tr("Disconnect").to_string(),
+                    )),
+            );
+        } else {
+            footer = footer.child(div());
+        }
+        footer = footer.child(
+            div()
+                .id("cc-wifi-settings")
+                .cursor_pointer()
+                .px(px(10.0))
+                .py(px(3.0))
+                .rounded(px(3.0))
+                .bg(rgb(st.btn_bg))
+                .hover(|s| s.bg(rgb(st.btn_hover)))
+                .border_1()
+                .border_color(rgb(st.card_border))
+                .text_size(px(st.sub_font))
+                .text_color(rgb(st.panel_text))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _win, cx| {
+                        cx.stop_propagation();
+                        this.open_app("/boot/system/preferences/Network", cx);
+                    }),
+                )
+                .child(SharedString::from(
+                    self.catalog.tr("Network Settings").to_string(),
+                )),
+        );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(st.gap_md))
+            .child(header)
+            .child(list_body)
+            .child(footer)
+            .into_any_element()
+    }
+
+    fn render_bluetooth_pane(&self, st: PaneStyle, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let chevron_sz = (14.0 * st.font_scale).round() as u32;
+        let back_sz = (24.0 * st.font_scale).round();
+        let check_sz = (14.0 * st.font_scale).round() as u32;
+        let row_pad_y = (7.0 * st.font_scale).round();
+        let bt_on = self.status.bluetooth_running;
+
+        let mut right_actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0));
+        if bt_on {
+            right_actions = right_actions.child(
+                div()
+                    .id("cc-bt-scan")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(st.btn_bg))
+                    .hover(|s| s.bg(rgb(st.btn_hover)))
+                    .border_1()
+                    .border_color(rgb(st.card_border))
+                    .text_size(px(st.sub_font))
+                    .text_color(rgb(st.panel_text))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.load_bluetooth_devices(true, cx);
+                        }),
+                    )
+                    .child(SharedString::from(
+                        if self.bt_scanning {
+                            self.catalog.tr("Scanning…")
+                        } else {
+                            self.catalog.tr("Scan")
+                        }
+                        .to_string(),
+                    )),
+            );
+        }
+        right_actions = right_actions.child(
+            div()
+                .id("cc-bt-power-toggle")
+                .cursor_pointer()
+                .px(px(10.0))
+                .py(px(3.0))
+                .rounded(px(3.0))
+                .bg(rgb(if bt_on { st.accent } else { st.btn_bg }))
+                .border_1()
+                .border_color(rgb(if bt_on { st.accent } else { st.card_border }))
+                .text_size(px(st.sub_font))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(if bt_on { st.on_accent } else { st.panel_text }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _win, cx| {
+                        cx.stop_propagation();
+                        this.toggle_bluetooth(cx);
+                    }),
+                )
+                .child(SharedString::from(
+                    if bt_on {
+                        self.catalog.tr("On")
+                    } else {
+                        self.catalog.tr("Off")
+                    }
+                    .to_string(),
+                )),
+        );
+
+        let header = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(st.gap_sm))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(st.gap_sm))
+                    .child(
+                        div()
+                            .id("cc-bt-back")
+                            .cursor_pointer()
+                            .w(px(back_sz))
+                            .h(px(back_sz))
+                            .rounded(px(4.0))
+                            .bg(rgb(st.btn_bg))
+                            .hover(|s| s.bg(rgb(st.btn_hover)))
+                            .border_1()
+                            .border_color(rgb(st.card_border))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.go_back_main(cx);
+                                }),
+                            )
+                            .child(
+                                img(icon_image(
+                                    ShellIcon::ChevronLeft,
+                                    chevron_sz,
+                                    st.panel_text,
+                                    st.btn_bg,
+                                ))
+                                .w(px(chevron_sz as f32))
+                                .h(px(chevron_sz as f32)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(st.plain_font + 1.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(st.panel_text))
+                            .child(SharedString::from(
+                                self.catalog.tr("Bluetooth").to_string(),
+                            )),
+                    ),
+            )
+            .child(right_actions);
+
+        let mut list_body = div()
+            .id("cc-bt-list")
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(st.gap_sm));
+
+        if !bt_on {
+            list_body = list_body.child(
+                div()
+                    .w_full()
+                    .p(px(st.card_pad * 1.6))
+                    .rounded(px(4.0))
+                    .bg(rgb(st.card_bg))
+                    .border_1()
+                    .border_color(rgb(st.card_border))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(st.gap_md))
+                    .child(
+                        div()
+                            .w(px((38.0 * st.font_scale).round()))
+                            .h(px((38.0 * st.font_scale).round()))
+                            .rounded(px((19.0 * st.font_scale).round()))
+                            .bg(rgb(st.circle_off))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(icon_image(
+                                    ShellIcon::Bluetooth,
+                                    (20.0 * st.font_scale).round() as u32,
+                                    st.panel_text,
+                                    st.circle_off,
+                                ))
+                                .w(px((20.0 * st.font_scale).round()))
+                                .h(px((20.0 * st.font_scale).round())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(st.plain_font))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(st.panel_text))
+                            .child(SharedString::from(
+                                self.catalog.tr("Bluetooth is Off").to_string(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("cc-bt-turn-on")
+                            .cursor_pointer()
+                            .px(px(14.0))
+                            .py(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(st.accent))
+                            .text_size(px(st.sub_font))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(st.on_accent))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_bluetooth(cx);
+                                }),
+                            )
+                            .child(SharedString::from(
+                                self.catalog.tr("Turn On Bluetooth").to_string(),
+                            )),
+                    ),
+            );
+        } else if self.bt_devices.is_empty() {
+            list_body = list_body.child(
+                div()
+                    .w_full()
+                    .p(px(st.card_pad * 1.6))
+                    .rounded(px(4.0))
+                    .bg(rgb(st.card_bg))
+                    .border_1()
+                    .border_color(rgb(st.card_border))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(st.gap_md))
+                    .child(
+                        div()
+                            .text_size(px(st.plain_font))
+                            .text_color(rgb(st.muted))
+                            .child(SharedString::from(
+                                if self.bt_scanning {
+                                    self.catalog.tr("Scanning…")
+                                } else {
+                                    self.catalog.tr("No Devices Found")
+                                }
+                                .to_string(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("cc-bt-scan-empty")
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(st.btn_bg))
+                            .hover(|s| s.bg(rgb(st.btn_hover)))
+                            .border_1()
+                            .border_color(rgb(st.card_border))
+                            .text_size(px(st.sub_font))
+                            .text_color(rgb(st.panel_text))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.load_bluetooth_devices(true, cx);
+                                }),
+                            )
+                            .child(SharedString::from(self.catalog.tr("Scan").to_string())),
+                    ),
+            );
+        } else {
+            let mut devs_card = div()
+                .w_full()
+                .rounded(px(4.0))
+                .bg(rgb(st.card_bg))
+                .border_1()
+                .border_color(rgb(st.card_border))
+                .overflow_hidden()
+                .flex()
+                .flex_col();
+
+            for (idx, dev) in self.bt_devices.iter().enumerate() {
+                let addr_click = dev.address.clone();
+                let is_connected = dev.state == BtConnState::Connected;
+                let is_busy = dev.state == BtConnState::Connecting
+                    || self.bt_connecting_addr.as_deref() == Some(dev.address.as_str());
+                let badge_bg = if is_connected {
+                    st.accent
+                } else {
+                    st.circle_off
+                };
+                let badge_fg = if is_connected {
+                    st.on_accent
+                } else {
+                    st.panel_text
+                };
+                let sub = if is_busy {
+                    self.catalog.tr("Connecting…").to_string()
+                } else if is_connected {
+                    self.catalog.tr("Connected").to_string()
+                } else {
+                    bt_device_class_label(dev.major_class, &self.catalog)
+                };
+
+                let mut row = div()
+                    .id(("cc-bt-dev", idx))
+                    .cursor_pointer()
+                    .w_full()
+                    .px(px(st.card_pad))
+                    .py(px(row_pad_y))
+                    .hover(|s| s.bg(rgb(st.row_hover)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(st.gap_sm))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.toggle_bluetooth_device(addr_click.clone(), !is_connected, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(st.circle_sm))
+                            .h(px(st.circle_sm))
+                            .rounded(px(st.circle_sm * 0.5))
+                            .flex_shrink_0()
+                            .bg(rgb(badge_bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(icon_image(
+                                    ShellIcon::Bluetooth,
+                                    st.icon_sm,
+                                    badge_fg,
+                                    badge_bg,
+                                ))
+                                .w(px(st.icon_sm as f32))
+                                .h(px(st.icon_sm as f32)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(st.plain_font))
+                                    .font_weight(if is_connected {
+                                        gpui::FontWeight::BOLD
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(st.panel_text))
+                                    .child(SharedString::from(dev.name.clone())),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(st.sub_font))
+                                    .text_color(rgb(if is_busy { st.accent } else { st.muted }))
+                                    .child(SharedString::from(sub)),
+                            ),
+                    );
+                if is_connected {
+                    row = row.child(
+                        img(icon_image(
+                            ShellIcon::Check,
+                            check_sz,
+                            st.accent,
+                            st.card_bg,
+                        ))
+                        .w(px(check_sz as f32))
+                        .h(px(check_sz as f32)),
+                    );
+                }
+                if idx > 0 {
+                    row = row.border_t_1().border_color(rgb(st.card_border));
+                }
+                devs_card = devs_card.child(row);
+            }
+            list_body = list_body.child(devs_card);
+        }
+
+        let footer = div()
+            .w_full()
+            .pt(px(2.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .child(
+                div()
+                    .id("cc-bt-settings")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(st.btn_bg))
+                    .hover(|s| s.bg(rgb(st.btn_hover)))
+                    .border_1()
+                    .border_color(rgb(st.card_border))
+                    .text_size(px(st.sub_font))
+                    .text_color(rgb(st.panel_text))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.open_app("/boot/system/preferences/Bluetooth", cx);
+                        }),
+                    )
+                    .child(SharedString::from(
+                        self.catalog.tr("Bluetooth Settings").to_string(),
+                    )),
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(st.gap_md))
+            .child(header)
+            .child(list_body)
+            .child(footer)
+            .into_any_element()
     }
 
     fn on_mouse_move(
@@ -349,15 +1416,72 @@ impl Render for ControlCenterView {
         let on_accent = contrast_on(accent);
         let night_amber = 0xb86b00;
         let btn_bg = if is_dark { 0x444444 } else { 0xe6e6e6 };
+        let btn_hover = if is_dark { 0x525252 } else { 0xdadada };
+        let row_hover = if is_dark { 0x414141 } else { 0xeaeaea };
+        let inner_bevel = if is_dark { 0x3b3b3b } else { 0xffffff };
+
+        if self.active_pane != ActivePane::Main {
+            let pane_style = PaneStyle {
+                font_scale,
+                plain_font: m.plain_font,
+                sub_font: m.sub_font,
+                card_pad,
+                gap_sm,
+                gap_md,
+                circle_sm,
+                icon_sm,
+                panel_text,
+                muted,
+                card_bg,
+                card_border,
+                circle_off,
+                accent,
+                on_accent,
+                btn_bg,
+                btn_hover,
+                row_hover,
+            };
+            let content = match self.active_pane {
+                ActivePane::Wifi => self.render_wifi_pane(pane_style, cx),
+                ActivePane::Bluetooth => self.render_bluetooth_pane(pane_style, cx),
+                ActivePane::Main => unreachable!(),
+            };
+            return div()
+                .id("renku-control-center-root")
+                .size_full()
+                .bg(rgb(panel_bg))
+                .border_1()
+                .border_color(rgb(outer_border))
+                .on_key_down(cx.listener(Self::on_key_down))
+                .child(
+                    div()
+                        .size_full()
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(rgb(inner_bevel))
+                        .p(px(outer_pad))
+                        .child(content),
+                );
+        }
+
         let (track_left, track_width) = slider_track_metrics(self.popover_width, font_scale);
 
-        // Row 1 Left: Connectivity card (Network + Bluetooth)
+        // Row 1 Left: Connectivity card (Wi-Fi/Ethernet + Bluetooth with `>` pickers)
         let net_sub = self.status.network_subtitle(&self.catalog);
-        let bt_sub = if self.status.bluetooth_running {
-            self.catalog.tr("On").to_string()
-        } else {
+        let bt_connected_name = self
+            .bt_devices
+            .iter()
+            .find(|d| d.state == BtConnState::Connected)
+            .map(|d| d.name.clone());
+        let bt_sub = if !self.status.bluetooth_running {
             self.catalog.tr("Off").to_string()
+        } else if let Some(name) = bt_connected_name {
+            name
+        } else {
+            self.catalog.tr("On").to_string()
         };
+        let chevron_sz = (12.0 * font_scale).round() as u32;
+        let chevron_btn_sz = (20.0 * font_scale).round();
 
         let wifi_circle_bg = if self.status.wifi_connected {
             accent
@@ -421,6 +1545,90 @@ impl Render for ControlCenterView {
             );
         }
 
+        let is_wifi = self.status.network_kind == NetworkKind::Wifi;
+        let mut wifi_row = div()
+            .id("cc-wifi-row")
+            .cursor_pointer()
+            .rounded(px(4.0))
+            .hover(|s| s.bg(rgb(row_hover)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(gap_sm))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    if is_wifi {
+                        this.open_wifi_pane(cx);
+                    } else {
+                        this.open_app("/boot/system/preferences/Network", cx);
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .w(px(circle_lg))
+                    .h(px(circle_lg))
+                    .rounded(px(circle_lg * 0.5))
+                    .flex_shrink_0()
+                    .bg(rgb(wifi_circle_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        img(icon_image(
+                            net_icon,
+                            icon_lg,
+                            wifi_icon_fg,
+                            wifi_circle_bg,
+                        ))
+                        .w(px(icon_lg as f32))
+                        .h(px(icon_lg as f32)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(net_title_row)
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(m.sub_font))
+                            .text_color(rgb(muted))
+                            .child(net_sub),
+                    ),
+            );
+        if is_wifi {
+            wifi_row = wifi_row.child(
+                div()
+                    .id("cc-wifi-chevron")
+                    .w(px(chevron_btn_sz))
+                    .h(px(chevron_btn_sz))
+                    .rounded(px(4.0))
+                    .flex_shrink_0()
+                    .hover(|s| s.bg(rgb(btn_hover)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        img(icon_image(
+                            ShellIcon::ChevronRight,
+                            chevron_sz,
+                            muted,
+                            card_bg,
+                        ))
+                        .w(px(chevron_sz as f32))
+                        .h(px(chevron_sz as f32)),
+                    ),
+            );
+        }
+
         let connectivity_card = div()
             .flex_1()
             .min_w(px(0.0))
@@ -433,64 +1641,13 @@ impl Render for ControlCenterView {
             .flex_col()
             .justify_between()
             .gap(px(gap_md))
-            .child(
-                div()
-                    .id("cc-wifi-row")
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(gap_sm))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, _win, cx| {
-                            cx.stop_propagation();
-                            this.open_app("/boot/system/preferences/Network", cx);
-                        }),
-                    )
-                    .child(
-                        div()
-                            .w(px(circle_lg))
-                            .h(px(circle_lg))
-                            .rounded(px(circle_lg * 0.5))
-                            .flex_shrink_0()
-                            .bg(rgb(wifi_circle_bg))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                img(icon_image(
-                                    net_icon,
-                                    icon_lg,
-                                    wifi_icon_fg,
-                                    wifi_circle_bg,
-                                ))
-                                .w(px(icon_lg as f32))
-                                .h(px(icon_lg as f32)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .child(net_title_row)
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(px(m.sub_font))
-                                    .text_color(rgb(muted))
-                                    .child(net_sub),
-                            ),
-                    ),
-            )
+            .child(wifi_row)
             .child(
                 div()
                     .id("cc-bt-row")
                     .cursor_pointer()
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(rgb(row_hover)))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -499,11 +1656,12 @@ impl Render for ControlCenterView {
                         MouseButton::Left,
                         cx.listener(|this, _ev, _win, cx| {
                             cx.stop_propagation();
-                            this.open_app("/boot/system/preferences/Bluetooth", cx);
+                            this.open_bluetooth_pane(cx);
                         }),
                     )
                     .child(
                         div()
+                            .id("cc-bt-circle")
                             .w(px(circle_lg))
                             .h(px(circle_lg))
                             .rounded(px(circle_lg * 0.5))
@@ -512,6 +1670,13 @@ impl Render for ControlCenterView {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_bluetooth(cx);
+                                }),
+                            )
                             .child(
                                 img(icon_image(
                                     ShellIcon::Bluetooth,
@@ -548,6 +1713,28 @@ impl Render for ControlCenterView {
                                     .text_size(px(m.sub_font))
                                     .text_color(rgb(muted))
                                     .child(bt_sub),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("cc-bt-chevron")
+                            .w(px(chevron_btn_sz))
+                            .h(px(chevron_btn_sz))
+                            .rounded(px(4.0))
+                            .flex_shrink_0()
+                            .hover(|s| s.bg(rgb(btn_hover)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(icon_image(
+                                    ShellIcon::ChevronRight,
+                                    chevron_sz,
+                                    muted,
+                                    card_bg,
+                                ))
+                                .w(px(chevron_sz as f32))
+                                .h(px(chevron_sz as f32)),
                             ),
                     ),
             );
@@ -1210,7 +2397,15 @@ impl Render for ControlCenterView {
 }
 
 fn main() {
-    let keep_open = std::env::args().any(|a| a == "--keep-open");
+    let args: Vec<String> = std::env::args().collect();
+    let keep_open = args.iter().any(|a| a == "--keep-open");
+    let initial_pane = if args.iter().any(|a| a == "--pane=wifi") {
+        ActivePane::Wifi
+    } else if args.iter().any(|a| a == "--pane=bluetooth") {
+        ActivePane::Bluetooth
+    } else {
+        ActivePane::Main
+    };
     let pid_path = pid_file_for("control-center");
     let (action, _guard) = toggle_acquire(pid_path);
     if action == ToggleAction::ClosedExisting {
@@ -1251,7 +2446,9 @@ fn main() {
         };
 
         cx.open_window(options, move |window, cx| {
-            cx.new(|cx| ControlCenterView::new(theme, catalog, !keep_open, width, window, cx))
+            cx.new(|cx| {
+                ControlCenterView::new(theme, catalog, !keep_open, width, initial_pane, window, cx)
+            })
         })
         .detach();
     });
