@@ -8,10 +8,13 @@
 
 use gpui::{
     App, AppContext, Application, Bounds, Context, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, WindowBounds,
-    WindowKind, WindowOptions, div, img, point, px, relative, rgb, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowKind, WindowOptions, div, img,
+    point, px, rgb, size,
 };
-use renku_kit::{B_DARKEN_2_TINT, HaikuTheme, tint_color};
+use renku_kit::{
+    B_DARKEN_2_TINT, ControlState, HaikuTheme, SliderState, renku_smooth_slider, tint_color,
+};
 use renku_shell::anchor::{SurfaceRect, compute_popover_rect};
 use renku_shell::bridge;
 use renku_shell::i18n::Catalog;
@@ -23,7 +26,7 @@ use std::time::{Duration, Instant};
 
 const BASE_POPOVER_WIDTH: f32 = 396.0;
 const BASE_POPOVER_HEIGHT: f32 = 432.0;
-const SLIDER_STEPS: usize = 20;
+const SLIDER_THUMB_DIAMETER: f32 = 18.0;
 
 fn popover_dimensions(theme: &HaikuTheme) -> (f32, f32, f32) {
     let font_scale = (theme.metrics().plain_font / 12.0).clamp(1.0, 2.0);
@@ -32,10 +35,24 @@ fn popover_dimensions(theme: &HaikuTheme) -> (f32, f32, f32) {
     (w, h, font_scale)
 }
 
+fn slider_track_metrics(popover_width: f32, font_scale: f32) -> (f32, f32) {
+    let outer_pad = (12.0 * font_scale).round();
+    let card_pad = (10.0 * font_scale).round();
+    // Root border (1) + inner left bevel (1) + outer_pad + card border (1) + card_pad
+    let track_left = 3.0 + outer_pad + card_pad;
+    let right_inset = 2.0 + outer_pad + card_pad;
+    let track_width = (popover_width - track_left - right_inset).max(120.0);
+    (track_left, track_width)
+}
+
 struct ControlCenterView {
     theme: HaikuTheme,
     catalog: Catalog,
     status: SystemStatus,
+    brightness_slider: SliderState,
+    volume_slider: SliderState,
+    last_sent_brightness: f32,
+    last_sent_volume: f32,
     opened_at: Instant,
     dismiss_on_blur: bool,
     popover_width: f32,
@@ -52,6 +69,12 @@ impl ControlCenterView {
     ) -> Self {
         let mut status = bridge::query_status();
         status.dark_mode = theme.is_dark();
+        let initial_brightness = status.brightness.clamp(0.05, 1.0);
+        let initial_volume = if status.muted {
+            0.0
+        } else {
+            status.volume.clamp(0.0, 1.0)
+        };
 
         cx.observe_window_appearance(window, |this, _win, cx| {
             this.theme = HaikuTheme::from_system();
@@ -63,6 +86,8 @@ impl ControlCenterView {
         cx.observe_window_activation(window, |this, win, cx| {
             if this.dismiss_on_blur
                 && !win.is_window_active()
+                && !this.brightness_slider.is_dragging()
+                && !this.volume_slider.is_dragging()
                 && this.opened_at.elapsed() > Duration::from_millis(350)
             {
                 cx.quit();
@@ -74,6 +99,10 @@ impl ControlCenterView {
             theme,
             catalog,
             status,
+            brightness_slider: SliderState::with_limits(initial_brightness, 0.05, 1.0),
+            volume_slider: SliderState::new(initial_volume),
+            last_sent_brightness: initial_brightness,
+            last_sent_volume: initial_volume,
             opened_at: Instant::now(),
             dismiss_on_blur,
             popover_width,
@@ -106,23 +135,41 @@ impl ControlCenterView {
         cx.notify();
     }
 
-    fn set_brightness_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
-        let clamped = fraction.clamp(0.05, 1.0);
+    fn apply_brightness(&mut self, value: f32, force_ipc: bool, cx: &mut Context<Self>) {
+        let clamped = value.clamp(0.05, 1.0);
         self.status.brightness = clamped;
-        let _ = bridge::set_brightness(clamped);
+        self.brightness_slider.set_value(clamped);
+        if force_ipc || (clamped - self.last_sent_brightness).abs() >= 0.01 {
+            self.last_sent_brightness = clamped;
+            let _ = bridge::set_brightness(clamped);
+        }
         cx.notify();
     }
 
-    fn set_volume_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
-        let clamped = fraction.clamp(0.0, 1.0);
+    fn apply_volume(&mut self, value: f32, force_ipc: bool, cx: &mut Context<Self>) {
+        let clamped = value.clamp(0.0, 1.0);
         self.status.volume = clamped;
-        self.status.muted = clamped <= 0.001;
-        let _ = bridge::set_volume(clamped, self.status.muted);
+        self.status.muted = clamped <= 0.005;
+        self.volume_slider.set_value(clamped);
+        if force_ipc || (clamped - self.last_sent_volume).abs() >= 0.01 {
+            self.last_sent_volume = clamped;
+            let _ = bridge::set_volume(clamped, self.status.muted);
+        }
         cx.notify();
     }
 
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         self.status.muted = !self.status.muted;
+        let shown = if self.status.muted {
+            0.0
+        } else {
+            self.status.volume.max(0.05)
+        };
+        if !self.status.muted && self.status.volume <= 0.005 {
+            self.status.volume = shown;
+        }
+        self.volume_slider.set_value(shown);
+        self.last_sent_volume = self.status.volume;
         let _ = bridge::set_volume(self.status.volume, self.status.muted);
         cx.notify();
     }
@@ -138,87 +185,38 @@ impl ControlCenterView {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_smooth_slider(
-        &self,
-        id_prefix: &'static str,
-        value: f32,
-        accent: u32,
-        track_bg: u32,
-        track_border: u32,
-        thumb_bg: u32,
-        thumb_border: u32,
-        on_select: impl Fn(&mut Self, f32, &mut Context<Self>) + Clone + 'static,
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let frac = value.clamp(0.0, 1.0);
-        let pad = (12.0 * (self.theme.metrics().plain_font / 12.0).clamp(1.0, 2.0)).round();
-        let card_pad = (10.0 * (self.theme.metrics().plain_font / 12.0).clamp(1.0, 2.0)).round();
-        let track_w = (self.popover_width - pad * 2.0 - card_pad * 2.0 - 4.0).max(120.0);
-        let thumb_d = 16.0;
-        let thumb_x = ((track_w - thumb_d) * frac).clamp(0.0, track_w - thumb_d);
-
-        let mut hit_row = div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .flex_row()
-            .items_center();
-
-        for step in 0..=SLIDER_STEPS {
-            let step_frac = step as f32 / SLIDER_STEPS as f32;
-            let cb = on_select.clone();
-            hit_row = hit_row.child(
-                div()
-                    .id((id_prefix, step))
-                    .cursor_pointer()
-                    .flex_1()
-                    .h_full()
-                    .on_click(cx.listener(move |this, _ev, _win, cx| {
-                        cb(this, step_frac, cx);
-                    })),
-            );
+    ) {
+        let x = f32::from(event.position.x);
+        if let Some(next) = self.brightness_slider.drag_to(x) {
+            self.apply_brightness(next, false, cx);
+            return;
         }
+        if let Some(next) = self.volume_slider.drag_to(x) {
+            self.apply_volume(next, false, cx);
+        }
+    }
 
-        div()
-            .relative()
-            .w_full()
-            .h(px(20.0))
-            .flex()
-            .items_center()
-            // Continuous recessed pill track
-            .child(
-                div()
-                    .w_full()
-                    .h(px(8.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(track_bg))
-                    .border_1()
-                    .border_color(rgb(track_border))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(frac))
-                            .rounded(px(3.0))
-                            .bg(rgb(accent)),
-                    ),
-            )
-            // Crisp circular thumb
-            .child(
-                div()
-                    .absolute()
-                    .top(px(2.0))
-                    .left(px(thumb_x))
-                    .w(px(thumb_d))
-                    .h(px(thumb_d))
-                    .rounded(px(thumb_d * 0.5))
-                    .bg(rgb(thumb_bg))
-                    .border_1()
-                    .border_color(rgb(thumb_border)),
-            )
-            // Full-height transparent click hit segments
-            .child(hit_row)
+    fn on_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.brightness_slider.is_dragging() {
+            self.brightness_slider.end_drag();
+            let v = self.brightness_slider.value;
+            self.apply_brightness(v, true, cx);
+        }
+        if self.volume_slider.is_dragging() {
+            self.volume_slider.end_drag();
+            let v = self.volume_slider.value;
+            self.apply_volume(v, true, cx);
+        }
     }
 }
 
@@ -251,10 +249,8 @@ impl Render for ControlCenterView {
         let accent = ensure_white_text_accent(self.theme.control_highlight);
         let on_accent = contrast_on(accent);
         let night_amber = 0xb86b00;
-        let track_bg = if is_dark { 0x222222 } else { 0xd2d2d2 };
-        let thumb_bg = if is_dark { 0xdedede } else { 0xffffff };
-        let thumb_border = if is_dark { 0x707070 } else { 0x8a8a8a };
         let btn_bg = if is_dark { 0x444444 } else { 0xe6e6e6 };
+        let (track_left, track_width) = slider_track_metrics(self.popover_width, font_scale);
 
         // Row 1 Left: Connectivity card (Network + Bluetooth)
         let net_sub = self.status.network_subtitle(&self.catalog);
@@ -583,16 +579,22 @@ impl Render for ControlCenterView {
             );
 
         // Row 2: Display Brightness card
-        let brightness_slider = self.render_smooth_slider(
-            "cc-bright",
-            self.status.brightness,
+        let brightness_slider = renku_smooth_slider(
+            &self.theme,
+            &self.brightness_slider,
+            track_width,
             accent,
-            track_bg,
-            card_border,
-            thumb_bg,
-            thumb_border,
-            |this, f, cx| this.set_brightness_fraction(f, cx),
-            cx,
+            ControlState::NORMAL,
+            cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
+                cx.stop_propagation();
+                let next = this.brightness_slider.begin_drag(
+                    f32::from(ev.position.x),
+                    track_left,
+                    track_width,
+                    SLIDER_THUMB_DIAMETER,
+                );
+                this.apply_brightness(next, true, cx);
+            }),
         );
         let display_card = div()
             .w_full()
@@ -643,20 +645,22 @@ impl Render for ControlCenterView {
 
         // Row 3: Sound Volume card
         let audio_subtitle = self.status.audio_subtitle(&self.catalog);
-        let volume_slider = self.render_smooth_slider(
-            "cc-vol",
-            if self.status.muted {
-                0.0
-            } else {
-                self.status.volume
-            },
+        let volume_slider = renku_smooth_slider(
+            &self.theme,
+            &self.volume_slider,
+            track_width,
             accent,
-            track_bg,
-            card_border,
-            thumb_bg,
-            thumb_border,
-            |this, f, cx| this.set_volume_fraction(f, cx),
-            cx,
+            ControlState::NORMAL,
+            cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
+                cx.stop_propagation();
+                let next = this.volume_slider.begin_drag(
+                    f32::from(ev.position.x),
+                    track_left,
+                    track_width,
+                    SLIDER_THUMB_DIAMETER,
+                );
+                this.apply_volume(next, true, cx);
+            }),
         );
         let speaker_icon = if self.status.muted {
             ShellIcon::SpeakerMuted
@@ -895,6 +899,8 @@ impl Render for ControlCenterView {
             .border_1()
             .border_color(rgb(outer_border))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(
                 div()
                     .size_full()
