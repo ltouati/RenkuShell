@@ -47,6 +47,10 @@ fn main() {
             for d in plugins::CONTROL_CENTER_WIDGET_DIRS {
                 println!("  {d}");
             }
+            println!("Today widgets (Notification Center):");
+            for d in plugins::TODAY_WIDGET_DIRS {
+                println!("  {d}");
+            }
             println!("Notification customizer plugins:");
             for d in plugins::NOTIFICATION_PLUGIN_DIRS {
                 println!("  {d}");
@@ -60,6 +64,17 @@ fn main() {
             let widgets = plugins::load_control_center_widgets();
             println!("Control Center widgets ({}):", widgets.len());
             for w in &widgets {
+                println!(
+                    "  - [{}] {} ({:?}) — {}",
+                    w.id,
+                    w.title,
+                    w.kind,
+                    w.plugin_path.display()
+                );
+            }
+            let today_widgets = plugins::load_today_widgets();
+            println!("Today widgets ({}):", today_widgets.len());
+            for w in &today_widgets {
                 println!(
                     "  - [{}] {} ({:?}) — {}",
                     w.id,

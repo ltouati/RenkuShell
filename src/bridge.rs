@@ -176,6 +176,14 @@ mod sys {
             dismiss_existing: u8,
         ) -> i32;
         pub fn renku_shell_local_hm(out_hour: *mut u8, out_min: *mut u8) -> i32;
+        pub fn renku_shell_local_datetime(
+            out_year: *mut i32,
+            out_month: *mut u8,
+            out_day: *mut u8,
+            out_wday: *mut u8,
+            out_hour: *mut u8,
+            out_min: *mut u8,
+        ) -> i32;
         pub fn renku_shell_launch_app_sig(sig: *const c_char) -> i32;
         pub fn renku_shell_load_app_icon_bgra(
             sig: *const c_char,
@@ -378,6 +386,60 @@ pub fn set_app_muted(app_key: &str, muted: bool, dismiss_existing: bool) -> bool
     {
         let _ = (app_key, muted, dismiss_existing);
         false
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalDateTime {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub wday: usize,
+    pub hour: u32,
+    pub minute: u32,
+}
+
+pub fn current_local_datetime() -> LocalDateTime {
+    #[cfg(target_os = "haiku")]
+    {
+        let mut year = 2026i32;
+        let mut month = 1u8;
+        let mut day = 1u8;
+        let mut wday = 0u8;
+        let mut hour = 12u8;
+        let mut minute = 0u8;
+        if unsafe {
+            sys::renku_shell_local_datetime(
+                &mut year,
+                &mut month,
+                &mut day,
+                &mut wday,
+                &mut hour,
+                &mut minute,
+            ) == 0
+        } {
+            return LocalDateTime {
+                year,
+                month: u32::from(month),
+                day: u32::from(day),
+                wday: usize::from(wday),
+                hour: u32::from(hour),
+                minute: u32::from(minute),
+            };
+        }
+    }
+    let secs = crate::status::current_unix_secs();
+    let days = secs.div_euclid(86_400);
+    let (year, month, day) = crate::today::civil_from_days(days);
+    let wday = (days + 4).rem_euclid(7) as usize;
+    let rem = secs.rem_euclid(86_400);
+    LocalDateTime {
+        year,
+        month,
+        day,
+        wday,
+        hour: (rem / 3600) as u32,
+        minute: ((rem % 3600) / 60) as u32,
     }
 }
 

@@ -48,6 +48,8 @@ use std::io::Read;
 /// Standard RenkuOS installation directories searched by RenkuShell.
 pub const CONTROL_CENTER_WIDGET_DIR: &str =
     "/boot/home/config/non-packaged/add-ons/RenkuShell/ControlCenter";
+pub const TODAY_WIDGET_DIR: &str =
+    "/boot/home/config/non-packaged/add-ons/RenkuShell/Today";
 pub const NOTIFICATION_PLUGIN_DIR: &str =
     "/boot/home/config/non-packaged/add-ons/RenkuShell/Notifications";
 pub const NOTIFICATION_RULES_DIR: &str =
@@ -77,11 +79,30 @@ impl WidgetKind {
     }
 }
 
-/// Declarative UI model returned by a Control Center widget plugin.
+/// Target surface where a RenkuShell widget should be rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WidgetSurface {
+    ControlCenter,
+    Today,
+    Both,
+}
+
+impl WidgetSurface {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ControlCenter => "control_center",
+            Self::Today => "today",
+            Self::Both => "both",
+        }
+    }
+}
+
+/// Declarative UI model returned by a Control Center or Today widget plugin.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WidgetSpec {
     pub id: String,
     pub kind: WidgetKind,
+    pub surface: WidgetSurface,
     pub title: String,
     pub subtitle: String,
     pub icon: String,
@@ -103,6 +124,7 @@ impl WidgetSpec {
         Self {
             id: id.into(),
             kind: WidgetKind::Toggle,
+            surface: WidgetSurface::ControlCenter,
             title: title.into(),
             subtitle: subtitle.into(),
             icon: "bolt".to_string(),
@@ -123,6 +145,7 @@ impl WidgetSpec {
         Self {
             id: id.into(),
             kind: WidgetKind::Action,
+            surface: WidgetSurface::ControlCenter,
             title: title.into(),
             subtitle: subtitle.into(),
             icon: "terminal".to_string(),
@@ -145,6 +168,7 @@ impl WidgetSpec {
         Self {
             id: id.into(),
             kind: WidgetKind::Meter,
+            surface: WidgetSurface::ControlCenter,
             title: title.into(),
             subtitle: subtitle.into(),
             icon: "cpu".to_string(),
@@ -166,6 +190,7 @@ impl WidgetSpec {
         Self {
             id: id.into(),
             kind: WidgetKind::Slider,
+            surface: WidgetSurface::ControlCenter,
             title: title.into(),
             subtitle: String::new(),
             icon: "sun".to_string(),
@@ -175,6 +200,34 @@ impl WidgetSpec {
             accent: None,
             order: 100,
         }
+    }
+
+    /// Creates a Notification Center Today strip status card (`surface = "today"`).
+    pub fn today_card(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        value_label: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind: WidgetKind::Action,
+            surface: WidgetSurface::Today,
+            title: title.into(),
+            subtitle: subtitle.into(),
+            icon: "cpu".to_string(),
+            active: false,
+            value: None,
+            value_label: Some(value_label.into()),
+            accent: None,
+            order: 100,
+        }
+    }
+
+    /// Sets which RenkuShell surface displays this widget (`control_center`, `today`, or `both`).
+    pub fn surface(mut self, surface: WidgetSurface) -> Self {
+        self.surface = surface;
+        self
     }
 
     /// Sets a named RenkuShell icon (`bolt`, `cpu`, `sun`, `moon`, `bell`,
@@ -208,6 +261,9 @@ impl WidgetSpec {
         let mut out = String::from("{");
         out.push_str(&format!("\"id\":{},", json_str(&self.id)));
         out.push_str(&format!("\"kind\":{},", json_str(self.kind.as_str())));
+        if self.surface != WidgetSurface::ControlCenter {
+            out.push_str(&format!("\"surface\":{},", json_str(self.surface.as_str())));
+        }
         out.push_str(&format!("\"title\":{},", json_str(&self.title)));
         out.push_str(&format!("\"subtitle\":{},", json_str(&self.subtitle)));
         out.push_str(&format!("\"icon\":{},", json_str(&self.icon)));
@@ -958,5 +1014,19 @@ mod tests {
         )
         .unwrap();
         assert!(act.contains("\"dismiss\":true"));
+    }
+
+    #[test]
+    fn serializes_today_widget_surface_cleanly() {
+        let card = WidgetSpec::today_card("uptime", "System Uptime", "RenkuOS", "3h 14m")
+            .icon("cpu")
+            .accent("#2d7fd4");
+        let json = card.to_json();
+        assert!(json.contains("\"surface\":\"today\""));
+        assert!(json.contains("\"value_label\":\"3h 14m\""));
+
+        let both = WidgetSpec::toggle("vpn", "VPN", "Connected", true)
+            .surface(WidgetSurface::Both);
+        assert!(both.to_json().contains("\"surface\":\"both\""));
     }
 }

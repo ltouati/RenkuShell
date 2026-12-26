@@ -669,6 +669,29 @@ renku_shell_local_hm(uint8_t* out_hour, uint8_t* out_min)
 }
 
 int32_t
+renku_shell_local_datetime(int32_t* out_year, uint8_t* out_month,
+	uint8_t* out_day, uint8_t* out_wday, uint8_t* out_hour, uint8_t* out_min)
+{
+	time_t now = time(nullptr);
+	struct tm lt = {};
+	if (localtime_r(&now, &lt) == nullptr)
+		return -1;
+	if (out_year != nullptr)
+		*out_year = static_cast<int32_t>(lt.tm_year + 1900);
+	if (out_month != nullptr)
+		*out_month = static_cast<uint8_t>(lt.tm_mon + 1);
+	if (out_day != nullptr)
+		*out_day = static_cast<uint8_t>(lt.tm_mday);
+	if (out_wday != nullptr)
+		*out_wday = static_cast<uint8_t>(lt.tm_wday);
+	if (out_hour != nullptr)
+		*out_hour = static_cast<uint8_t>(lt.tm_hour);
+	if (out_min != nullptr)
+		*out_min = static_cast<uint8_t>(lt.tm_min);
+	return 0;
+}
+
+int32_t
 renku_shell_launch_app_sig(const char* sig)
 {
 	if (sig == nullptr || sig[0] == '\0' || be_roster == nullptr)

@@ -34,6 +34,12 @@ pub const CONTROL_CENTER_WIDGET_DIRS: &[&str] = &[
     "/boot/system/add-ons/RenkuShell/ControlCenter",
 ];
 
+pub const TODAY_WIDGET_DIRS: &[&str] = &[
+    "/boot/home/config/non-packaged/add-ons/RenkuShell/Today",
+    "/boot/home/config/add-ons/RenkuShell/Today",
+    "/boot/system/add-ons/RenkuShell/Today",
+];
+
 pub const NOTIFICATION_PLUGIN_DIRS: &[&str] = &[
     "/boot/home/config/non-packaged/add-ons/RenkuShell/Notifications",
     "/boot/home/config/add-ons/RenkuShell/Notifications",
@@ -78,11 +84,30 @@ impl ControlWidgetKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WidgetSurface {
+    ControlCenter,
+    Today,
+    Both,
+}
+
+impl WidgetSurface {
+    pub fn from_str_lossy(raw: &str, default_surface: Self) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "control_center" | "control-center" | "controlcenter" => Self::ControlCenter,
+            "today" | "notification_center" | "notifications" => Self::Today,
+            "both" | "all" => Self::Both,
+            _ => default_surface,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControlWidget {
     pub id: String,
     pub plugin_path: PathBuf,
     pub kind: ControlWidgetKind,
+    pub surface: WidgetSurface,
     pub title: String,
     pub subtitle: String,
     pub icon: ShellIcon,
@@ -177,8 +202,18 @@ fn sanitize_text(raw: &str, max_chars: usize) -> String {
         .to_string()
 }
 
-/// Parses a single Control Center widget JSON payload returned by `--render` or `--action`.
+/// Parses a single widget JSON payload returned by `--render` or `--action`.
 pub fn parse_widget_json(raw: &str, plugin_path: &Path) -> Option<ControlWidget> {
+    parse_widget_json_with_surface(raw, plugin_path, WidgetSurface::ControlCenter)
+}
+
+/// Parses a single widget JSON payload, defaulting `"surface"` to
+/// `default_surface` when omitted by the plugin.
+pub fn parse_widget_json_with_surface(
+    raw: &str,
+    plugin_path: &Path,
+    default_surface: WidgetSurface,
+) -> Option<ControlWidget> {
     let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
     let obj = val.as_object()?;
     let title = sanitize_text(obj.get("title")?.as_str()?, 48);
@@ -202,6 +237,11 @@ pub fn parse_widget_json(raw: &str, plugin_path: &Path) -> Option<ControlWidget>
         .and_then(|v| v.as_str())
         .map(ControlWidgetKind::from_str_lossy)
         .unwrap_or(ControlWidgetKind::Action);
+    let surface = obj
+        .get("surface")
+        .and_then(|v| v.as_str())
+        .map(|s| WidgetSurface::from_str_lossy(s, default_surface))
+        .unwrap_or(default_surface);
     let subtitle = obj
         .get("subtitle")
         .and_then(|v| v.as_str())
@@ -237,6 +277,7 @@ pub fn parse_widget_json(raw: &str, plugin_path: &Path) -> Option<ControlWidget>
         id,
         plugin_path: plugin_path.to_path_buf(),
         kind,
+        surface,
         title,
         subtitle,
         icon,
@@ -246,6 +287,19 @@ pub fn parse_widget_json(raw: &str, plugin_path: &Path) -> Option<ControlWidget>
         accent_rgb,
         order,
     })
+}
+
+fn sort_widgets(widgets: &mut [ControlWidget]) {
+    widgets.sort_by(|a, b| {
+        a.order
+            .cmp(&b.order)
+            .then_with(|| {
+                a.title
+                    .to_ascii_lowercase()
+                    .cmp(&b.title.to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 /// Loads all Control Center widgets from the standard RenkuOS add-on folders.
@@ -263,17 +317,60 @@ pub fn load_control_center_widgets_from(dirs: &[PathBuf]) -> Vec<ControlWidget> 
     let mut widgets = Vec::new();
     for path in paths {
         if let Some(stdout) = run_plugin_bounded(&path, &["--render"], None, PLUGIN_RENDER_TIMEOUT)
-            && let Some(widget) = parse_widget_json(&stdout, &path)
+            && let Some(widget) =
+                parse_widget_json_with_surface(&stdout, &path, WidgetSurface::ControlCenter)
+            && widget.surface != WidgetSurface::Today
         {
             widgets.push(widget);
         }
     }
-    widgets.sort_by(|a, b| {
-        a.order
-            .cmp(&b.order)
-            .then_with(|| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    sort_widgets(&mut widgets);
+    widgets
+}
+
+/// Loads all Today widgets for Notification Center from the standard RenkuOS
+/// `Today/` add-on folders plus any Control Center plugins opting into
+/// `"surface": "today"` or `"surface": "both"`.
+pub fn load_today_widgets() -> Vec<ControlWidget> {
+    let today_dirs: Vec<PathBuf> = TODAY_WIDGET_DIRS.iter().map(PathBuf::from).collect();
+    let cc_dirs: Vec<PathBuf> = CONTROL_CENTER_WIDGET_DIRS
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    load_today_widgets_from(&today_dirs, &cc_dirs)
+}
+
+/// Loads all Today widgets from explicit directories (used in tests).
+pub fn load_today_widgets_from(
+    today_dirs: &[PathBuf],
+    cc_dirs: &[PathBuf],
+) -> Vec<ControlWidget> {
+    let mut widgets = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    for path in discover_executables(today_dirs) {
+        if let Some(stdout) = run_plugin_bounded(&path, &["--render"], None, PLUGIN_RENDER_TIMEOUT)
+            && let Some(widget) =
+                parse_widget_json_with_surface(&stdout, &path, WidgetSurface::Today)
+            && widget.surface != WidgetSurface::ControlCenter
+            && seen_ids.insert(widget.id.clone())
+        {
+            widgets.push(widget);
+        }
+    }
+
+    for path in discover_executables(cc_dirs) {
+        if let Some(stdout) = run_plugin_bounded(&path, &["--render"], None, PLUGIN_RENDER_TIMEOUT)
+            && let Some(widget) =
+                parse_widget_json_with_surface(&stdout, &path, WidgetSurface::ControlCenter)
+            && matches!(widget.surface, WidgetSurface::Today | WidgetSurface::Both)
+            && seen_ids.insert(widget.id.clone())
+        {
+            widgets.push(widget);
+        }
+    }
+
+    sort_widgets(&mut widgets);
     widgets
 }
 
@@ -1053,5 +1150,54 @@ fi
 
         let _ = fs::remove_dir_all(&rules_dir);
         let _ = fs::remove_dir_all(&plugins_dir);
+    }
+
+    #[test]
+    fn discovers_today_widgets_and_respects_surface_routing() {
+        let today_dir = temp_dir("today-surface");
+        let cc_dir = temp_dir("cc-surface");
+
+        write_exec(
+            &today_dir.join("01-uptime.sh"),
+            r#"#!/bin/sh
+echo '{"id":"uptime","kind":"meter","title":"Uptime","subtitle":"System","icon":"cpu","value":0.5,"value_label":"3h 12m","order":10}'
+"#,
+            0o755,
+        );
+        write_exec(
+            &cc_dir.join("01-only-today.sh"),
+            r#"#!/bin/sh
+echo '{"id":"weather","kind":"action","surface":"today","title":"Weather","subtitle":"19°C Sunny","icon":"sun","order":5}'
+"#,
+            0o755,
+        );
+        write_exec(
+            &cc_dir.join("02-both.sh"),
+            r#"#!/bin/sh
+echo '{"id":"vpn","kind":"toggle","surface":"both","title":"VPN","subtitle":"Off","icon":"lock","active":false,"order":15}'
+"#,
+            0o755,
+        );
+        write_exec(
+            &cc_dir.join("03-cc-only.sh"),
+            r#"#!/bin/sh
+echo '{"id":"desk","kind":"action","title":"Desk Lamp","subtitle":"Off","icon":"sun","order":20}'
+"#,
+            0o755,
+        );
+
+        let cc_widgets = load_control_center_widgets_from(std::slice::from_ref(&cc_dir));
+        let cc_ids: Vec<&str> = cc_widgets.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(cc_ids, vec!["vpn", "desk"]);
+
+        let today_widgets = load_today_widgets_from(
+            std::slice::from_ref(&today_dir),
+            std::slice::from_ref(&cc_dir),
+        );
+        let today_ids: Vec<&str> = today_widgets.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(today_ids, vec!["weather", "uptime", "vpn"]);
+
+        let _ = fs::remove_dir_all(&today_dir);
+        let _ = fs::remove_dir_all(&cc_dir);
     }
 }

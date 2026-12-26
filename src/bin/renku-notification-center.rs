@@ -27,11 +27,14 @@ use renku_shell::notifications::{
     build_visible_cards, filter_notifications, format_relative_time, notification_app_key,
     notification_launch_target,
 };
-use renku_shell::plugins::{self, CustomizedNotifications, ResolvedNotificationAction};
+use renku_shell::plugins::{
+    self, ControlWidget, ControlWidgetKind, CustomizedNotifications, ResolvedNotificationAction,
+};
 use renku_shell::status::{
     SystemStatus, blend_rgb, contrast_on, current_unix_secs, ensure_white_text_accent,
-    format_today_header,
+    format_date_parts,
 };
+use renku_shell::today::build_today_calendar;
 use smallvec::smallvec;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -45,6 +48,8 @@ struct NotificationCenterView {
     catalog: Catalog,
     snapshot: NotificationSnapshot,
     customized: CustomizedNotifications,
+    today_widgets: Vec<ControlWidget>,
+    today_expanded: bool,
     status: SystemStatus,
     filter: NotificationFilter,
     show_muted_view: bool,
@@ -127,6 +132,7 @@ impl NotificationCenterView {
             snapshot.server_available = true;
         }
         let customized = plugins::customize_notifications(&snapshot.entries);
+        let today_widgets = plugins::load_today_widgets();
         let status = bridge::query_status();
         // Clear unread badge on open.
         if snapshot.unread_count > 0 {
@@ -194,6 +200,8 @@ impl NotificationCenterView {
             catalog,
             snapshot,
             customized,
+            today_widgets,
+            today_expanded: true,
             status,
             filter: NotificationFilter::All,
             show_muted_view: false,
@@ -211,6 +219,7 @@ impl NotificationCenterView {
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.snapshot = bridge::query_notifications();
         self.customized = plugins::customize_notifications(&self.snapshot.entries);
+        self.today_widgets = plugins::load_today_widgets();
         self.status = bridge::query_status();
         for e in &self.snapshot.entries {
             let sig = e.source_sig.trim();
@@ -322,6 +331,32 @@ impl NotificationCenterView {
         cx.notify();
     }
 
+    fn trigger_today_widget(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(widget) = self.today_widgets.get(index) else {
+            return;
+        };
+        let path = widget.plugin_path.clone();
+        let action_id = if widget.kind == ControlWidgetKind::Toggle {
+            "toggle"
+        } else {
+            "trigger"
+        };
+        let bg = cx
+            .background_executor()
+            .spawn(async move { plugins::invoke_widget_action(&path, action_id, None) });
+        cx.spawn(async move |weak, cx| {
+            if let Some(updated) = bg.await {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(slot) = this.today_widgets.get_mut(index) {
+                        *slot = updated;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
             "escape" => {
@@ -381,7 +416,21 @@ impl Render for NotificationCenterView {
         let on_accent = contrast_on(accent);
         let inner_bevel = if is_dark { 0x3b3b3b } else { 0xffffff };
 
-        let date_header = format_today_header(&self.catalog);
+        let dt = bridge::current_local_datetime();
+        let date_header = format_date_parts(
+            dt.wday,
+            dt.month.saturating_sub(1) as usize,
+            dt.day as i32,
+            &self.catalog,
+        );
+        let today_cal = build_today_calendar(
+            dt.year,
+            dt.month,
+            dt.day,
+            dt.hour,
+            dt.minute,
+            &self.catalog,
+        );
         let status_summary = self.status.summary_line(&self.catalog);
         let now_secs = current_unix_secs();
 
@@ -395,7 +444,12 @@ impl Render for NotificationCenterView {
             .filter(|e| matches!(e.kind, NotificationKind::Important | NotificationKind::Error))
             .count();
         let est_card_h = (m.plain_font * 6.0).max(76.0);
-        let list_h = (self.drawer_height - 168.0).max(160.0);
+        let today_overhead = if self.today_expanded {
+            92.0 + (self.today_widgets.len() as f32) * 58.0
+        } else {
+            0.0
+        };
+        let list_h = (self.drawer_height - 168.0 - today_overhead).max(140.0);
         let visible_cards = ((list_h / est_card_h).floor() as usize).max(2);
         self.scrollbar.update_bounds(cards.len(), visible_cards);
         let start = self.scrollbar.offset.min(cards.len());
@@ -450,6 +504,41 @@ impl Render for NotificationCenterView {
             }))
             .child(SharedString::from(self.catalog.tr("Clear All").to_string()));
 
+        let today_toggle_btn = div()
+            .id("nc-today-toggle")
+            .cursor_pointer()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(3.0))
+            .bg(rgb(btn_bg))
+            .border_1()
+            .border_color(rgb(card_border))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(m.sub_font))
+            .text_color(rgb(panel_text))
+            .on_click(cx.listener(|this, _ev, _win, cx| {
+                this.today_expanded = !this.today_expanded;
+                cx.notify();
+            }))
+            .child(SharedString::from(self.catalog.tr("Today").to_string()))
+            .child(
+                img(icon_image(
+                    if self.today_expanded {
+                        ShellIcon::ChevronUp
+                    } else {
+                        ShellIcon::ChevronDown
+                    },
+                    12,
+                    panel_text,
+                    btn_bg,
+                ))
+                .w(px(12.0))
+                .h(px(12.0)),
+            );
+
         let mut header = div()
             .w_full()
             .flex()
@@ -458,12 +547,30 @@ impl Render for NotificationCenterView {
             .child(
                 div()
                     .w_full()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px((m.plain_font + 2.5).max(14.5)))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(panel_text))
-                    .child(date_header),
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px((m.plain_font + 2.5).max(14.5)))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(panel_text))
+                            .child(date_header),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px((m.plain_font + 1.5).max(13.5)))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(muted_panel))
+                            .child(today_cal.time_label.clone()),
+                    ),
             )
             .child(
                 div()
@@ -473,7 +580,15 @@ impl Render for NotificationCenterView {
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
-                    .child(dnd_btn)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(dnd_btn)
+                            .child(today_toggle_btn),
+                    )
                     .child(clear_btn),
             );
 
@@ -598,20 +713,14 @@ impl Render for NotificationCenterView {
             );
         }
 
-        // Compact status strip
+        // Collapsible Today section (7-day calendar strip + compact status + SDK Today widgets)
         let status_dot = if self.status.wifi_connected {
             0x2d9f68
         } else {
             0xc88a20
         };
-        let status_strip = div()
+        let status_row = div()
             .w_full()
-            .px(px(10.0))
-            .py(px(7.0))
-            .rounded(px(3.0))
-            .bg(rgb(card_bg))
-            .border_1()
-            .border_color(rgb(card_border))
             .flex()
             .flex_row()
             .items_center()
@@ -633,6 +742,200 @@ impl Render for NotificationCenterView {
                     .text_color(rgb(card_text))
                     .child(status_summary),
             );
+
+        let mut today_section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0));
+
+        if self.today_expanded {
+            let mut week_row = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(2.0));
+            for day in &today_cal.days {
+                let day_pill = div()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(if day.is_today { accent } else { card_bg }))
+                    .text_size(px(m.sub_font))
+                    .font_weight(if day.is_today {
+                        gpui::FontWeight::BOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(rgb(if day.is_today { on_accent } else { card_text }))
+                    .child(format!("{}", day.day_of_month));
+                week_row = week_row.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px((m.sub_font - 1.5).max(9.5)))
+                                .font_weight(if day.is_today {
+                                    gpui::FontWeight::BOLD
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(rgb(if day.is_today { accent } else { muted_card }))
+                                .child(SharedString::from(day.weekday_short.clone())),
+                        )
+                        .child(day_pill),
+                );
+            }
+
+            today_section = today_section.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(card_bg))
+                    .border_1()
+                    .border_color(rgb(card_border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(week_row)
+                    .child(div().w_full().h(px(1.0)).bg(rgb(card_border)))
+                    .child(status_row),
+            );
+
+            for (w_idx, widget) in self.today_widgets.iter().enumerate() {
+                let w_accent = widget
+                    .accent_rgb
+                    .map(ensure_white_text_accent)
+                    .unwrap_or(accent);
+                let w_on_accent = contrast_on(w_accent);
+                let icon_bg = if widget.active { w_accent } else { btn_bg };
+                let icon_fg = if widget.active { w_on_accent } else { card_text };
+                let badge_px = (m.plain_font * 1.9).round().clamp(24.0, 32.0);
+                let glyph_px = (badge_px * 0.62).round() as u32;
+
+                let mut widget_card = div()
+                    .id(("nc-today-widget", w_idx))
+                    .cursor_pointer()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(card_bg))
+                    .border_1()
+                    .border_color(rgb(card_border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        this.trigger_today_widget(w_idx, cx);
+                    }));
+
+                let mut top = div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(badge_px))
+                            .h(px(badge_px))
+                            .rounded(px(badge_px * 0.5))
+                            .bg(rgb(icon_bg))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(icon_image(widget.icon, glyph_px, icon_fg, icon_bg))
+                                    .w(px(glyph_px as f32))
+                                    .h(px(glyph_px as f32)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(m.sub_font))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(card_text))
+                                    .child(SharedString::from(widget.title.clone())),
+                            )
+                            .when(!widget.subtitle.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(px((m.sub_font - 1.0).max(9.5)))
+                                        .text_color(rgb(muted_card))
+                                        .child(SharedString::from(widget.subtitle.clone())),
+                                )
+                            }),
+                    );
+
+                if let Some(ref lbl) = widget.value_label {
+                    top = top.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(btn_bg))
+                            .text_size(px((m.sub_font - 0.5).max(10.0)))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(panel_text))
+                            .child(SharedString::from(lbl.clone())),
+                    );
+                }
+                widget_card = widget_card.child(top);
+
+                if let Some(val) = widget.value {
+                    let track_bg = if is_dark { 0x383838 } else { 0xdadada };
+                    widget_card = widget_card.child(
+                        div()
+                            .w_full()
+                            .h(px(4.0))
+                            .rounded(px(2.0))
+                            .bg(rgb(track_bg))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(val.clamp(0.0, 1.0)))
+                                    .bg(rgb(w_accent)),
+                            ),
+                    );
+                }
+
+                today_section = today_section.child(widget_card);
+            }
+        } else {
+            today_section = today_section.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(card_bg))
+                    .border_1()
+                    .border_color(rgb(card_border))
+                    .child(status_row),
+            );
+        }
 
         // Notification list body or calm empty state
         let mut cards_col = div()
@@ -1100,7 +1403,7 @@ impl Render for NotificationCenterView {
                     .flex_col()
                     .gap(px(10.0))
                     .child(header)
-                    .child(status_strip)
+                    .child(today_section)
                     .child(filter_bar)
                     .child(body_row),
             )
@@ -1112,6 +1415,7 @@ trait DivExt: Sized {
         if cond { f(self) } else { self }
     }
 }
+impl DivExt for gpui::Div {}
 impl DivExt for gpui::Stateful<gpui::Div> {}
 
 fn main() {

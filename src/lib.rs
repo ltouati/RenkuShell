@@ -16,3 +16,4 @@ pub mod media_thumb;
 pub mod notifications;
 pub mod plugins;
 pub mod status;
+pub mod today;
