@@ -7,6 +7,7 @@
 pub mod anchor;
 pub mod bridge;
 pub mod devices;
+pub mod equalizer;
 pub mod i18n;
 pub mod icons;
 pub mod instance;

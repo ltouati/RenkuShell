@@ -73,6 +73,189 @@ impl ShellIcon {
 }
 
 const ICON_CACHE_TAG: u32 = 0x5253_4943; // "RSIC"
+const BATTERY_CACHE_TAG: u32 = 0x5253_4254; // "RSBT"
+
+/// Returns `(width_px, height_px)` for a horizontally-proportioned battery icon.
+pub fn battery_icon_dims(height_px: u32) -> (u32, u32) {
+    let h = height_px.clamp(10, 48);
+    let w = ((h as f32) * 1.85).round() as u32;
+    (w, h)
+}
+
+/// Returns the semantic inner fill color for the battery icon (green when
+/// charging, red when `<= 20%`, foreground otherwise).
+pub fn battery_fill_color(percent: u8, charging: bool, fg_rgb: u32, is_dark: bool) -> u32 {
+    if charging {
+        if is_dark { 0x34c759 } else { 0x2e8b44 }
+    } else if percent <= 20 {
+        if is_dark { 0xff453a } else { 0xc83232 }
+    } else {
+        fg_rgb
+    }
+}
+
+/// Returns a cached `gpui::ImageSource` for a horizontal battery icon rendered
+/// with crisp 4×4 supersampled AA.
+pub fn battery_icon_image(
+    percent: u8,
+    charging: bool,
+    height_px: u32,
+    fg_rgb: u32,
+    fill_rgb: u32,
+    bg_rgb: u32,
+) -> ImageSource {
+    let pct = percent.min(100);
+    let h = height_px.clamp(10, 48);
+    let key = aa_cache_key(
+        BATTERY_CACHE_TAG,
+        &(pct, charging, h, fg_rgb, fill_rgb, bg_rgb),
+    );
+    ImageSource::Render(cached_aa_image(key, move || {
+        draw_battery_canvas(pct, charging, h, fg_rgb, fill_rgb, bg_rgb)
+    }))
+}
+
+struct RoundedRectSpec {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    width: f32,
+    color: u32,
+}
+
+fn stroke_rounded_rect(c: &mut AaCanvas, rect: RoundedRectSpec) {
+    let RoundedRectSpec {
+        x0,
+        y0,
+        x1,
+        y1,
+        radius,
+        width,
+        color,
+    } = rect;
+    let r = radius.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5).max(0.5);
+    c.stroke_line(x0 + r, y0, x1 - r, y0, width, color);
+    c.stroke_line(x0 + r, y1, x1 - r, y1, width, color);
+    c.stroke_line(x0, y0 + r, x0, y1 - r, width, color);
+    c.stroke_line(x1, y0 + r, x1, y1 - r, width, color);
+
+    let corners = [
+        (x0 + r, y0 + r, PI, PI * 1.5),
+        (x1 - r, y0 + r, -PI * 0.5, 0.0),
+        (x1 - r, y1 - r, 0.0, PI * 0.5),
+        (x0 + r, y1 - r, PI * 0.5, PI),
+    ];
+    for (cx, cy, start_rad, end_rad) in corners {
+        stroke_arc(
+            c,
+            ArcSpec {
+                cx,
+                cy,
+                radius: r,
+                start_rad,
+                end_rad,
+                width,
+                color,
+                segments: 6,
+            },
+        );
+    }
+}
+
+/// Rasterizes a horizontal battery icon onto a 4×4 supersampled `AaCanvas`.
+pub fn draw_battery_canvas(
+    percent: u8,
+    charging: bool,
+    height_px: u32,
+    fg: u32,
+    fill: u32,
+    bg: u32,
+) -> AaCanvas {
+    let (w_u32, h_u32) = battery_icon_dims(height_px);
+    let w = w_u32 as f32;
+    let h = h_u32 as f32;
+    let mut c = AaCanvas::new(w_u32, h_u32, bg, 0);
+
+    let stroke = (h * 0.105).clamp(1.25, 2.1);
+    let bx0 = stroke * 0.7;
+    let by0 = stroke * 0.7;
+    let bx1 = w - (h * 0.22) - stroke * 0.5;
+    let by1 = h - stroke * 0.7;
+    let corner_r = (h * 0.20).clamp(1.8, 3.6);
+
+    // 1. Rounded rectangular battery shell
+    stroke_rounded_rect(
+        &mut c,
+        RoundedRectSpec {
+            x0: bx0,
+            y0: by0,
+            x1: bx1,
+            y1: by1,
+            radius: corner_r,
+            width: stroke,
+            color: fg,
+        },
+    );
+
+    // 2. Positive terminal nub on the right edge
+    let nub_w = (h * 0.13).clamp(1.5, 2.5);
+    let nx = bx1 + stroke * 0.5 + nub_w * 0.58;
+    let cy = h * 0.5;
+    let nub_seg = ((h * 0.19) - nub_w * 0.5).max(0.5);
+    c.stroke_line(nx, cy - nub_seg, nx, cy + nub_seg, nub_w, fg);
+
+    // 3. Proportional charge fill bar inset cleanly from shell
+    let pct = percent.min(100);
+    if pct > 0 {
+        let inset = stroke * 0.5 + (h * 0.12).clamp(1.2, 2.4);
+        let fx0 = bx0 + inset;
+        let fy0 = by0 + inset;
+        let fx1_max = (bx1 - inset).max(fx0 + 1.0);
+        let fy1 = (by1 - inset).max(fy0 + 1.0);
+        let fill_w = ((fx1_max - fx0) * (pct as f32 / 100.0)).max((h * 0.10).max(1.2));
+        let fx1 = (fx0 + fill_w).min(fx1_max);
+        fill_rect(&mut c, fx0, fy0, fx1, fy1, fill);
+    }
+
+    // 4. Centered charging bolt with crisp background knockout when charging
+    if charging {
+        let bcx = (bx0 + bx1) * 0.5;
+        let bcy = h * 0.5;
+        let bw = h * 0.34;
+        let bh = h * 0.44;
+        let halo = (h * 0.08).clamp(0.9, 1.5);
+        // Knockout halo so bolt reads cleanly over both filled & empty halves
+        c.fill_triangle(
+            (bcx + bw * 0.24 + halo * 0.5, bcy - bh - halo),
+            (bcx - bw * 0.65 - halo, bcy + bh * 0.12 + halo * 0.5),
+            (bcx + bw * 0.20 + halo, bcy + bh * 0.12 + halo * 0.5),
+            bg,
+        );
+        c.fill_triangle(
+            (bcx - bw * 0.24 - halo * 0.5, bcy + bh + halo),
+            (bcx + bw * 0.65 + halo, bcy - bh * 0.12 - halo * 0.5),
+            (bcx - bw * 0.20 - halo, bcy - bh * 0.12 - halo * 0.5),
+            bg,
+        );
+        // Foreground bolt
+        c.fill_triangle(
+            (bcx + bw * 0.20, bcy - bh),
+            (bcx - bw * 0.55, bcy + bh * 0.08),
+            (bcx + bw * 0.10, bcy + bh * 0.08),
+            fg,
+        );
+        c.fill_triangle(
+            (bcx - bw * 0.20, bcy + bh),
+            (bcx + bw * 0.55, bcy - bh * 0.08),
+            (bcx - bw * 0.10, bcy - bh * 0.08),
+            fg,
+        );
+    }
+
+    c
+}
 
 /// Returns a cached `gpui::ImageSource` for `icon` rendered at `size_px × size_px`
 /// with foreground color `fg_rgb` over opaque background `bg_rgb` (used for
@@ -196,8 +379,16 @@ fn draw_wifi(c: &mut AaCanvas, s: f32, fg: u32, bg: u32, level: u8) {
 }
 
 fn fill_rect(c: &mut AaCanvas, x0: f32, y0: f32, x1: f32, y1: f32, col: u32) {
+    // Draw both diagonal decompositions plus a tiny inscribed center disc so
+    // every interior pixel has 100% coverage with zero diagonal alpha seam.
     c.fill_triangle((x0, y0), (x1, y0), (x1, y1), col);
     c.fill_triangle((x0, y0), (x1, y1), (x0, y1), col);
+    c.fill_triangle((x0, y0), (x1, y0), (x0, y1), col);
+    c.fill_triangle((x1, y0), (x1, y1), (x0, y1), col);
+    let r = 1.5_f32.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
+    if r > 0.1 {
+        c.fill_circle((x0 + x1) * 0.5, (y0 + y1) * 0.5, r, col);
+    }
 }
 
 fn draw_ethernet(c: &mut AaCanvas, s: f32, fg: u32) {
@@ -649,5 +840,65 @@ mod tests {
             }
         }
         assert!(wifi_diffs >= 10, "expected outermost arc greyed out at 3/4 vs full 4/4");
+    }
+
+    #[test]
+    fn battery_icon_reflects_charge_level_low_warning_and_charging_state() {
+        let (w, h) = battery_icon_dims(20);
+        assert_eq!(h, 20);
+        assert!(w > h, "battery icon should be wider than tall, got {w}x{h}");
+
+        // Semantic fill colors: charging green, low red, normal fg
+        let normal_col = battery_fill_color(74, false, 0x444444, false);
+        assert_eq!(normal_col, 0x444444);
+        let low_col = battery_fill_color(15, false, 0x444444, false);
+        assert_ne!(low_col, 0x444444);
+        assert!(((low_col >> 16) & 0xff) > ((low_col >> 8) & 0xff));
+        let chg_col = battery_fill_color(15, true, 0x444444, false);
+        assert!(((chg_col >> 8) & 0xff) > ((chg_col >> 16) & 0xff));
+
+        // Higher battery % covers more pixels than lower battery %
+        let low = draw_battery_canvas(15, false, 20, 0x555555, low_col, 0xd8d8d8);
+        let high = draw_battery_canvas(85, false, 20, 0x555555, 0x555555, 0xd8d8d8);
+        let low_px = count_fg_pixels(&low);
+        let high_px = count_fg_pixels(&high);
+        assert!(
+            high_px > low_px + 30,
+            "expected 85% battery ({high_px}px) to fill noticeably more than 15% ({low_px}px)"
+        );
+
+        // Charging icon visibly differs from non-charging at the same level
+        let chg = draw_battery_canvas(85, true, 20, 0x555555, chg_col, 0xd8d8d8);
+        let mut diffs = 0;
+        for y in 0..h {
+            for x in 0..w {
+                if high.pixel(x, y) != chg.pixel(x, y) {
+                    diffs += 1;
+                }
+            }
+        }
+        assert!(diffs >= 25, "expected charging battery to differ visibly from non-charging");
+
+        let _ = battery_icon_image(82, false, 20, 0x555555, 0x555555, 0xd8d8d8);
+    }
+
+    #[test]
+    fn fill_rect_has_no_diagonal_alpha_seam_inside_battery_bar() {
+        let mut c = AaCanvas::new(32, 20, 0xd8d8d8, 0);
+        fill_rect(&mut c, 4.4, 4.4, 24.4, 15.6, 0x4e4e4e);
+        for y in 5..=14 {
+            for x in 5..=23 {
+                let px = c.pixel(x, y);
+                assert_eq!(
+                    px[3], 255,
+                    "diagonal seam detected inside fill_rect at ({x},{y}): {px:?}"
+                );
+            }
+        }
+        // Outside the rect must remain untouched
+        assert_eq!(c.pixel(3, 10)[3], 0);
+        assert_eq!(c.pixel(25, 10)[3], 0);
+        assert_eq!(c.pixel(14, 3)[3], 0);
+        assert_eq!(c.pixel(14, 16)[3], 0);
     }
 }

@@ -20,8 +20,11 @@ use renku_shell::bridge;
 use renku_shell::devices::{
     BluetoothDeviceInfo, BtConnState, WifiNetwork, bt_device_class_label, wifi_signal_bars_for,
 };
+use renku_shell::equalizer::{equalizer_bar_levels, equalizer_bar_pixel_heights};
 use renku_shell::i18n::Catalog;
-use renku_shell::icons::{ShellIcon, icon_image};
+use renku_shell::icons::{
+    ShellIcon, battery_fill_color, battery_icon_dims, battery_icon_image, icon_image,
+};
 use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, toggle_acquire};
 use renku_shell::media_thumb::{is_video_path, load_media_preview, parse_file_uri};
 use renku_shell::plugins::{self, ControlWidget, ControlWidgetKind};
@@ -134,6 +137,8 @@ struct ControlCenterView {
     last_sent_volume: f32,
     media_thumb: Option<Arc<RenderImage>>,
     media_thumb_uri: String,
+    eq_animating: bool,
+    eq_started_at: Instant,
     opened_at: Instant,
     dismiss_on_blur: bool,
     popover_width: f32,
@@ -216,11 +221,14 @@ impl ControlCenterView {
             last_sent_volume: initial_volume,
             media_thumb: None,
             media_thumb_uri: String::new(),
+            eq_animating: false,
+            eq_started_at: Instant::now(),
             opened_at: Instant::now(),
             dismiss_on_blur,
             popover_width,
         };
         view.refresh_media_thumbnail(cx);
+        view.ensure_equalizer_animation(cx);
         match initial_pane {
             ActivePane::Wifi => view.load_wifi_networks(false, cx),
             ActivePane::Bluetooth => {
@@ -544,6 +552,39 @@ impl ControlCenterView {
         self.status.media_position_us = refreshed.media_position_us;
     }
 
+    fn ensure_equalizer_animation(&mut self, cx: &mut Context<Self>) {
+        if !self.status.media_player_running || !self.status.media_playing || self.eq_animating {
+            return;
+        }
+        self.eq_animating = true;
+        self.eq_started_at = Instant::now();
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(65))
+                    .await;
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        let active =
+                            this.status.media_player_running && this.status.media_playing;
+                        if !active {
+                            this.eq_animating = false;
+                            return false;
+                        }
+                        if this.active_pane == ActivePane::Main {
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn trigger_media(&mut self, action: bridge::MediaAction, cx: &mut Context<Self>) {
         let ok = bridge::media_control(action);
         if ok {
@@ -553,6 +594,7 @@ impl ControlCenterView {
                 self.media_thumb_uri.clear();
             }
             self.refresh_media_thumbnail(cx);
+            self.ensure_equalizer_animation(cx);
 
             if action != bridge::MediaAction::TogglePlayPause {
                 // MediaPlayer switches tracks asynchronously on its playback
@@ -565,6 +607,7 @@ impl ControlCenterView {
                     let _ = weak.update(cx, |this, cx| {
                         this.sync_media_fields(&later);
                         this.refresh_media_thumbnail(cx);
+                        this.ensure_equalizer_animation(cx);
                         cx.notify();
                     });
                 })
@@ -2393,6 +2436,55 @@ impl Render for ControlCenterView {
 
         let media_name = self.status.media_display_name(&self.catalog);
         let media_subtitle = self.status.media_subtitle(&self.catalog);
+        let mut media_title_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px((6.0 * font_scale).round()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(m.plain_font))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(panel_text))
+                    .child(media_name),
+            );
+        if self.status.media_player_running && self.status.media_playing {
+            let eq_bar_w = (2.6 * font_scale).round().max(2.0);
+            let eq_gap = (2.0 * font_scale).round().max(2.0);
+            let eq_max_h = (15.0 * font_scale).round();
+            let eq_col = if is_dark {
+                blend_rgb(self.theme.control_highlight, 0xffffff, 0.30)
+            } else {
+                accent
+            };
+            let levels = equalizer_bar_levels(self.eq_started_at.elapsed().as_secs_f32(), true);
+            let heights = equalizer_bar_pixel_heights(levels, eq_bar_w, eq_max_h);
+            let mut eq_bars = div()
+                .id("cc-media-equalizer")
+                .h(px(eq_max_h))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(eq_gap));
+            for bar_h in heights {
+                eq_bars = eq_bars.child(
+                    div()
+                        .w(px(eq_bar_w))
+                        .h(px(bar_h.round()))
+                        .rounded(px(eq_bar_w * 0.5))
+                        .bg(rgb(eq_col)),
+                );
+            }
+            media_title_row = media_title_row.child(eq_bars);
+        }
+
         let media_card = div()
             .w_full()
             .p(px(card_pad))
@@ -2413,15 +2505,7 @@ impl Render for ControlCenterView {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(m.plain_font))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(panel_text))
-                            .child(media_name),
-                    )
+                    .child(media_title_row)
                     .child(
                         div()
                             .overflow_hidden()
@@ -2433,20 +2517,48 @@ impl Render for ControlCenterView {
             )
             .child(media_actions);
 
-        // Footer bar: Battery + Appearance button
-        let battery_label = if self.status.battery_present {
-            format!(
-                "{} {}%{}",
-                self.catalog.tr("Battery"),
-                self.status.battery_percent,
-                if self.status.battery_charging {
-                    format!(" · {}", self.catalog.tr("Charging"))
-                } else {
-                    String::new()
-                }
-            )
+        // Footer bar: Battery icon + percentage (when present) + Appearance button
+        let footer_left: gpui::AnyElement = if self.status.battery_present {
+            let pct = self.status.battery_percent.min(100);
+            let bat_h = (13.0 * font_scale).round() as u32;
+            let (bat_w, bat_h) = battery_icon_dims(bat_h);
+            let bat_fill = battery_fill_color(pct, self.status.battery_charging, muted, is_dark);
+            let pct_color = if !self.status.battery_charging && pct <= 20 {
+                bat_fill
+            } else {
+                muted
+            };
+            div()
+                .id("cc-battery-status")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px((6.0 * font_scale).round()))
+                .child(
+                    img(battery_icon_image(
+                        pct,
+                        self.status.battery_charging,
+                        bat_h,
+                        muted,
+                        bat_fill,
+                        panel_bg,
+                    ))
+                    .w(px(bat_w as f32))
+                    .h(px(bat_h as f32)),
+                )
+                .child(
+                    div()
+                        .text_size(px(m.sub_font))
+                        .text_color(rgb(pct_color))
+                        .child(format!("{pct}%")),
+                )
+                .into_any_element()
         } else {
-            "RenkuOS".to_string()
+            div()
+                .text_size(px(m.sub_font))
+                .text_color(rgb(muted))
+                .child("RenkuOS")
+                .into_any_element()
         };
 
         let footer = div()
@@ -2456,12 +2568,7 @@ impl Render for ControlCenterView {
             .flex_row()
             .items_center()
             .justify_between()
-            .child(
-                div()
-                    .text_size(px(m.sub_font))
-                    .text_color(rgb(muted))
-                    .child(battery_label),
-            )
+            .child(footer_left)
             .child(
                 div()
                     .id("cc-open-appearance")
