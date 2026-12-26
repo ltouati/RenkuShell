@@ -34,6 +34,10 @@ mod sys {
         pub media_player_running: u8,
         pub media_playing: u8,
         pub media_title: [c_char; 96],
+        pub media_author: [c_char; 96],
+        pub media_album: [c_char; 96],
+        pub media_uri: [c_char; 512],
+        pub media_position_us: i64,
         pub dnd_enabled: u8,
         pub dark_mode: u8,
     }
@@ -59,6 +63,10 @@ mod sys {
                 media_player_running: 0,
                 media_playing: 0,
                 media_title: [0; 96],
+                media_author: [0; 96],
+                media_album: [0; 96],
+                media_uri: [0; 512],
+                media_position_us: 0,
                 dnd_enabled: 0,
                 dark_mode: 0,
             }
@@ -101,6 +109,12 @@ mod sys {
         pub fn renku_shell_set_volume(normalized: f32, muted: u8) -> i32;
         pub fn renku_shell_query_status(out: *mut RenkuShellStatusRaw) -> i32;
         pub fn renku_shell_media_control(action: i32) -> i32;
+        pub fn renku_shell_decode_media_thumbnail(
+            path: *const c_char,
+            position_us: i64,
+            out_bgra: *mut u8,
+            target_dim: u32,
+        ) -> i32;
         pub fn renku_shell_install_tray(addon_path: *const c_char) -> i32;
         pub fn renku_shell_remove_tray() -> i32;
     }
@@ -331,12 +345,43 @@ pub fn query_status() -> SystemStatus {
                 media_player_running: raw.media_player_running != 0,
                 media_playing: raw.media_playing != 0,
                 media_title: unsafe { sys::c_buf_to_string(&raw.media_title) },
+                media_author: unsafe { sys::c_buf_to_string(&raw.media_author) },
+                media_album: unsafe { sys::c_buf_to_string(&raw.media_album) },
+                media_uri: unsafe { sys::c_buf_to_string(&raw.media_uri) },
+                media_position_us: raw.media_position_us,
                 dnd_enabled: raw.dnd_enabled != 0,
                 dark_mode: raw.dark_mode != 0,
             };
         }
     }
     SystemStatus::default()
+}
+
+/// Decodes a `target_dim × target_dim` BGRA snapshot of a video frame or
+/// embedded audio cover art via Haiku's native `BMediaFile`.
+pub fn decode_media_thumbnail(path: &str, position_us: i64, target_dim: u32) -> Option<Vec<u8>> {
+    #[cfg(target_os = "haiku")]
+    {
+        let dim = target_dim.clamp(16, 256);
+        let cpath = sys::to_cstring(path)?;
+        let mut buf = vec![0u8; (dim as usize) * (dim as usize) * 4];
+        let rc = unsafe {
+            sys::renku_shell_decode_media_thumbnail(
+                cpath.as_ptr(),
+                position_us,
+                buf.as_mut_ptr(),
+                dim,
+            )
+        };
+        if rc == 0 {
+            return Some(buf);
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (path, position_us, target_dim);
+    }
+    None
 }
 
 /// Action sent to Haiku's `MediaPlayer` via its official `MainWin` scripting API.

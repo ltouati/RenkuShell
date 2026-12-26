@@ -2460,9 +2460,11 @@ dependencies = [
  "cc",
  "gpui",
  "gpui-renku",
+ "image",
  "libc",
  "renku-kit",
  "renku-window",
+ "smallvec",
 ]
 
 [[package]]

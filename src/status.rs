@@ -28,6 +28,10 @@ pub struct SystemStatus {
     pub media_player_running: bool,
     pub media_playing: bool,
     pub media_title: String,
+    pub media_author: String,
+    pub media_album: String,
+    pub media_uri: String,
+    pub media_position_us: i64,
     pub dnd_enabled: bool,
     pub dark_mode: bool,
 }
@@ -53,24 +57,57 @@ impl Default for SystemStatus {
             media_player_running: false,
             media_playing: false,
             media_title: String::new(),
+            media_author: String::new(),
+            media_album: String::new(),
+            media_uri: String::new(),
+            media_position_us: 0,
             dnd_enabled: false,
             dark_mode: false,
         }
     }
 }
 
+fn clean_media_field(raw: &str) -> Option<&str> {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.eq_ignore_ascii_case("<untitled>")
+        || t.eq_ignore_ascii_case("<unknown>")
+        || t.eq_ignore_ascii_case("MediaPlayer")
+        || t.eq_ignore_ascii_case("Media Player")
+    {
+        None
+    } else {
+        Some(t)
+    }
+}
+
 impl SystemStatus {
-    /// Friendly subtitle for the Now Playing card (live track title when
-    /// loaded, otherwise localized "Media Player").
-    pub fn media_subtitle(&self, catalog: &Catalog) -> String {
-        let trimmed = self.media_title.trim();
-        if trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("MediaPlayer")
-            || trimmed.eq_ignore_ascii_case("Media Player")
+    /// Primary bold title for the Now Playing card: real track title, else
+    /// file leaf from URI, else localized "Now Playing".
+    pub fn media_display_name(&self, catalog: &Catalog) -> String {
+        if let Some(title) = clean_media_field(&self.media_title) {
+            return title.to_string();
+        }
+        if let Some(path) = crate::media_thumb::parse_file_uri(&self.media_uri)
+            && let Some(leaf) = path.file_name().and_then(|n| n.to_str())
+            && !leaf.is_empty()
         {
-            catalog.tr("Media Player").to_string()
-        } else {
-            trimmed.to_string()
+            return leaf.to_string();
+        }
+        catalog.tr("Now Playing").to_string()
+    }
+
+    /// Friendly secondary subtitle for the Now Playing card: Author / Album
+    /// when embedded, else localized "Media Player".
+    pub fn media_subtitle(&self, catalog: &Catalog) -> String {
+        match (
+            clean_media_field(&self.media_author),
+            clean_media_field(&self.media_album),
+        ) {
+            (Some(a), Some(b)) => format!("{a} · {b}"),
+            (Some(a), None) => a.to_string(),
+            (None, Some(b)) => b.to_string(),
+            (None, None) => catalog.tr("Media Player").to_string(),
         }
     }
     /// Human-friendly network subtitle that never exposes raw kernel driver
@@ -363,13 +400,22 @@ mod tests {
     }
 
     #[test]
-    fn media_subtitle_shows_live_track_or_falls_back_cleanly() {
+    fn media_name_and_subtitle_sanitize_placeholders_and_show_live_metadata() {
         let fr = Catalog::for_locale("fr_FR.UTF-8");
         let mut st = SystemStatus::default();
+        assert_eq!(st.media_display_name(&fr), "Lecture en cours");
         assert_eq!(st.media_subtitle(&fr), "Lecteur multimédia");
-        st.media_title = "MediaPlayer".to_string();
+
+        st.media_title = "<untitled>".to_string();
+        st.media_author = "<unknown>".to_string();
+        st.media_uri = "file:///boot/home/Desktop/QuickLook%20Test/30_video_cockatoo.mp4".to_string();
+        assert_eq!(st.media_display_name(&fr), "30_video_cockatoo.mp4");
         assert_eq!(st.media_subtitle(&fr), "Lecteur multimédia");
-        st.media_title = "32_audio_pcm.wav".to_string();
-        assert_eq!(st.media_subtitle(&fr), "32_audio_pcm.wav");
+
+        st.media_title = "Cockatoo Flight".to_string();
+        st.media_author = "Nature Lab".to_string();
+        st.media_album = "4K Demos".to_string();
+        assert_eq!(st.media_display_name(&fr), "Cockatoo Flight");
+        assert_eq!(st.media_subtitle(&fr), "Nature Lab · 4K Demos");
     }
 }

@@ -18,8 +18,12 @@
 #include <Drivers.h>
 #include <Entry.h>
 #include <InterfaceDefs.h>
+#include <MediaDefs.h>
+#include <MediaFile.h>
+#include <MediaFormats.h>
 #include <MediaNode.h>
 #include <MediaRoster.h>
+#include <MediaTrack.h>
 #include <Message.h>
 #include <Messenger.h>
 #include <Notification.h>
@@ -40,10 +44,13 @@
 #include <sys/sockio.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <new>
+#include <vector>
 
 namespace {
 
@@ -169,42 +176,159 @@ struct MixerControls {
 	}
 };
 
+struct MediaTrackInfo {
+	bool    playing = false;
+	char    title[96] = {};
+	char    author[96] = {};
+	char    album[96] = {};
+	char    uri[512] = {};
+	int64_t position_us = 0;
+};
+
 static bool
-find_media_player_window(BMessenger& player, int32* outIndex, bool* outPlaying,
-	char* outTitle, size_t titleCap)
+get_track_string_prop(BMessenger& player, int32 winIdx, const char* prop,
+	char* out, size_t cap)
+{
+	if (out == nullptr || cap == 0)
+		return false;
+	BMessage req(B_GET_PROPERTY);
+	req.AddSpecifier(prop);
+	req.AddSpecifier("CurrentTrack");
+	req.AddSpecifier("Window", winIdx);
+	BMessage reply;
+	const char* val = nullptr;
+	if (player.SendMessage(&req, &reply, kIpcTimeout, kIpcTimeout) == B_OK
+		&& reply.FindString("result", &val) == B_OK
+		&& val != nullptr && val[0] != '\0') {
+		copy_str(out, cap, val);
+		return true;
+	}
+	return false;
+}
+
+static bool
+is_placeholder_meta(const char* s)
+{
+	return s == nullptr || s[0] == '\0'
+		|| std::strcmp(s, "<untitled>") == 0
+		|| std::strcmp(s, "<unknown>") == 0
+		|| std::strcmp(s, "MediaPlayer") == 0;
+}
+
+static bool
+find_media_player_window(BMessenger& player, int32* outIndex,
+	MediaTrackInfo* outInfo)
 {
 	if (!player.IsValid())
 		return false;
 
-	// Probe up to 8 MediaPlayer windows to locate the active MainWin (skipping
-	// Playlist / Info / Settings windows which do not expose IsPlaying).
-	for (int32 i = 0; i < 8; ++i) {
+	// Determine total MediaPlayer window count (capped at 32) so multi-window
+	// playback sessions (each MainWin also spawns Playlist/Settings windows)
+	// are fully scanned without wasting IPC calls.
+	int32 winCount = 16;
+	{
+		BMessage cReq(B_COUNT_PROPERTIES);
+		cReq.AddSpecifier("Window");
+		BMessage cReply;
+		int32 cnt = 0;
+		if (player.SendMessage(&cReq, &cReply, kIpcTimeout, kIpcTimeout) == B_OK
+			&& cReply.FindInt32("result", &cnt) == B_OK && cnt > 0) {
+			winCount = std::min<int32>(cnt, 32);
+		}
+	}
+
+	int32 bestIdx = -1;
+	int32 bestScore = -1;
+	bool bestPlaying = false;
+	char bestUri[512] = {};
+
+	for (int32 i = 0; i < winCount; ++i) {
 		BMessage req(B_GET_PROPERTY);
 		req.AddSpecifier("IsPlaying");
 		req.AddSpecifier("Window", i);
 		BMessage reply;
 		bool playing = false;
-		if (player.SendMessage(&req, &reply, kIpcTimeout, kIpcTimeout) == B_OK
-			&& reply.FindBool("result", &playing) == B_OK) {
-			if (outIndex != nullptr)
-				*outIndex = i;
-			if (outPlaying != nullptr)
-				*outPlaying = playing;
-			if (outTitle != nullptr && titleCap > 0) {
-				BMessage tReq(B_GET_PROPERTY);
-				tReq.AddSpecifier("Title");
-				tReq.AddSpecifier("Window", i);
-				BMessage tReply;
-				const char* title = nullptr;
-				if (player.SendMessage(&tReq, &tReply, kIpcTimeout, kIpcTimeout) == B_OK
-					&& tReply.FindString("result", &title) == B_OK) {
-					copy_str(outTitle, titleCap, title);
-				}
-			}
-			return true;
+		if (player.SendMessage(&req, &reply, kIpcTimeout, kIpcTimeout) != B_OK
+			|| reply.FindBool("result", &playing) != B_OK) {
+			continue; // Not a MainWin (Playlist / Settings / Info window)
+		}
+
+		bool active = false;
+		{
+			BMessage aReq(B_GET_PROPERTY);
+			aReq.AddSpecifier("Active");
+			aReq.AddSpecifier("Window", i);
+			BMessage aReply;
+			if (player.SendMessage(&aReq, &aReply, kIpcTimeout, kIpcTimeout) == B_OK)
+				aReply.FindBool("result", &active);
+		}
+
+		char candUri[512] = {};
+		bool hasUri = get_track_string_prop(player, i, "URI", candUri, sizeof(candUri));
+
+		// Priority: actively playing (+100) > active window (+20) > has loaded
+		// track (+4). Ties (>=) prefer the most recently opened MainWin (higher i),
+		// which matters when Control Center itself steals focus on open.
+		int32 score = (playing ? 100 : 0) + (active ? 20 : 0) + (hasUri ? 4 : 0);
+		if (score >= bestScore) {
+			bestScore = score;
+			bestIdx = i;
+			bestPlaying = playing;
+			copy_str(bestUri, sizeof(bestUri), candUri);
 		}
 	}
-	return false;
+
+	if (bestIdx < 0)
+		return false;
+
+	if (outIndex != nullptr)
+		*outIndex = bestIdx;
+
+	if (outInfo != nullptr) {
+		outInfo->playing = bestPlaying;
+		copy_str(outInfo->uri, sizeof(outInfo->uri), bestUri);
+
+		// CurrentTrack Title / Author / Album
+		char trackTitle[96] = {};
+		if (get_track_string_prop(player, bestIdx, "Title", trackTitle, sizeof(trackTitle))
+			&& !is_placeholder_meta(trackTitle)) {
+			copy_str(outInfo->title, sizeof(outInfo->title), trackTitle);
+		} else {
+			BMessage tReq(B_GET_PROPERTY);
+			tReq.AddSpecifier("Title");
+			tReq.AddSpecifier("Window", bestIdx);
+			BMessage tReply;
+			const char* winTitle = nullptr;
+			if (player.SendMessage(&tReq, &tReply, kIpcTimeout, kIpcTimeout) == B_OK
+				&& tReply.FindString("result", &winTitle) == B_OK
+				&& !is_placeholder_meta(winTitle)) {
+				copy_str(outInfo->title, sizeof(outInfo->title), winTitle);
+			}
+		}
+
+		char author[96] = {};
+		if (get_track_string_prop(player, bestIdx, "Author", author, sizeof(author))
+			&& !is_placeholder_meta(author)) {
+			copy_str(outInfo->author, sizeof(outInfo->author), author);
+		}
+
+		char album[96] = {};
+		if (get_track_string_prop(player, bestIdx, "Album", album, sizeof(album))
+			&& !is_placeholder_meta(album)) {
+			copy_str(outInfo->album, sizeof(outInfo->album), album);
+		}
+
+		BMessage pReq(B_GET_PROPERTY);
+		pReq.AddSpecifier("Position");
+		pReq.AddSpecifier("Window", bestIdx);
+		BMessage pReply;
+		int64 pos = 0;
+		if (player.SendMessage(&pReq, &pReply, kIpcTimeout, kIpcTimeout) == B_OK
+			&& pReply.FindInt64("result", &pos) == B_OK && pos > 0) {
+			outInfo->position_us = pos;
+		}
+	}
+	return true;
 }
 
 } // namespace
@@ -230,6 +354,10 @@ struct RenkuShellStatusRaw {
 	uint8_t  media_player_running;
 	uint8_t  media_playing;
 	char     media_title[96];
+	char     media_author[96];
+	char     media_album[96];
+	char     media_uri[512];
+	int64_t  media_position_us;
 	uint8_t  dnd_enabled;
 	uint8_t  dark_mode;
 };
@@ -639,16 +767,20 @@ renku_shell_query_status(RenkuShellStatusRaw* out)
 		}
 	}
 
-	// 8. Bluetooth & MediaPlayer running status + live playback/title state
+	// 8. Bluetooth & MediaPlayer running status + live playback/title/URI state
 	if (be_roster != nullptr) {
 		out->bluetooth_running = be_roster->IsRunning(kBluetoothServerSig) ? 1 : 0;
 		out->media_player_running = be_roster->IsRunning(kMediaPlayerSig) ? 1 : 0;
 		if (out->media_player_running != 0) {
 			BMessenger player(kMediaPlayerSig);
-			bool playing = false;
-			if (find_media_player_window(player, nullptr, &playing,
-					out->media_title, sizeof(out->media_title))) {
-				out->media_playing = playing ? 1 : 0;
+			MediaTrackInfo info;
+			if (find_media_player_window(player, nullptr, &info)) {
+				out->media_playing = info.playing ? 1 : 0;
+				copy_str(out->media_title, sizeof(out->media_title), info.title);
+				copy_str(out->media_author, sizeof(out->media_author), info.author);
+				copy_str(out->media_album, sizeof(out->media_album), info.album);
+				copy_str(out->media_uri, sizeof(out->media_uri), info.uri);
+				out->media_position_us = info.position_us;
 			}
 		}
 	}
@@ -662,7 +794,7 @@ renku_shell_media_control(int32_t action)
 	// action: 0 = TogglePlaying, 1 = Next, 2 = Prev
 	BMessenger player(kMediaPlayerSig);
 	int32 windowIdx = 0;
-	if (!find_media_player_window(player, &windowIdx, nullptr, nullptr, 0))
+	if (!find_media_player_window(player, &windowIdx, nullptr))
 		return -1;
 
 	const char* prop = (action == 1) ? "Next"
@@ -677,6 +809,149 @@ renku_shell_media_control(int32_t action)
 	int32 err = B_OK;
 	if (reply.FindInt32("error", &err) == B_OK && err != B_OK)
 		return -3;
+	return 0;
+}
+
+int32_t
+renku_shell_decode_media_thumbnail(const char* path, int64_t position_us,
+	uint8_t* out_bgra, uint32_t target_dim)
+{
+	if (path == nullptr || path[0] == '\0' || out_bgra == nullptr
+		|| target_dim < 16 || target_dim > 256) {
+		return -1;
+	}
+
+	entry_ref ref;
+	if (get_ref_for_path(path, &ref) != B_OK)
+		return -2;
+
+	BMediaFile* file = new (std::nothrow) BMediaFile(&ref);
+	if (file == nullptr || file->InitCheck() != B_OK) {
+		delete file;
+		return -3;
+	}
+
+	BMediaTrack* videoTrack = nullptr;
+	media_format encFmt;
+	int32 trackCount = std::min<int32>(file->CountTracks(), 32);
+	for (int32 i = 0; i < trackCount; ++i) {
+		BMediaTrack* track = file->TrackAt(i);
+		if (track == nullptr)
+			continue;
+		encFmt.Clear();
+		if (track->EncodedFormat(&encFmt) == B_OK
+			&& (encFmt.type == B_MEDIA_ENCODED_VIDEO
+				|| encFmt.type == B_MEDIA_RAW_VIDEO)) {
+			videoTrack = track;
+			break;
+		}
+		file->ReleaseTrack(track);
+	}
+
+	if (videoTrack == nullptr) {
+		delete file;
+		return -4;
+	}
+
+	uint32_t w = (encFmt.type == B_MEDIA_RAW_VIDEO)
+		? encFmt.u.raw_video.display.line_width
+		: encFmt.u.encoded_video.output.display.line_width;
+	uint32_t h = (encFmt.type == B_MEDIA_RAW_VIDEO)
+		? encFmt.u.raw_video.display.line_count
+		: encFmt.u.encoded_video.output.display.line_count;
+	if (w == 0 || h == 0 || w > 8192 || h > 8192) {
+		file->ReleaseTrack(videoTrack);
+		delete file;
+		return -5;
+	}
+
+	media_format decFmt;
+	decFmt.Clear();
+	decFmt.type = B_MEDIA_RAW_VIDEO;
+	decFmt.u.raw_video.display.format = B_RGB32;
+	decFmt.u.raw_video.display.line_width = w;
+	decFmt.u.raw_video.display.line_count = h;
+	decFmt.u.raw_video.display.bytes_per_row = w * 4;
+	if (videoTrack->DecodedFormat(&decFmt) != B_OK
+		|| decFmt.type != B_MEDIA_RAW_VIDEO
+		|| (decFmt.u.raw_video.display.format != B_RGB32
+			&& decFmt.u.raw_video.display.format != B_RGBA32)) {
+		file->ReleaseTrack(videoTrack);
+		delete file;
+		return -6;
+	}
+
+	uint32_t dw = decFmt.u.raw_video.display.line_width;
+	uint32_t dh = decFmt.u.raw_video.display.line_count;
+	uint32_t stride = std::max<uint32_t>(decFmt.u.raw_video.display.bytes_per_row, dw * 4U);
+	if (dw == 0 || dh == 0 || dw > 8192 || dh > 8192
+		|| stride > 65536 || static_cast<uint64_t>(stride) * dh > 64ULL * 1024ULL * 1024ULL) {
+		file->ReleaseTrack(videoTrack);
+		delete file;
+		return -7;
+	}
+
+	int64 totalFrames = videoTrack->CountFrames();
+	bigtime_t dur = videoTrack->Duration();
+	bool didSeek = false;
+	if (totalFrames > 1) {
+		bigtime_t seekTarget = position_us > 0
+			? static_cast<bigtime_t>(position_us)
+			: (dur > 5000000LL ? 1000000LL : (dur / 4));
+		if (seekTarget > 0 && (dur <= 0 || seekTarget < dur)) {
+			didSeek = (videoTrack->SeekToTime(&seekTarget, B_MEDIA_SEEK_CLOSEST_BACKWARD) == B_OK);
+		}
+	}
+
+	std::vector<uint8_t> raw(static_cast<size_t>(stride) * static_cast<size_t>(dh), 0);
+	int64 framesRead = 1;
+	media_header mh = {};
+	status_t readSt = videoTrack->ReadFrames(raw.data(), &framesRead, &mh);
+	if ((readSt != B_OK || framesRead <= 0) && didSeek) {
+		int64 zero = 0;
+		if (videoTrack->SeekToFrame(&zero) == B_OK) {
+			framesRead = 1;
+			readSt = videoTrack->ReadFrames(raw.data(), &framesRead, &mh);
+		}
+	}
+	file->ReleaseTrack(videoTrack);
+	delete file;
+
+	if (readSt != B_OK || framesRead <= 0)
+		return -8;
+
+	// Center-crop to square and box-average into target_dim x target_dim BGRA
+	uint32_t side = std::min(dw, dh);
+	uint32_t cropX = (dw - side) / 2;
+	uint32_t cropY = (dh - side) / 2;
+	for (uint32_t dy = 0; dy < target_dim; ++dy) {
+		uint32_t sy0 = cropY + static_cast<uint32_t>((static_cast<uint64_t>(dy) * side) / target_dim);
+		uint32_t sy1 = cropY + static_cast<uint32_t>((static_cast<uint64_t>(dy + 1) * side) / target_dim);
+		if (sy1 <= sy0) sy1 = std::min(cropY + side, sy0 + 1);
+		for (uint32_t dx = 0; dx < target_dim; ++dx) {
+			uint32_t sx0 = cropX + static_cast<uint32_t>((static_cast<uint64_t>(dx) * side) / target_dim);
+			uint32_t sx1 = cropX + static_cast<uint32_t>((static_cast<uint64_t>(dx + 1) * side) / target_dim);
+			if (sx1 <= sx0) sx1 = std::min(cropX + side, sx0 + 1);
+
+			uint64_t sb = 0, sg = 0, sr = 0, cnt = 0;
+			for (uint32_t sy = sy0; sy < sy1; ++sy) {
+				const uint8_t* row = raw.data() + static_cast<size_t>(sy) * stride;
+				for (uint32_t sx = sx0; sx < sx1; ++sx) {
+					const uint8_t* px = row + static_cast<size_t>(sx) * 4;
+					sb += px[0];
+					sg += px[1];
+					sr += px[2];
+					++cnt;
+				}
+			}
+			if (cnt == 0) cnt = 1;
+			uint8_t* dst = out_bgra + (static_cast<size_t>(dy) * target_dim + dx) * 4;
+			dst[0] = static_cast<uint8_t>(sb / cnt);
+			dst[1] = static_cast<uint8_t>(sg / cnt);
+			dst[2] = static_cast<uint8_t>(sr / cnt);
+			dst[3] = 255;
+		}
+	}
 	return 0;
 }
 

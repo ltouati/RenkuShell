@@ -7,9 +7,10 @@
 #![forbid(unsafe_code)]
 
 use gpui::{
-    App, AppContext, Application, Bounds, Context, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
-    Styled, Window, WindowBounds, WindowKind, WindowOptions, div, img, point, px, rgb, size,
+    App, AppContext, Application, Bounds, Context, ImageSource, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
+    RenderImage, SharedString, Styled, Window, WindowBounds, WindowKind, WindowOptions, div, img,
+    point, px, rgb, size,
 };
 use renku_kit::{
     B_DARKEN_2_TINT, ControlState, HaikuTheme, SliderState, renku_smooth_slider, tint_color,
@@ -19,8 +20,10 @@ use renku_shell::bridge;
 use renku_shell::i18n::Catalog;
 use renku_shell::icons::{ShellIcon, icon_image};
 use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, toggle_acquire};
+use renku_shell::media_thumb::{is_video_path, load_media_preview, parse_file_uri};
 use renku_shell::status::{SystemStatus, blend_rgb, contrast_on, ensure_white_text_accent};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const BASE_POPOVER_WIDTH: f32 = 396.0;
@@ -52,6 +55,8 @@ struct ControlCenterView {
     volume_slider: SliderState,
     last_sent_brightness: f32,
     last_sent_volume: f32,
+    media_thumb: Option<Arc<RenderImage>>,
+    media_thumb_uri: String,
     opened_at: Instant,
     dismiss_on_blur: bool,
     popover_width: f32,
@@ -94,7 +99,7 @@ impl ControlCenterView {
         })
         .detach();
 
-        Self {
+        let mut view = Self {
             theme,
             catalog,
             status,
@@ -102,10 +107,63 @@ impl ControlCenterView {
             volume_slider: SliderState::new(initial_volume),
             last_sent_brightness: initial_brightness,
             last_sent_volume: initial_volume,
+            media_thumb: None,
+            media_thumb_uri: String::new(),
             opened_at: Instant::now(),
             dismiss_on_blur,
             popover_width,
+        };
+        view.refresh_media_thumbnail(cx);
+        view
+    }
+
+    fn refresh_media_thumbnail(&mut self, cx: &mut Context<Self>) {
+        if !self.status.media_player_running || self.status.media_uri.trim().is_empty() {
+            self.media_thumb = None;
+            self.media_thumb_uri.clear();
+            return;
         }
+        let uri = self.status.media_uri.clone();
+        if uri == self.media_thumb_uri && self.media_thumb.is_some() {
+            return;
+        }
+        self.media_thumb = None;
+        self.media_thumb_uri = uri.clone();
+        let pos_us = self.status.media_position_us;
+
+        let bg_task = cx
+            .background_executor()
+            .spawn(async move { load_media_preview(&uri, pos_us, 80) });
+        let expected_uri = self.media_thumb_uri.clone();
+        cx.spawn(async move |weak, cx| {
+            let preview = bg_task.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.media_thumb_uri == expected_uri {
+                    this.media_thumb = preview.thumbnail;
+                    if let Some(tag_title) = preview.title {
+                        let leaf = parse_file_uri(&expected_uri)
+                            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+                        if this.status.media_title.trim().is_empty()
+                            || leaf.as_deref() == Some(this.status.media_title.trim())
+                        {
+                            this.status.media_title = tag_title;
+                        }
+                    }
+                    if this.status.media_author.trim().is_empty()
+                        && let Some(author) = preview.author
+                    {
+                        this.status.media_author = author;
+                    }
+                    if this.status.media_album.trim().is_empty()
+                        && let Some(album) = preview.album
+                    {
+                        this.status.media_album = album;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn toggle_dark_mode(&mut self, cx: &mut Context<Self>) {
@@ -178,13 +236,42 @@ impl ControlCenterView {
         cx.quit();
     }
 
+    fn sync_media_fields(&mut self, refreshed: &SystemStatus) {
+        self.status.media_player_running = refreshed.media_player_running;
+        self.status.media_playing = refreshed.media_playing;
+        self.status.media_title = refreshed.media_title.clone();
+        self.status.media_author = refreshed.media_author.clone();
+        self.status.media_album = refreshed.media_album.clone();
+        self.status.media_uri = refreshed.media_uri.clone();
+        self.status.media_position_us = refreshed.media_position_us;
+    }
+
     fn trigger_media(&mut self, action: bridge::MediaAction, cx: &mut Context<Self>) {
         let ok = bridge::media_control(action);
         if ok {
             let refreshed = bridge::query_status();
-            self.status.media_player_running = refreshed.media_player_running;
-            self.status.media_playing = refreshed.media_playing;
-            self.status.media_title = refreshed.media_title;
+            self.sync_media_fields(&refreshed);
+            if action != bridge::MediaAction::TogglePlayPause {
+                self.media_thumb_uri.clear();
+            }
+            self.refresh_media_thumbnail(cx);
+
+            if action != bridge::MediaAction::TogglePlayPause {
+                // MediaPlayer switches tracks asynchronously on its playback
+                // thread; follow up once so title & artwork reflect the new track.
+                cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(140))
+                        .await;
+                    let later = bridge::query_status();
+                    let _ = weak.update(cx, |this, cx| {
+                        this.sync_media_fields(&later);
+                        this.refresh_media_thumbnail(cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
         }
         cx.notify();
     }
@@ -912,6 +999,59 @@ impl Render for ControlCenterView {
             );
         }
 
+        let thumb_sz = (40.0 * font_scale).round();
+        let thumb_icon_sz = (20.0 * font_scale).round() as u32;
+        let is_video = parse_file_uri(&self.status.media_uri)
+            .is_some_and(|p| is_video_path(&p));
+        let art_bg = if self.status.media_player_running {
+            blend_rgb(accent, card_bg, if is_dark { 0.65 } else { 0.82 })
+        } else {
+            circle_off
+        };
+        let art_fg = if self.status.media_player_running {
+            if is_dark { 0xf2f2f2 } else { accent }
+        } else {
+            muted
+        };
+        let media_thumb_el = if let Some(thumb) = self.media_thumb.clone() {
+            div()
+                .w(px(thumb_sz))
+                .h(px(thumb_sz))
+                .rounded(px(4.0))
+                .overflow_hidden()
+                .flex_shrink_0()
+                .border_1()
+                .border_color(rgb(card_border))
+                .child(
+                    img(ImageSource::Render(thumb))
+                        .w(px(thumb_sz))
+                        .h(px(thumb_sz)),
+                )
+        } else {
+            let fallback_icon = if is_video {
+                ShellIcon::VideoReel
+            } else {
+                ShellIcon::MusicNote
+            };
+            div()
+                .w(px(thumb_sz))
+                .h(px(thumb_sz))
+                .rounded(px(4.0))
+                .flex_shrink_0()
+                .bg(rgb(art_bg))
+                .border_1()
+                .border_color(rgb(card_border))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(icon_image(fallback_icon, thumb_icon_sz, art_fg, art_bg))
+                        .w(px(thumb_icon_sz as f32))
+                        .h(px(thumb_icon_sz as f32)),
+                )
+        };
+
+        let media_name = self.status.media_display_name(&self.catalog);
         let media_subtitle = self.status.media_subtitle(&self.catalog);
         let media_card = div()
             .w_full()
@@ -925,6 +1065,7 @@ impl Render for ControlCenterView {
             .items_center()
             .justify_between()
             .gap(px(gap_sm))
+            .child(media_thumb_el)
             .child(
                 div()
                     .flex_1()
@@ -939,9 +1080,7 @@ impl Render for ControlCenterView {
                             .text_size(px(m.plain_font))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(rgb(panel_text))
-                            .child(SharedString::from(
-                                self.catalog.tr("Now Playing").to_string(),
-                            )),
+                            .child(media_name),
                     )
                     .child(
                         div()

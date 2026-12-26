@@ -9,5 +9,6 @@ pub mod bridge;
 pub mod i18n;
 pub mod icons;
 pub mod instance;
+pub mod media_thumb;
 pub mod notifications;
 pub mod status;

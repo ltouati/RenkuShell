@@ -27,6 +27,8 @@ pub enum ShellIcon {
     Pause,
     PrevTrack,
     NextTrack,
+    MusicNote,
+    VideoReel,
     Bell,
 }
 
@@ -70,6 +72,8 @@ pub fn draw_icon_canvas(icon: ShellIcon, size_px: u32, fg: u32, bg: u32) -> AaCa
         ShellIcon::Pause => draw_pause(&mut c, s, fg),
         ShellIcon::PrevTrack => draw_prev_track(&mut c, s, fg),
         ShellIcon::NextTrack => draw_next_track(&mut c, s, fg),
+        ShellIcon::MusicNote => draw_music_note(&mut c, s, fg),
+        ShellIcon::VideoReel => draw_video_reel(&mut c, s, fg),
         ShellIcon::Bell => draw_bell(&mut c, s, fg),
     }
 
@@ -313,6 +317,37 @@ fn draw_next_track(c: &mut AaCanvas, s: f32, fg: u32) {
     c.stroke_line(s * 0.78, s * 0.24, s * 0.78, s * 0.76, stroke, fg);
 }
 
+fn draw_music_note(c: &mut AaCanvas, s: f32, fg: u32) {
+    let stem_w = (s * 0.085).max(1.4);
+    let beam_w = (s * 0.12).max(1.8);
+    // Two beamed eighth notes
+    c.fill_circle(s * 0.30, s * 0.74, s * 0.115, fg);
+    c.fill_circle(s * 0.68, s * 0.67, s * 0.115, fg);
+    c.stroke_line(s * 0.39, s * 0.72, s * 0.39, s * 0.28, stem_w, fg);
+    c.stroke_line(s * 0.77, s * 0.65, s * 0.77, s * 0.21, stem_w, fg);
+    c.stroke_line(s * 0.39, s * 0.28, s * 0.77, s * 0.21, beam_w, fg);
+}
+
+fn draw_video_reel(c: &mut AaCanvas, s: f32, fg: u32) {
+    let stroke = (s * 0.08).max(1.3);
+    // Film frame rectangle outline
+    let x0 = s * 0.16;
+    let x1 = s * 0.84;
+    let y0 = s * 0.22;
+    let y1 = s * 0.78;
+    c.stroke_line(x0, y0, x1, y0, stroke, fg);
+    c.stroke_line(x1, y0, x1, y1, stroke, fg);
+    c.stroke_line(x1, y1, x0, y1, stroke, fg);
+    c.stroke_line(x0, y1, x0, y0, stroke, fg);
+    // Centered play triangle inside frame
+    c.fill_triangle(
+        (s * 0.42, s * 0.36),
+        (s * 0.66, s * 0.50),
+        (s * 0.42, s * 0.64),
+        fg,
+    );
+}
+
 fn draw_bell(c: &mut AaCanvas, s: f32, fg: u32) {
     let cx = s * 0.50;
     let stroke = (s * 0.085).max(1.4);
@@ -372,6 +407,8 @@ mod tests {
             ShellIcon::Pause,
             ShellIcon::PrevTrack,
             ShellIcon::NextTrack,
+            ShellIcon::MusicNote,
+            ShellIcon::VideoReel,
             ShellIcon::Bell,
         ];
         for icon in icons {
