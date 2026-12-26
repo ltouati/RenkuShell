@@ -16,7 +16,7 @@ use image::{Frame, RgbaImage};
 use renku_kit::{
     B_DARKEN_2_TINT, HaikuTheme, ScrollBarState, renku_vertical_scrollbar, tint_color,
 };
-use renku_shell::anchor::{SurfaceRect, compute_drawer_rect_sized};
+use renku_shell::anchor::{SurfaceRect, compute_drawer_rect_sized, shell_popover_window_flags};
 use renku_shell::bridge;
 use renku_shell::i18n::Catalog;
 use renku_shell::icons::{ShellIcon, icon_image};
@@ -1510,6 +1510,7 @@ fn main() {
 
     let platform = gpui_renku::RenkuPlatform::new("application/x-vnd.RenkuOS-NotificationCenter")
         .expect("failed to initialize RenkuPlatform");
+    let platform_for_run = platform.clone();
     let app = Application::with_platform(platform);
     app.run(move |cx: &mut App| {
         let theme = HaikuTheme::from_system();
@@ -1525,6 +1526,7 @@ fn main() {
             height,
         } = compute_drawer_rect_sized(layout, drawer_w, drawer_max_h);
 
+        platform_for_run.set_next_window_flags(shell_popover_window_flags());
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(x), px(y)),

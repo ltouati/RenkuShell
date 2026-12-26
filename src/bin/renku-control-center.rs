@@ -16,7 +16,7 @@ use renku_kit::{
     B_DARKEN_2_TINT, ControlState, HaikuTheme, SliderState, TextInputState, renku_smooth_slider,
     tint_color,
 };
-use renku_shell::anchor::{SurfaceRect, compute_popover_rect};
+use renku_shell::anchor::{SurfaceRect, compute_popover_rect, shell_popover_window_flags};
 use renku_shell::bridge;
 use renku_shell::devices::{
     AudioOutputDevice, BluetoothDeviceInfo, BtConnState, WifiNetwork, bt_device_class_label,
@@ -5486,6 +5486,7 @@ fn main() {
     let initial_widgets = plugins::load_control_center_widgets();
     let platform = gpui_renku::RenkuPlatform::new("application/x-vnd.RenkuOS-ControlCenter")
         .expect("failed to initialize RenkuPlatform");
+    let platform_for_run = platform.clone();
     let app = Application::with_platform(platform);
     app.run(move |cx: &mut App| {
         let theme = HaikuTheme::from_system();
@@ -5501,6 +5502,7 @@ fn main() {
             height,
         } = compute_popover_rect(layout, pop_w, pop_h);
 
+        platform_for_run.set_next_window_flags(shell_popover_window_flags());
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(x), px(y)),

@@ -200,6 +200,17 @@ fn clamp_to_screen(layout: DesktopLayout, x: f32, y: f32, width: f32, height: f3
     }
 }
 
+/// Native window flags for floating RenkuOS shell popovers and drawers
+/// (Control Center and Notification Center), opting into `app_server`'s
+/// soft Gaussian compositor drop shadow (`B_BORDERED_WINDOW_LOOK`).
+pub const fn shell_popover_window_flags() -> renku_window::WindowFlags {
+    renku_window::WindowFlags(
+        renku_window::WindowFlags::BORDERLESS.0
+            | renku_window::WindowFlags::FLOATING.0
+            | renku_window::WindowFlags::SHADOW.0,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +312,16 @@ mod tests {
         assert_eq!(layout.screen_width, 1280.0);
         assert_eq!(layout.screen_height, 800.0);
         assert_eq!(layout.deskbar_top, 770.0);
+    }
+
+    #[test]
+    fn shell_popover_flags_enable_native_compositor_shadow() {
+        let flags = shell_popover_window_flags();
+        assert!(flags.uses_bordered_shadow_look());
+        assert_ne!(flags.0 & renku_window::WindowFlags::BORDERLESS.0, 0);
+        assert_ne!(flags.0 & renku_window::WindowFlags::FLOATING.0, 0);
+        assert_ne!(flags.0 & renku_window::WindowFlags::SHADOW.0, 0);
+        assert_eq!(flags.0 & renku_window::WindowFlags::DESKBAR.0, 0);
+        assert_eq!(flags.0 & renku_window::WindowFlags::MATCH_SCREEN.0, 0);
     }
 }
