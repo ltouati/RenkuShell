@@ -45,8 +45,10 @@ pub struct NotificationItem {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NotificationSnapshot {
     pub dnd: bool,
+    pub dnd_until: i64,
     pub unread_count: usize,
     pub entries: Vec<NotificationItem>,
+    pub muted_apps: Vec<String>,
     pub server_available: bool,
 }
 

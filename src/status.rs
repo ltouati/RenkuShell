@@ -59,6 +59,7 @@ pub struct SystemStatus {
     pub media_position_us: i64,
     pub media_duration_us: i64,
     pub dnd_enabled: bool,
+    pub dnd_until: i64,
     pub dark_mode: bool,
 }
 
@@ -104,6 +105,7 @@ impl Default for SystemStatus {
             media_position_us: 0,
             media_duration_us: 0,
             dnd_enabled: false,
+            dnd_until: 0,
             dark_mode: false,
         }
     }

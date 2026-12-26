@@ -34,6 +34,8 @@ pub enum ShellIcon {
     Bell,
     ChevronRight,
     ChevronLeft,
+    ChevronUp,
+    ChevronDown,
     Lock,
     Check,
     Bolt,
@@ -302,6 +304,8 @@ pub fn draw_icon_canvas(icon: ShellIcon, size_px: u32, fg: u32, bg: u32) -> AaCa
         ShellIcon::Bell => draw_bell(&mut c, s, fg),
         ShellIcon::ChevronRight => draw_chevron(&mut c, s, fg, true),
         ShellIcon::ChevronLeft => draw_chevron(&mut c, s, fg, false),
+        ShellIcon::ChevronUp => draw_chevron_vertical(&mut c, s, fg, true),
+        ShellIcon::ChevronDown => draw_chevron_vertical(&mut c, s, fg, false),
         ShellIcon::Lock => draw_lock(&mut c, s, fg),
         ShellIcon::Check => draw_check(&mut c, s, fg),
         ShellIcon::Bolt => draw_bolt(&mut c, s, fg),
@@ -660,6 +664,17 @@ fn draw_chevron(c: &mut AaCanvas, s: f32, fg: u32, right: bool) {
     c.stroke_line(x_tip, s * 0.50, x_back, s * 0.78, stroke, fg);
 }
 
+fn draw_chevron_vertical(c: &mut AaCanvas, s: f32, fg: u32, up: bool) {
+    let stroke = (s * 0.125).max(1.6);
+    let (y_back, y_tip) = if up {
+        (s * 0.66, s * 0.32)
+    } else {
+        (s * 0.34, s * 0.68)
+    };
+    c.stroke_line(s * 0.22, y_back, s * 0.50, y_tip, stroke, fg);
+    c.stroke_line(s * 0.50, y_tip, s * 0.78, y_back, stroke, fg);
+}
+
 fn draw_lock(c: &mut AaCanvas, s: f32, fg: u32) {
     let stroke = (s * 0.105).max(1.4);
     let cx = s * 0.50;
@@ -792,6 +807,8 @@ mod tests {
             ShellIcon::Bell,
             ShellIcon::ChevronRight,
             ShellIcon::ChevronLeft,
+            ShellIcon::ChevronUp,
+            ShellIcon::ChevronDown,
             ShellIcon::Lock,
             ShellIcon::Check,
             ShellIcon::Bolt,

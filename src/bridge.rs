@@ -64,6 +64,7 @@ mod sys {
         pub media_position_us: i64,
         pub media_duration_us: i64,
         pub dnd_enabled: u8,
+        pub dnd_until: i64,
         pub dark_mode: u8,
     }
 
@@ -110,6 +111,7 @@ mod sys {
                 media_position_us: 0,
                 media_duration_us: 0,
                 dnd_enabled: 0,
+                dnd_until: 0,
                 dark_mode: 0,
             }
         }
@@ -155,14 +157,25 @@ mod sys {
         user_data: *mut c_void,
     );
 
+    pub type RenkuMutedAppCallback =
+        unsafe extern "C" fn(app_key: *const c_char, user_data: *mut c_void);
+
     unsafe extern "C" {
         pub fn renku_shell_query_notifications(
             out_dnd: *mut u8,
+            out_dnd_until: *mut i64,
             out_unread: *mut i32,
             cb: Option<RenkuNotifEntryCallback>,
+            muted_cb: Option<RenkuMutedAppCallback>,
             user_data: *mut c_void,
         ) -> i32;
-        pub fn renku_shell_set_dnd(enabled: u8) -> i32;
+        pub fn renku_shell_set_dnd(enabled: u8, dnd_until: i64) -> i32;
+        pub fn renku_shell_set_app_muted(
+            app_key: *const c_char,
+            muted: u8,
+            dismiss_existing: u8,
+        ) -> i32;
+        pub fn renku_shell_local_hm(out_hour: *mut u8, out_min: *mut u8) -> i32;
         pub fn renku_shell_dismiss_notification(id: i64) -> i32;
         pub fn renku_shell_dismiss_group(group: *const c_char) -> i32;
         pub fn renku_shell_clear_notifications() -> i32;
@@ -244,6 +257,11 @@ pub fn query_notifications() -> NotificationSnapshot {
     {
         use std::os::raw::{c_char, c_void};
 
+        struct CollectCtx {
+            entries: Vec<NotificationItem>,
+            muted: Vec<String>,
+        }
+
         unsafe extern "C" fn collect_entry(
             id: i64,
             timestamp: i64,
@@ -260,8 +278,8 @@ pub fn query_notifications() -> NotificationSnapshot {
             if user_data.is_null() {
                 return;
             }
-            let list = unsafe { &mut *user_data.cast::<Vec<NotificationItem>>() };
-            list.push(NotificationItem {
+            let ctx = unsafe { &mut *user_data.cast::<CollectCtx>() };
+            ctx.entries.push(NotificationItem {
                 id,
                 timestamp,
                 kind: NotificationKind::from_raw(kind),
@@ -275,22 +293,41 @@ pub fn query_notifications() -> NotificationSnapshot {
             });
         }
 
+        unsafe extern "C" fn collect_muted(app_key: *const c_char, user_data: *mut c_void) {
+            if user_data.is_null() {
+                return;
+            }
+            let ctx = unsafe { &mut *user_data.cast::<CollectCtx>() };
+            let key = unsafe { sys::c_ptr_to_string(app_key) };
+            if !key.is_empty() {
+                ctx.muted.push(key);
+            }
+        }
+
         let mut dnd = 0u8;
+        let mut dnd_until = 0i64;
         let mut unread = 0i32;
-        let mut entries: Vec<NotificationItem> = Vec::new();
+        let mut ctx = CollectCtx {
+            entries: Vec::new(),
+            muted: Vec::new(),
+        };
         let rc = unsafe {
             sys::renku_shell_query_notifications(
                 &mut dnd,
+                &mut dnd_until,
                 &mut unread,
                 Some(collect_entry),
-                (&mut entries as *mut Vec<NotificationItem>).cast::<c_void>(),
+                Some(collect_muted),
+                (&mut ctx as *mut CollectCtx).cast::<c_void>(),
             )
         };
         if rc == 0 {
             return NotificationSnapshot {
                 dnd: dnd != 0,
+                dnd_until,
                 unread_count: unread.max(0) as usize,
-                entries,
+                entries: ctx.entries,
+                muted_apps: ctx.muted,
                 server_available: true,
             };
         }
@@ -299,15 +336,53 @@ pub fn query_notifications() -> NotificationSnapshot {
 }
 
 pub fn set_dnd(enabled: bool) -> bool {
+    set_dnd_until(enabled, 0)
+}
+
+pub fn set_dnd_until(enabled: bool, dnd_until: i64) -> bool {
     #[cfg(target_os = "haiku")]
     {
-        unsafe { sys::renku_shell_set_dnd(u8::from(enabled)) == 0 }
+        unsafe { sys::renku_shell_set_dnd(u8::from(enabled), dnd_until) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
     {
-        let _ = enabled;
+        let _ = (enabled, dnd_until);
         false
     }
+}
+
+pub fn set_app_muted(app_key: &str, muted: bool, dismiss_existing: bool) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        let Some(c) = sys::to_cstring(app_key) else {
+            return false;
+        };
+        unsafe {
+            sys::renku_shell_set_app_muted(
+                c.as_ptr(),
+                u8::from(muted),
+                u8::from(dismiss_existing),
+            ) == 0
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (app_key, muted, dismiss_existing);
+        false
+    }
+}
+
+pub fn current_local_hm() -> (u8, u8) {
+    #[cfg(target_os = "haiku")]
+    {
+        let mut h = 12u8;
+        let mut m = 0u8;
+        if unsafe { sys::renku_shell_local_hm(&mut h, &mut m) == 0 } {
+            return (h, m);
+        }
+    }
+    let secs = crate::status::current_unix_secs().rem_euclid(86_400);
+    ((secs / 3600) as u8, ((secs % 3600) / 60) as u8)
 }
 
 pub fn dismiss_notification(id: i64) -> bool {
@@ -502,6 +577,7 @@ pub fn query_status() -> SystemStatus {
                 media_position_us: raw.media_position_us,
                 media_duration_us: raw.media_duration_us,
                 dnd_enabled: raw.dnd_enabled != 0,
+                dnd_until: raw.dnd_until,
                 dark_mode: raw.dark_mode != 0,
             };
         }

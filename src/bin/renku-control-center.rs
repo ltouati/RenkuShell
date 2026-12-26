@@ -28,13 +28,16 @@ use renku_shell::icons::{
     ShellIcon, battery_fill_color, battery_icon_dims, battery_icon_image, icon_image,
 };
 use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, toggle_acquire};
+use renku_shell::layout::{
+    ControlCenterLayout, DndPreset, compute_dnd_until, format_dnd_remaining,
+};
 use renku_shell::media_thumb::{is_video_path, load_media_preview, parse_file_uri};
 use renku_shell::plugins::{self, ControlWidget, ControlWidgetKind};
 use renku_shell::status::{
     NetworkKind, RENKU_ACCENT_PRESETS, SystemStatus, battery_health_percent, battery_power_watts,
-    battery_time_remaining_mins, blend_rgb, contrast_on, ensure_white_text_accent,
-    format_duration_hm, format_media_time, kelvin_to_slider, media_progress_fraction,
-    slider_to_kelvin,
+    battery_time_remaining_mins, blend_rgb, contrast_on, current_unix_secs,
+    ensure_white_text_accent, format_duration_hm, format_media_time, kelvin_to_slider,
+    media_progress_fraction, slider_to_kelvin,
 };
 use std::collections::HashMap;
 use std::process::Command;
@@ -102,6 +105,8 @@ enum ActivePane {
     Sound,
     Display,
     Battery,
+    Dnd,
+    Customize,
 }
 
 #[derive(Clone, Copy)]
@@ -145,6 +150,7 @@ struct ControlCenterView {
     bt_connecting_addr: Option<String>,
     audio_outputs: Vec<AudioOutputDevice>,
     scan_animating: bool,
+    layout: ControlCenterLayout,
     custom_widgets: Vec<ControlWidget>,
     widget_sliders: HashMap<String, SliderState>,
     brightness_slider: SliderState,
@@ -224,6 +230,9 @@ impl ControlCenterView {
             }
         }
 
+        let widget_ids: Vec<String> = initial_widgets.iter().map(|w| w.id.clone()).collect();
+        let layout = ControlCenterLayout::load_from(&ControlCenterLayout::default_path(), &widget_ids);
+
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
@@ -246,6 +255,7 @@ impl ControlCenterView {
             bt_connecting_addr: None,
             audio_outputs: Vec::new(),
             scan_animating: false,
+            layout,
             custom_widgets: initial_widgets,
             widget_sliders,
             brightness_slider: SliderState::with_limits(initial_brightness, 0.05, 1.0),
@@ -274,7 +284,7 @@ impl ControlCenterView {
                 }
             }
             ActivePane::Sound => view.load_audio_outputs(cx),
-            ActivePane::Display | ActivePane::Battery => {}
+            ActivePane::Display | ActivePane::Battery | ActivePane::Dnd | ActivePane::Customize => {}
             ActivePane::Main => {
                 if view.status.bluetooth_running {
                     view.load_bluetooth_devices(false, cx);
@@ -732,9 +742,40 @@ impl ControlCenterView {
 
     fn toggle_dnd(&mut self, cx: &mut Context<Self>) {
         let next = !self.status.dnd_enabled;
-        let _ = bridge::set_dnd(next);
+        let _ = bridge::set_dnd_until(next, 0);
         self.status.dnd_enabled = next;
+        self.status.dnd_until = 0;
         cx.notify();
+    }
+
+    fn apply_dnd_preset(&mut self, preset: DndPreset, cx: &mut Context<Self>) {
+        let now = current_unix_secs();
+        let (h, m) = bridge::current_local_hm();
+        let (enabled, until) = compute_dnd_until(preset, now, h, m);
+        let _ = bridge::set_dnd_until(enabled, until);
+        self.status.dnd_enabled = enabled;
+        self.status.dnd_until = until;
+        self.active_pane = ActivePane::Main;
+        cx.notify();
+    }
+
+    fn save_layout(&self) {
+        let _ = self.layout.save_to(&ControlCenterLayout::default_path());
+    }
+
+    fn layout_module_label(&self, id: &str) -> String {
+        match id {
+            "connectivity" => self.catalog.tr("Connectivity & Toggles").to_string(),
+            "display" => self.catalog.tr("Display").to_string(),
+            "sound" => self.catalog.tr("Sound").to_string(),
+            "media" => self.catalog.tr("Now Playing").to_string(),
+            other => self
+                .custom_widgets
+                .iter()
+                .find(|w| w.id == other)
+                .map(|w| w.title.clone())
+                .unwrap_or_else(|| other.to_string()),
+        }
     }
 
     fn apply_brightness(&mut self, value: f32, force_ipc: bool, cx: &mut Context<Self>) {
@@ -2998,6 +3039,456 @@ impl ControlCenterView {
             .into_any_element()
     }
 
+    fn render_dnd_pane(&self, st: PaneStyle, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let chevron_sz = (14.0 * st.font_scale).round() as u32;
+        let back_sz = (24.0 * st.font_scale).round();
+        let check_sz = (14.0 * st.font_scale).round() as u32;
+        let row_pad_y = (9.0 * st.font_scale).round();
+        let now = current_unix_secs();
+        let dnd_status = format_dnd_remaining(
+            self.status.dnd_enabled,
+            self.status.dnd_until,
+            now,
+            &self.catalog,
+        );
+
+        let header = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(st.gap_sm))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(st.gap_sm))
+                    .child(
+                        div()
+                            .id("cc-dnd-back")
+                            .cursor_pointer()
+                            .w(px(back_sz))
+                            .h(px(back_sz))
+                            .rounded(px(4.0))
+                            .bg(rgb(st.btn_bg))
+                            .hover(|s| s.bg(rgb(st.btn_hover)))
+                            .border_1()
+                            .border_color(rgb(st.card_border))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.go_back_main(cx);
+                                }),
+                            )
+                            .child(
+                                img(icon_image(
+                                    ShellIcon::ChevronLeft,
+                                    chevron_sz,
+                                    st.panel_text,
+                                    st.btn_bg,
+                                ))
+                                .w(px(chevron_sz as f32))
+                                .h(px(chevron_sz as f32)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(st.plain_font + 1.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(st.panel_text))
+                            .child(SharedString::from(
+                                self.catalog.tr("Do Not Disturb").to_string(),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(st.sub_font))
+                    .text_color(rgb(if self.status.dnd_enabled { st.accent } else { st.muted }))
+                    .child(SharedString::from(dnd_status)),
+            );
+
+        let presets: [(DndPreset, &str, &str); 4] = [
+            (
+                DndPreset::ForOneHour,
+                "For 1 Hour",
+                "Silence popups and sounds for 60 minutes",
+            ),
+            (
+                DndPreset::UntilEvening,
+                "Until Evening",
+                "Silence notifications until 19:00",
+            ),
+            (
+                DndPreset::Indefinite,
+                "Until Turned Off",
+                "Stay silenced until you switch it back off",
+            ),
+            (
+                DndPreset::Off,
+                "Turn Off",
+                "Allow notifications and sounds immediately",
+            ),
+        ];
+
+        let mut card = div()
+            .w_full()
+            .rounded(px(4.0))
+            .bg(rgb(st.card_bg))
+            .border_1()
+            .border_color(rgb(st.card_border))
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+
+        for (idx, (preset, title, desc)) in presets.into_iter().enumerate() {
+            let is_active = match preset {
+                DndPreset::Off => !self.status.dnd_enabled,
+                DndPreset::Indefinite => self.status.dnd_enabled && self.status.dnd_until <= 0,
+                DndPreset::ForOneHour | DndPreset::UntilEvening => false,
+            };
+            let mut row = div()
+                .id(("cc-dnd-preset", idx))
+                .cursor_pointer()
+                .w_full()
+                .px(px(st.card_pad))
+                .py(px(row_pad_y))
+                .hover(|s| s.bg(rgb(st.row_hover)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(st.gap_sm))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _win, cx| {
+                        cx.stop_propagation();
+                        this.apply_dnd_preset(preset, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(st.plain_font))
+                                .font_weight(if is_active {
+                                    gpui::FontWeight::BOLD
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(rgb(st.panel_text))
+                                .child(SharedString::from(self.catalog.tr(title).to_string())),
+                        )
+                        .child(
+                            div()
+                                .text_size(px((st.sub_font - 0.5).max(10.0)))
+                                .text_color(rgb(st.muted))
+                                .child(SharedString::from(self.catalog.tr(desc).to_string())),
+                        ),
+                );
+            if is_active {
+                row = row.child(
+                    img(icon_image(
+                        ShellIcon::Check,
+                        check_sz,
+                        st.accent,
+                        st.card_bg,
+                    ))
+                    .w(px(check_sz as f32))
+                    .h(px(check_sz as f32)),
+                );
+            }
+            if idx > 0 {
+                row = row.border_t_1().border_color(rgb(st.card_border));
+            }
+            card = card.child(row);
+        }
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(st.gap_md))
+            .child(header)
+            .child(card)
+            .into_any_element()
+    }
+
+    fn render_customize_pane(&self, st: PaneStyle, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let chevron_sz = (14.0 * st.font_scale).round() as u32;
+        let back_sz = (24.0 * st.font_scale).round();
+        let row_pad_y = (7.0 * st.font_scale).round();
+
+        let header = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(st.gap_sm))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(st.gap_sm))
+                    .child(
+                        div()
+                            .id("cc-cust-back")
+                            .cursor_pointer()
+                            .w(px(back_sz))
+                            .h(px(back_sz))
+                            .rounded(px(4.0))
+                            .bg(rgb(st.btn_bg))
+                            .hover(|s| s.bg(rgb(st.btn_hover)))
+                            .border_1()
+                            .border_color(rgb(st.card_border))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.go_back_main(cx);
+                                }),
+                            )
+                            .child(
+                                img(icon_image(
+                                    ShellIcon::ChevronLeft,
+                                    chevron_sz,
+                                    st.panel_text,
+                                    st.btn_bg,
+                                ))
+                                .w(px(chevron_sz as f32))
+                                .h(px(chevron_sz as f32)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(st.plain_font + 1.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(st.panel_text))
+                            .child(SharedString::from(
+                                self.catalog.tr("Customize Controls").to_string(),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("cc-cust-reset")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(st.btn_bg))
+                    .hover(|s| s.bg(rgb(st.btn_hover)))
+                    .border_1()
+                    .border_color(rgb(st.card_border))
+                    .text_size(px(st.sub_font))
+                    .text_color(rgb(st.panel_text))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            let wids: Vec<String> =
+                                this.custom_widgets.iter().map(|w| w.id.clone()).collect();
+                            this.layout.reset_defaults(&wids);
+                            this.save_layout();
+                            cx.notify();
+                        }),
+                    )
+                    .child(SharedString::from(self.catalog.tr("Reset").to_string())),
+            );
+
+        let mut list_card = div()
+            .id("cc-cust-list")
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_y_scroll()
+            .rounded(px(4.0))
+            .bg(rgb(st.card_bg))
+            .border_1()
+            .border_color(rgb(st.card_border))
+            .flex()
+            .flex_col();
+
+        let total = self.layout.order.len();
+        for (idx, id) in self.layout.order.iter().enumerate() {
+            let visible = self.layout.is_visible(id);
+            let label = self.layout_module_label(id);
+            let id_up = id.clone();
+            let id_dn = id.clone();
+            let id_vis = id.clone();
+
+            let mut row = div()
+                .w_full()
+                .px(px(st.card_pad))
+                .py(px(row_pad_y))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(st.plain_font))
+                        .text_color(rgb(if visible { st.panel_text } else { st.muted }))
+                        .child(SharedString::from(label)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child({
+                            let arrow_sz = (12.0 * st.font_scale).round() as u32;
+                            let up_fg = if idx > 0 { st.panel_text } else { st.muted };
+                            div()
+                                .id(("cc-cust-up", idx))
+                                .cursor_pointer()
+                                .w(px((22.0 * st.font_scale).round()))
+                                .h(px((22.0 * st.font_scale).round()))
+                                .rounded(px(3.0))
+                                .bg(rgb(st.btn_bg))
+                                .hover(|s| s.bg(rgb(st.btn_hover)))
+                                .border_1()
+                                .border_color(rgb(st.card_border))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        if this.layout.move_up(&id_up) {
+                                            this.save_layout();
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    img(icon_image(
+                                        ShellIcon::ChevronUp,
+                                        arrow_sz,
+                                        up_fg,
+                                        st.btn_bg,
+                                    ))
+                                    .w(px(arrow_sz as f32))
+                                    .h(px(arrow_sz as f32)),
+                                )
+                        })
+                        .child({
+                            let arrow_sz = (12.0 * st.font_scale).round() as u32;
+                            let dn_fg = if idx + 1 < total {
+                                st.panel_text
+                            } else {
+                                st.muted
+                            };
+                            div()
+                                .id(("cc-cust-dn", idx))
+                                .cursor_pointer()
+                                .w(px((22.0 * st.font_scale).round()))
+                                .h(px((22.0 * st.font_scale).round()))
+                                .rounded(px(3.0))
+                                .bg(rgb(st.btn_bg))
+                                .hover(|s| s.bg(rgb(st.btn_hover)))
+                                .border_1()
+                                .border_color(rgb(st.card_border))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        if this.layout.move_down(&id_dn) {
+                                            this.save_layout();
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    img(icon_image(
+                                        ShellIcon::ChevronDown,
+                                        arrow_sz,
+                                        dn_fg,
+                                        st.btn_bg,
+                                    ))
+                                    .w(px(arrow_sz as f32))
+                                    .h(px(arrow_sz as f32)),
+                                )
+                        })
+                        .child(
+                            div()
+                                .id(("cc-cust-vis", idx))
+                                .cursor_pointer()
+                                .px(px(9.0))
+                                .py(px(2.0))
+                                .rounded(px(3.0))
+                                .bg(rgb(if visible { st.accent } else { st.btn_bg }))
+                                .border_1()
+                                .border_color(rgb(if visible {
+                                    st.accent
+                                } else {
+                                    st.card_border
+                                }))
+                                .text_size(px(st.sub_font))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(if visible { st.on_accent } else { st.panel_text }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev, _win, cx| {
+                                        cx.stop_propagation();
+                                        if this.layout.toggle_visible(&id_vis) {
+                                            this.save_layout();
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .child(SharedString::from(
+                                    if visible {
+                                        self.catalog.tr("Shown")
+                                    } else {
+                                        self.catalog.tr("Hidden")
+                                    }
+                                    .to_string(),
+                                )),
+                        ),
+                );
+            if idx > 0 {
+                row = row.border_t_1().border_color(rgb(st.card_border));
+            }
+            list_card = list_card.child(row);
+        }
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(st.gap_md))
+            .child(header)
+            .child(list_card)
+            .into_any_element()
+    }
+
     fn trigger_custom_widget(
         &mut self,
         widget_id: String,
@@ -3166,6 +3657,8 @@ impl Render for ControlCenterView {
                 ActivePane::Sound => self.render_sound_pane(pane_style, cx),
                 ActivePane::Display => self.render_display_pane(pane_style, cx),
                 ActivePane::Battery => self.render_battery_pane(pane_style, cx),
+                ActivePane::Dnd => self.render_dnd_pane(pane_style, cx),
+                ActivePane::Customize => self.render_customize_pane(pane_style, cx),
                 ActivePane::Main => unreachable!(),
             };
             return div()
@@ -3472,6 +3965,44 @@ impl Render for ControlCenterView {
             circle_off
         };
         let dnd_icon_fg = if dnd_on { on_accent } else { panel_text };
+        let dnd_sub = if dnd_on && self.status.dnd_until > 0 {
+            Some(format_dnd_remaining(
+                true,
+                self.status.dnd_until,
+                current_unix_secs(),
+                &self.catalog,
+            ))
+        } else {
+            None
+        };
+
+        let mut dnd_text_col = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(m.sub_font))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(if dnd_on { on_accent } else { panel_text }))
+                    .child(SharedString::from(
+                        self.catalog.tr("Do Not Disturb").to_string(),
+                    )),
+            );
+        if let Some(sub) = dnd_sub {
+            dnd_text_col = dnd_text_col.child(
+                div()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px((m.sub_font - 1.5).max(9.5)))
+                    .text_color(rgb(blend_rgb(on_accent, accent, 0.22)))
+                    .child(SharedString::from(sub)),
+            );
+        }
 
         let dnd_tile = div()
             .id("cc-dnd-tile")
@@ -3490,11 +4021,13 @@ impl Render for ControlCenterView {
                 MouseButton::Left,
                 cx.listener(|this, _ev, _win, cx| {
                     cx.stop_propagation();
-                    this.toggle_dnd(cx);
+                    this.active_pane = ActivePane::Dnd;
+                    cx.notify();
                 }),
             )
             .child(
                 div()
+                    .id("cc-dnd-circle")
                     .w(px(circle_sm))
                     .h(px(circle_sm))
                     .rounded(px(circle_sm * 0.5))
@@ -3503,6 +4036,13 @@ impl Render for ControlCenterView {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.toggle_dnd(cx);
+                        }),
+                    )
                     .child(
                         img(icon_image(
                             ShellIcon::Moon,
@@ -3514,18 +4054,16 @@ impl Render for ControlCenterView {
                         .h(px(icon_sm as f32)),
                     ),
             )
+            .child(dnd_text_col)
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(m.sub_font))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(if dnd_on { on_accent } else { panel_text }))
-                    .child(SharedString::from(
-                        self.catalog.tr("Do Not Disturb").to_string(),
-                    )),
+                img(icon_image(
+                    ShellIcon::ChevronRight,
+                    chevron_sz,
+                    if dnd_on { on_accent } else { muted },
+                    if dnd_on { accent } else { card_bg },
+                ))
+                .w(px(chevron_sz as f32))
+                .h(px(chevron_sz as f32)),
             );
 
         let dark_on = self.status.dark_mode;
@@ -4334,26 +4872,59 @@ impl Render for ControlCenterView {
             .child(footer_left)
             .child(
                 div()
-                    .id("cc-open-appearance")
-                    .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(3.0))
-                    .rounded(px(3.0))
-                    .bg(rgb(btn_bg))
-                    .border_1()
-                    .border_color(rgb(card_border))
-                    .text_size(px(m.sub_font))
-                    .text_color(rgb(panel_text))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, _win, cx| {
-                            cx.stop_propagation();
-                            this.open_app("/boot/system/preferences/Appearance", cx);
-                        }),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("cc-open-customize")
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(btn_bg))
+                            .hover(|s| s.bg(rgb(btn_hover)))
+                            .border_1()
+                            .border_color(rgb(card_border))
+                            .text_size(px(m.sub_font))
+                            .text_color(rgb(panel_text))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.active_pane = ActivePane::Customize;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(SharedString::from(
+                                self.catalog.tr("Customize").to_string(),
+                            )),
                     )
-                    .child(SharedString::from(
-                        self.catalog.tr("Appearance").to_string(),
-                    )),
+                    .child(
+                        div()
+                            .id("cc-open-appearance")
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(btn_bg))
+                            .hover(|s| s.bg(rgb(btn_hover)))
+                            .border_1()
+                            .border_color(rgb(card_border))
+                            .text_size(px(m.sub_font))
+                            .text_color(rgb(panel_text))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.open_app("/boot/system/preferences/Appearance", cx);
+                                }),
+                            )
+                            .child(SharedString::from(
+                                self.catalog.tr("Appearance").to_string(),
+                            )),
+                    ),
             );
 
         let inner_bevel = if is_dark { 0x3b3b3b } else { 0xffffff };
@@ -4462,7 +5033,12 @@ impl Render for ControlCenterView {
                 rows.push(row.into_any_element());
             };
 
-            let widget_list = self.custom_widgets.clone();
+            let widget_list: Vec<ControlWidget> = self
+                .custom_widgets
+                .iter()
+                .filter(|w| self.layout.is_visible(&w.id))
+                .cloned()
+                .collect();
             for (w_idx, w) in widget_list.iter().enumerate() {
                 if w.kind.is_compact() {
                     compact_buf.push((w_idx, w));
@@ -4661,7 +5237,25 @@ impl Render for ControlCenterView {
             flush_compact(&mut compact_buf, &mut custom_widget_rows, cx);
         }
 
-        let mut main_col = div()
+        let mut builtin_slots: HashMap<&'static str, gpui::AnyElement> = HashMap::new();
+        builtin_slots.insert("connectivity", top_grid.into_any_element());
+        builtin_slots.insert("display", display_card.into_any_element());
+        builtin_slots.insert("sound", sound_card.into_any_element());
+        builtin_slots.insert("media", media_card.into_any_element());
+
+        let mut body_col = div().w_full().flex().flex_col().gap(px(gap_md));
+        for mod_id in &self.layout.order {
+            if self.layout.is_visible(mod_id)
+                && let Some(el) = builtin_slots.remove(mod_id.as_str())
+            {
+                body_col = body_col.child(el);
+            }
+        }
+        for w_row in custom_widget_rows {
+            body_col = body_col.child(w_row);
+        }
+
+        let main_col = div()
             .size_full()
             .border_t_1()
             .border_l_1()
@@ -4671,15 +5265,8 @@ impl Render for ControlCenterView {
             .flex_col()
             .justify_between()
             .gap(px(gap_md))
-            .child(top_grid)
-            .child(display_card)
-            .child(sound_card)
-            .child(media_card);
-
-        for w_row in custom_widget_rows {
-            main_col = main_col.child(w_row);
-        }
-        main_col = main_col.child(footer);
+            .child(body_col)
+            .child(footer);
 
         div()
             .id("renku-control-center-root")
@@ -4708,6 +5295,10 @@ fn main() {
         ActivePane::Display
     } else if args.iter().any(|a| a == "--pane=battery") {
         ActivePane::Battery
+    } else if args.iter().any(|a| a == "--pane=dnd") {
+        ActivePane::Dnd
+    } else if args.iter().any(|a| a == "--pane=customize") {
+        ActivePane::Customize
     } else {
         ActivePane::Main
     };

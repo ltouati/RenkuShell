@@ -1,0 +1,316 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Pure Timed Do Not Disturb presets and Control Center module layout editor
+//! state (pin, hide, reorder built-in modules & SDK widgets, persisted
+//! atomically with `0600` permissions).
+
+#![forbid(unsafe_code)]
+
+use crate::i18n::Catalog;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+/// Built-in Control Center module IDs in default visual order.
+pub const BUILTIN_MODULES: [&str; 4] = ["connectivity", "display", "sound", "media"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DndPreset {
+    Off,
+    ForOneHour,
+    UntilEvening,
+    Indefinite,
+}
+
+/// Computes `(enabled, dnd_until_unix)` for a timed DND preset given current
+/// UTC/local Unix timestamp `now_secs` and local wall-clock `(hour, minute)`.
+pub fn compute_dnd_until(
+    preset: DndPreset,
+    now_secs: i64,
+    local_hour: u8,
+    local_min: u8,
+) -> (bool, i64) {
+    match preset {
+        DndPreset::Off => (false, 0),
+        DndPreset::Indefinite => (true, 0),
+        DndPreset::ForOneHour => (true, now_secs.saturating_add(3600)),
+        DndPreset::UntilEvening => {
+            let cur_mins = i64::from(local_hour.min(23)) * 60 + i64::from(local_min.min(59));
+            let target_mins = 19 * 60;
+            let delta_mins = if cur_mins < target_mins {
+                target_mins - cur_mins
+            } else {
+                24 * 60 - cur_mins + target_mins
+            };
+            (true, now_secs.saturating_add(delta_mins * 60))
+        }
+    }
+}
+
+/// Formats a concise human status label for DND (`"Off"`, `"On"`, `"54m left"`,
+/// `"2h 15m left"`).
+pub fn format_dnd_remaining(
+    dnd: bool,
+    dnd_until: i64,
+    now_secs: i64,
+    catalog: &Catalog,
+) -> String {
+    if !dnd {
+        return catalog.tr("Off").to_string();
+    }
+    if dnd_until <= 0 {
+        return catalog.tr("On").to_string();
+    }
+    let rem_secs = dnd_until.saturating_sub(now_secs);
+    if rem_secs <= 0 {
+        return catalog.tr("Off").to_string();
+    }
+    let rem_mins = ((rem_secs + 59) / 60).max(1) as u32;
+    format!(
+        "{} {}",
+        crate::status::format_duration_hm(rem_mins),
+        catalog.tr("left")
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlCenterLayout {
+    pub order: Vec<String>,
+    pub hidden: Vec<String>,
+}
+
+impl Default for ControlCenterLayout {
+    fn default() -> Self {
+        Self {
+            order: BUILTIN_MODULES.iter().map(|s| (*s).to_string()).collect(),
+            hidden: Vec::new(),
+        }
+    }
+}
+
+impl ControlCenterLayout {
+    pub fn reconcile_with(&mut self, widget_ids: &[String]) {
+        let mut known: Vec<String> = BUILTIN_MODULES.iter().map(|s| (*s).to_string()).collect();
+        for w in widget_ids {
+            if !known.iter().any(|k| k == w) {
+                known.push(w.clone());
+            }
+        }
+        let mut deduped: Vec<String> = Vec::with_capacity(known.len());
+        for item in &self.order {
+            if known.iter().any(|k| k == item) && !deduped.iter().any(|d| d == item) {
+                deduped.push(item.clone());
+            }
+        }
+        for k in &known {
+            if !deduped.iter().any(|d| d == k) {
+                deduped.push(k.clone());
+            }
+        }
+        self.order = deduped;
+        self.hidden.retain(|h| known.iter().any(|k| k == h));
+        // Guarantee at least one visible module.
+        if self.order.iter().all(|id| !self.is_visible(id)) {
+            self.hidden.clear();
+        }
+    }
+
+    pub fn is_visible(&self, id: &str) -> bool {
+        !self.hidden.iter().any(|h| h == id)
+    }
+
+    pub fn toggle_visible(&mut self, id: &str) -> bool {
+        if let Some(pos) = self.hidden.iter().position(|h| h == id) {
+            self.hidden.remove(pos);
+            return true;
+        }
+        let visible_count = self.order.iter().filter(|m| self.is_visible(m)).count();
+        if visible_count <= 1 {
+            return false;
+        }
+        self.hidden.push(id.to_string());
+        true
+    }
+
+    pub fn move_up(&mut self, id: &str) -> bool {
+        let Some(idx) = self.order.iter().position(|m| m == id) else {
+            return false;
+        };
+        if idx == 0 {
+            return false;
+        }
+        self.order.swap(idx - 1, idx);
+        true
+    }
+
+    pub fn move_down(&mut self, id: &str) -> bool {
+        let Some(idx) = self.order.iter().position(|m| m == id) else {
+            return false;
+        };
+        if idx + 1 >= self.order.len() {
+            return false;
+        }
+        self.order.swap(idx, idx + 1);
+        true
+    }
+
+    pub fn reset_defaults(&mut self, widget_ids: &[String]) {
+        self.order = BUILTIN_MODULES.iter().map(|s| (*s).to_string()).collect();
+        self.hidden.clear();
+        self.reconcile_with(widget_ids);
+    }
+
+    pub fn to_json(&self) -> String {
+        let val = json!({
+            "order": self.order,
+            "hidden": self.hidden,
+        });
+        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn from_json(raw: &str) -> Self {
+        let Ok(val) = serde_json::from_str::<Value>(raw) else {
+            return Self::default();
+        };
+        let order = val
+            .get("order")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let hidden = val
+            .get("hidden")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut out = Self { order, hidden };
+        out.reconcile_with(&[]);
+        out
+    }
+
+    pub fn default_path() -> PathBuf {
+        #[cfg(target_os = "haiku")]
+        {
+            PathBuf::from("/boot/home/config/settings/RenkuShell/layout.json")
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            PathBuf::from(home).join(".config/RenkuShell/layout.json")
+        }
+    }
+
+    pub fn load_from(path: &Path, widget_ids: &[String]) -> Self {
+        let mut layout = std::fs::read_to_string(path)
+            .map(|s| Self::from_json(&s))
+            .unwrap_or_default();
+        layout.reconcile_with(widget_ids);
+        layout
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(self.to_json().as_bytes())?;
+            f.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp, self.to_json())?;
+        }
+        std::fs::rename(tmp, path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_timed_dnd_deadlines_and_remaining_labels() {
+        let en = Catalog::for_locale("en_US.UTF-8");
+        assert_eq!(compute_dnd_until(DndPreset::Off, 10_000, 14, 0), (false, 0));
+        assert_eq!(
+            compute_dnd_until(DndPreset::Indefinite, 10_000, 14, 0),
+            (true, 0)
+        );
+        assert_eq!(
+            compute_dnd_until(DndPreset::ForOneHour, 10_000, 14, 0),
+            (true, 13_600)
+        );
+        // At 14:30, 19:00 is 4h30m = 16200s away
+        assert_eq!(
+            compute_dnd_until(DndPreset::UntilEvening, 10_000, 14, 30),
+            (true, 26_200)
+        );
+        // At 20:00 (past 19:00), next 19:00 is 23h = 82800s away
+        assert_eq!(
+            compute_dnd_until(DndPreset::UntilEvening, 10_000, 20, 0),
+            (true, 92_800)
+        );
+
+        assert_eq!(format_dnd_remaining(false, 0, 1000, &en), "Off");
+        assert_eq!(format_dnd_remaining(true, 0, 1000, &en), "On");
+        assert_eq!(format_dnd_remaining(true, 4_240, 1000, &en), "54m left");
+        assert_eq!(format_dnd_remaining(true, 9_100, 1000, &en), "2h 15m left");
+    }
+
+    #[test]
+    fn layout_reconciles_reorders_hides_and_roundtrips_json() {
+        let widgets = vec!["sdk.vpn".to_string(), "sdk.cpu".to_string()];
+        let mut layout = ControlCenterLayout::default();
+        layout.reconcile_with(&widgets);
+        assert_eq!(
+            layout.order,
+            vec!["connectivity", "display", "sound", "media", "sdk.vpn", "sdk.cpu"]
+        );
+
+        assert!(layout.move_up("media"));
+        assert_eq!(layout.order[2], "media");
+        assert_eq!(layout.order[3], "sound");
+        assert!(!layout.move_up("connectivity"));
+
+        assert!(layout.move_down("media"));
+        assert_eq!(layout.order[3], "media");
+
+        // Toggle hide and prevent hiding every last module
+        assert!(layout.toggle_visible("media"));
+        assert!(!layout.is_visible("media"));
+        let serialized = layout.to_json();
+        let mut parsed = ControlCenterLayout::from_json(&serialized);
+        parsed.reconcile_with(&widgets);
+        assert!(!parsed.is_visible("media"));
+
+        for id in ["connectivity", "display", "sound", "sdk.vpn"] {
+            assert!(parsed.toggle_visible(id));
+        }
+        // Last remaining visible module (`sdk.cpu`) cannot be hidden
+        assert!(!parsed.toggle_visible("sdk.cpu"));
+        assert!(parsed.is_visible("sdk.cpu"));
+
+        parsed.reset_defaults(&widgets);
+        assert!(parsed.hidden.is_empty());
+        assert_eq!(parsed.order.len(), 6);
+    }
+}

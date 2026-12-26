@@ -82,6 +82,7 @@ static const uint32 kNotifClearHistory = 'nclr';
 static const uint32 kNotifMarkRead = 'nmrd';
 static const uint32 kNotifGetDnd = 'ngdn';
 static const uint32 kNotifSetDnd = 'nsdn';
+static const uint32 kNotifSetAppMuted = 'nmta';
 
 static const bigtime_t kIpcTimeout = 500000; // 500 ms
 
@@ -510,6 +511,7 @@ struct RenkuShellStatusRaw {
 	int64_t  media_position_us;
 	int64_t  media_duration_us;
 	uint8_t  dnd_enabled;
+	int64_t  dnd_until;
 	uint8_t  dark_mode;
 };
 
@@ -526,15 +528,23 @@ typedef void (*RenkuNotifEntryCallback)(
 	uint8_t read_flag,
 	void* user_data);
 
+typedef void (*RenkuMutedAppCallback)(
+	const char* app_key,
+	void* user_data);
+
 int32_t
 renku_shell_query_notifications(
 	uint8_t* out_dnd,
+	int64_t* out_dnd_until,
 	int32_t* out_unread,
 	RenkuNotifEntryCallback cb,
+	RenkuMutedAppCallback muted_cb,
 	void* user_data)
 {
 	if (out_dnd != nullptr)
 		*out_dnd = 0;
+	if (out_dnd_until != nullptr)
+		*out_dnd_until = 0;
 	if (out_unread != nullptr)
 		*out_unread = 0;
 
@@ -551,12 +561,24 @@ renku_shell_query_notifications(
 	if (reply.FindBool("dnd", &dnd) != B_OK)
 		return -3; // older notification_server without history IPC
 
+	int64 dndUntil = 0;
+	reply.FindInt64("dnd_until", &dndUntil);
 	int32 unread = 0;
 	reply.FindInt32("unread_count", &unread);
 	if (out_dnd != nullptr)
 		*out_dnd = dnd ? 1 : 0;
+	if (out_dnd_until != nullptr)
+		*out_dnd_until = dndUntil;
 	if (out_unread != nullptr)
 		*out_unread = unread;
+
+	if (muted_cb != nullptr) {
+		const char* mutedApp = nullptr;
+		for (int32 i = 0; i < 128 && reply.FindString("muted_app", i, &mutedApp) == B_OK; ++i) {
+			if (mutedApp != nullptr && mutedApp[0] != '\0')
+				muted_cb(mutedApp, user_data);
+		}
+	}
 
 	if (cb != nullptr) {
 		BMessage entry;
@@ -591,7 +613,7 @@ renku_shell_query_notifications(
 }
 
 int32_t
-renku_shell_set_dnd(uint8_t enabled)
+renku_shell_set_dnd(uint8_t enabled, int64_t dnd_until)
 {
 	BMessenger server(kNotificationServerSig);
 	if (!server.IsValid())
@@ -599,9 +621,43 @@ renku_shell_set_dnd(uint8_t enabled)
 
 	BMessage req(kNotifSetDnd);
 	req.AddBool("dnd", enabled != 0);
+	if (enabled != 0 && dnd_until > 0)
+		req.AddInt64("dnd_until", dnd_until);
 	BMessage reply;
 	if (server.SendMessage(&req, &reply, kIpcTimeout, kIpcTimeout) != B_OK)
 		return -2;
+	return 0;
+}
+
+int32_t
+renku_shell_set_app_muted(const char* app_key, uint8_t muted, uint8_t dismiss_existing)
+{
+	if (app_key == nullptr || app_key[0] == '\0')
+		return -1;
+	BMessenger server(kNotificationServerSig);
+	if (!server.IsValid())
+		return -2;
+	BMessage req(kNotifSetAppMuted);
+	req.AddString("app", app_key);
+	req.AddBool("muted", muted != 0);
+	if (dismiss_existing != 0)
+		req.AddBool("dismiss_existing", true);
+	BMessage reply;
+	return (server.SendMessage(&req, &reply, kIpcTimeout, kIpcTimeout) == B_OK)
+		? 0 : -3;
+}
+
+int32_t
+renku_shell_local_hm(uint8_t* out_hour, uint8_t* out_min)
+{
+	time_t now = time(nullptr);
+	struct tm lt = {};
+	if (localtime_r(&now, &lt) == nullptr)
+		return -1;
+	if (out_hour != nullptr)
+		*out_hour = static_cast<uint8_t>(lt.tm_hour);
+	if (out_min != nullptr)
+		*out_min = static_cast<uint8_t>(lt.tm_min);
 	return 0;
 }
 
@@ -930,6 +986,9 @@ renku_shell_query_status(RenkuShellStatusRaw* out)
 				bool dnd = false;
 				if (reply.FindBool("dnd", &dnd) == B_OK)
 					out->dnd_enabled = dnd ? 1 : 0;
+				int64 dndUntil = 0;
+				if (reply.FindInt64("dnd_until", &dndUntil) == B_OK)
+					out->dnd_until = dndUntil;
 			}
 		}
 	}
