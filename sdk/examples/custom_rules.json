@@ -1,0 +1,32 @@
+{
+  "rules": [
+    {
+      "match_group": "Mail",
+      "match_title_contains": "urgent",
+      "accent": "#d94848",
+      "badge": "VIP",
+      "icon": "mail",
+      "pinned": true,
+      "actions": [
+        {
+          "id": "open-mail",
+          "label": "Open Mail",
+          "open_app": "/boot/system/apps/Mail"
+        }
+      ]
+    },
+    {
+      "match_group": "RenkuOS",
+      "accent": "#2d9f68",
+      "badge": "System",
+      "icon": "check",
+      "actions": [
+        {
+          "id": "open-settings",
+          "label": "Appearance",
+          "open_app": "/boot/system/preferences/Appearance"
+        }
+      ]
+    }
+  ]
+}

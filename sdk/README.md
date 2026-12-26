@@ -1,0 +1,109 @@
+# RenkuShell SDK
+
+Build custom **Control Center widgets** and **Notification Center customizers** in Rust (via the zero-dependency `renku-shell-sdk` crate) or any language that speaks JSON over stdout/stdin (C/C++, Python, Bash).
+
+---
+
+## Install Paths on RenkuOS
+
+Inspect all active directories and loaded plugins at any time with:
+
+```bash
+renku-shell --sdk-dirs
+renku-shell --list-plugins
+```
+
+| Extension Surface | User Directory | System Directory |
+| :--- | :--- | :--- |
+| **Control Center widgets** (executables) | `/boot/home/config/non-packaged/add-ons/RenkuShell/ControlCenter/` | `/boot/system/add-ons/RenkuShell/ControlCenter/` |
+| **Notification customizers** (executables) | `/boot/home/config/non-packaged/add-ons/RenkuShell/Notifications/` | `/boot/system/add-ons/RenkuShell/Notifications/` |
+| **Notification JSON rules** (`*.json`) | `/boot/home/config/settings/RenkuShell/notifications.d/` | `/boot/system/settings/RenkuShell/notifications.d/` |
+
+> **Security guardrails:** Plugins must be regular files (no symlinks), non-world-writable (`chmod 0755` / `0644`), are bounded to `64 KiB` output, and enforce hard timeouts (`500 ms` render/customize, `3 s` action).
+
+---
+
+## 1. Control Center Widgets
+
+Any executable placed in the Control Center add-ons directory is invoked with:
+
+1. `--render` — prints a single JSON widget object on stdout.
+2. `--action <toggle|trigger|set> [--value <0.0..1.0>]` — executes the interaction and optionally prints the updated JSON widget object on stdout.
+
+### Widget Kinds
+
+| `kind` | Layout | Interaction |
+| :--- | :--- | :--- |
+| `"toggle"` | Compact 2-column tile (accent fill when `active: true`) | Click runs `--action toggle` |
+| `"action"` | Compact 2-column quick-action tile | Click runs `--action trigger` |
+| `"meter"` | Full-width status card with value pill & progress bar (`value: 0.0..1.0`) | Click runs `--action trigger` |
+| `"slider"` | Full-width interactive BeOS smooth slider (`value: 0.0..1.0`) | Release runs `--action set --value <v>` |
+
+### Supported SDK Icons (`icon`)
+
+`bolt`, `cpu`, `sun`, `moon`, `dark_mode`, `bell`, `wifi`, `ethernet`, `bluetooth`, `speaker`, `speaker_muted`, `play`, `pause`, `music`, `video`, `lock`, `check`, `warning`, `terminal`, `mail`.
+
+### Example (Shell — `sdk/examples/caffeinate_widget.sh`)
+
+```sh
+#!/bin/sh
+STATE="/tmp/keep_awake.on"
+[ "$1" = "--action" ] && { [ -f "$STATE" ] && rm -f "$STATE" || touch "$STATE"; }
+if [ -f "$STATE" ]; then
+  echo '{"id":"keep-awake","kind":"toggle","title":"Keep Awake","subtitle":"Active","icon":"bolt","active":true,"accent":"#d97706","order":10}'
+else
+  echo '{"id":"keep-awake","kind":"toggle","title":"Keep Awake","subtitle":"Off","icon":"bolt","active":false,"accent":"#d97706","order":10}'
+fi
+```
+
+### Example (Rust — `sdk/renku-shell-sdk`)
+
+Add `renku-shell-sdk = { path = "sdk/renku-shell-sdk" }` (zero external dependencies) and implement `ControlCenterWidget` — see [rust_widget_demo.rs](examples/rust_widget_demo.rs).
+
+---
+
+## 2. Customizing Notifications
+
+Notifications in **Notification Center** can be customized in two composable ways (declarative rules run first, then executable customizer plugins override by notification `id`):
+
+### A. Zero-Code Declarative JSON Rules (`notifications.d/*.json`)
+
+Drop any `.json` file into `/boot/home/config/settings/RenkuShell/notifications.d/`:
+
+```json
+{
+  "rules": [
+    {
+      "match_group": "Mail",
+      "match_title_contains": "urgent",
+      "accent": "#d94848",
+      "badge": "VIP",
+      "icon": "mail",
+      "pinned": true,
+      "actions": [
+        { "id": "open-mail", "label": "Open Mail", "open_app": "/boot/system/apps/Mail" }
+      ]
+    }
+  ]
+}
+```
+
+Supported matchers: `match_group`, `match_source_sig`, `match_title_contains`, `match_content_contains`.  
+Supported customizations: `accent` (`#RRGGBB`), `badge`, `icon`, `pinned` (`true` bubbles card to top), `hidden` (`true` suppresses noisy notifications), and `actions` (`open_app`, `copy_text`, `dismiss`).
+
+### B. Dynamic Executable Customizer Plugins
+
+Executables in `/boot/home/config/non-packaged/add-ons/RenkuShell/Notifications/` receive:
+
+1. `--customize` — reads the JSON array of current notifications from stdin and prints a JSON array of per-`id` overrides (`accent`, `badge`, `icon`, `title`, `content`, `pinned`, `hidden`, `actions`).
+2. `--action <action_id> --id <notif_id>` — invoked when the user clicks a custom button; printing `{"dismiss":true}` dismisses the notification automatically.
+
+Use `NotificationCustomizer` + `run_notification_customizer(...)` in `renku-shell-sdk`, or see [build_notifier_customizer.sh](examples/build_notifier_customizer.sh).
+
+### Previewing Your Custom Rules & Plugins
+
+Run Notification Center with `--preview-sample` to immediately preview your custom accents, badges, icons, pinning, and inline action buttons against sample `Build`, `Mail`, and `RenkuOS` notifications:
+
+```bash
+/boot/system/apps/RenkuNotificationCenter --preview-sample --keep-open
+```

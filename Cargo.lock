@@ -2464,6 +2464,7 @@ dependencies = [
  "libc",
  "renku-kit",
  "renku-window",
+ "serde_json",
  "smallvec",
 ]
 

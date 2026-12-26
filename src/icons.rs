@@ -36,6 +36,40 @@ pub enum ShellIcon {
     ChevronLeft,
     Lock,
     Check,
+    Bolt,
+    Cpu,
+    Warning,
+    Terminal,
+    Mail,
+}
+
+impl ShellIcon {
+    /// Maps a RenkuShell SDK icon name (`"bolt"`, `"cpu"`, `"mail"`, etc.)
+    /// to a built-in 4×4 supersampled AA vector icon.
+    pub fn from_sdk_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "wifi" => Self::Wifi,
+            "ethernet" | "network" => Self::Ethernet,
+            "bluetooth" => Self::Bluetooth,
+            "moon" | "dnd" => Self::Moon,
+            "dark" | "dark_mode" | "theme" => Self::DarkMode,
+            "sun" | "brightness" => Self::Sun,
+            "speaker" | "sound" | "volume" => Self::Speaker,
+            "speaker_muted" | "muted" => Self::SpeakerMuted,
+            "play" => Self::Play,
+            "pause" => Self::Pause,
+            "music" | "audio" => Self::MusicNote,
+            "video" => Self::VideoReel,
+            "bell" | "notification" => Self::Bell,
+            "lock" | "security" => Self::Lock,
+            "check" | "ok" | "success" => Self::Check,
+            "cpu" | "chip" | "memory" | "system" => Self::Cpu,
+            "warning" | "alert" | "error" => Self::Warning,
+            "terminal" | "code" | "build" | "cli" => Self::Terminal,
+            "mail" | "message" | "chat" => Self::Mail,
+            _ => Self::Bolt,
+        }
+    }
 }
 
 const ICON_CACHE_TAG: u32 = 0x5253_4943; // "RSIC"
@@ -87,6 +121,11 @@ pub fn draw_icon_canvas(icon: ShellIcon, size_px: u32, fg: u32, bg: u32) -> AaCa
         ShellIcon::ChevronLeft => draw_chevron(&mut c, s, fg, false),
         ShellIcon::Lock => draw_lock(&mut c, s, fg),
         ShellIcon::Check => draw_check(&mut c, s, fg),
+        ShellIcon::Bolt => draw_bolt(&mut c, s, fg),
+        ShellIcon::Cpu => draw_cpu(&mut c, s, fg),
+        ShellIcon::Warning => draw_warning(&mut c, s, fg),
+        ShellIcon::Terminal => draw_terminal(&mut c, s, fg),
+        ShellIcon::Mail => draw_mail(&mut c, s, fg),
     }
 
     c
@@ -455,6 +494,67 @@ fn draw_check(c: &mut AaCanvas, s: f32, fg: u32) {
     c.stroke_line(s * 0.41, s * 0.75, s * 0.82, s * 0.28, stroke, fg);
 }
 
+fn draw_bolt(c: &mut AaCanvas, s: f32, fg: u32) {
+    c.fill_triangle(
+        (s * 0.57, s * 0.12),
+        (s * 0.24, s * 0.55),
+        (s * 0.53, s * 0.55),
+        fg,
+    );
+    c.fill_triangle(
+        (s * 0.43, s * 0.88),
+        (s * 0.76, s * 0.45),
+        (s * 0.47, s * 0.45),
+        fg,
+    );
+}
+
+fn draw_cpu(c: &mut AaCanvas, s: f32, fg: u32) {
+    let stroke = (s * 0.095).max(1.3);
+    // Outer square body
+    c.stroke_line(s * 0.28, s * 0.28, s * 0.72, s * 0.28, stroke, fg);
+    c.stroke_line(s * 0.72, s * 0.28, s * 0.72, s * 0.72, stroke, fg);
+    c.stroke_line(s * 0.72, s * 0.72, s * 0.28, s * 0.72, stroke, fg);
+    c.stroke_line(s * 0.28, s * 0.72, s * 0.28, s * 0.28, stroke, fg);
+    // Inner die
+    fill_rect(c, s * 0.40, s * 0.40, s * 0.60, s * 0.60, fg);
+    // Pins on all 4 edges
+    for p in [0.38, 0.62] {
+        c.stroke_line(s * p, s * 0.14, s * p, s * 0.26, stroke, fg);
+        c.stroke_line(s * p, s * 0.74, s * p, s * 0.86, stroke, fg);
+        c.stroke_line(s * 0.14, s * p, s * 0.26, s * p, stroke, fg);
+        c.stroke_line(s * 0.74, s * p, s * 0.86, s * p, stroke, fg);
+    }
+}
+
+fn draw_warning(c: &mut AaCanvas, s: f32, fg: u32) {
+    let stroke = (s * 0.105).max(1.4);
+    c.stroke_line(s * 0.50, s * 0.16, s * 0.86, s * 0.82, stroke, fg);
+    c.stroke_line(s * 0.86, s * 0.82, s * 0.14, s * 0.82, stroke, fg);
+    c.stroke_line(s * 0.14, s * 0.82, s * 0.50, s * 0.16, stroke, fg);
+    c.stroke_line(s * 0.50, s * 0.39, s * 0.50, s * 0.60, stroke, fg);
+    c.fill_circle(s * 0.50, s * 0.72, (s * 0.06).max(1.1), fg);
+}
+
+fn draw_terminal(c: &mut AaCanvas, s: f32, fg: u32) {
+    let stroke = (s * 0.115).max(1.5);
+    // Prompt chevron `>`
+    c.stroke_line(s * 0.18, s * 0.28, s * 0.44, s * 0.50, stroke, fg);
+    c.stroke_line(s * 0.44, s * 0.50, s * 0.18, s * 0.72, stroke, fg);
+    // Underscore cursor `_`
+    c.stroke_line(s * 0.52, s * 0.72, s * 0.84, s * 0.72, stroke, fg);
+}
+
+fn draw_mail(c: &mut AaCanvas, s: f32, fg: u32) {
+    let stroke = (s * 0.095).max(1.35);
+    c.stroke_line(s * 0.14, s * 0.24, s * 0.86, s * 0.24, stroke, fg);
+    c.stroke_line(s * 0.86, s * 0.24, s * 0.86, s * 0.76, stroke, fg);
+    c.stroke_line(s * 0.86, s * 0.76, s * 0.14, s * 0.76, stroke, fg);
+    c.stroke_line(s * 0.14, s * 0.76, s * 0.14, s * 0.24, stroke, fg);
+    c.stroke_line(s * 0.16, s * 0.27, s * 0.50, s * 0.56, stroke, fg);
+    c.stroke_line(s * 0.84, s * 0.27, s * 0.50, s * 0.56, stroke, fg);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,6 +597,11 @@ mod tests {
             ShellIcon::ChevronLeft,
             ShellIcon::Lock,
             ShellIcon::Check,
+            ShellIcon::Bolt,
+            ShellIcon::Cpu,
+            ShellIcon::Warning,
+            ShellIcon::Terminal,
+            ShellIcon::Mail,
         ];
         for icon in icons {
             let canvas = draw_icon_canvas(icon, 20, 0xffffff, 0x336698);

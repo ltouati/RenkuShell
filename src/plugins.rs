@@ -1,0 +1,1057 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Safe, timeout-bounded runtime SDK host for **RenkuShell**:
+//!
+//! - **Control Center Widgets** discovered from:
+//!   - `/boot/home/config/non-packaged/add-ons/RenkuShell/ControlCenter`
+//!   - `/boot/home/config/add-ons/RenkuShell/ControlCenter`
+//!   - `/boot/system/add-ons/RenkuShell/ControlCenter`
+//! - **Notification Customizer Plugins** discovered from:
+//!   - `/boot/home/config/non-packaged/add-ons/RenkuShell/Notifications`
+//!   - `/boot/home/config/add-ons/RenkuShell/Notifications`
+//!   - `/boot/system/add-ons/RenkuShell/Notifications`
+//! - **Declarative Notification JSON Rules** discovered from:
+//!   - `/boot/home/config/settings/RenkuShell/notifications.d/*.json`
+//!   - `/boot/system/settings/RenkuShell/notifications.d/*.json`
+
+#![forbid(unsafe_code)]
+
+use crate::icons::ShellIcon;
+use crate::notifications::{NotificationItem, NotificationKind};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const CONTROL_CENTER_WIDGET_DIRS: &[&str] = &[
+    "/boot/home/config/non-packaged/add-ons/RenkuShell/ControlCenter",
+    "/boot/home/config/add-ons/RenkuShell/ControlCenter",
+    "/boot/system/add-ons/RenkuShell/ControlCenter",
+];
+
+pub const NOTIFICATION_PLUGIN_DIRS: &[&str] = &[
+    "/boot/home/config/non-packaged/add-ons/RenkuShell/Notifications",
+    "/boot/home/config/add-ons/RenkuShell/Notifications",
+    "/boot/system/add-ons/RenkuShell/Notifications",
+];
+
+pub const NOTIFICATION_RULES_DIRS: &[&str] = &[
+    "/boot/home/config/settings/RenkuShell/notifications.d",
+    "/boot/system/settings/RenkuShell/notifications.d",
+];
+
+pub const PLUGIN_RENDER_TIMEOUT: Duration = Duration::from_millis(500);
+pub const PLUGIN_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_PLUGINS_PER_SURFACE: usize = 16;
+const MAX_STDOUT_BYTES: u64 = 64 * 1024;
+const MAX_RULE_FILE_BYTES: u64 = 128 * 1024;
+
+// ---------------------------------------------------------------------------
+// Control Center Widgets
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlWidgetKind {
+    Toggle,
+    Action,
+    Meter,
+    Slider,
+}
+
+impl ControlWidgetKind {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "toggle" => Self::Toggle,
+            "meter" | "status" => Self::Meter,
+            "slider" => Self::Slider,
+            _ => Self::Action,
+        }
+    }
+
+    pub fn is_compact(self) -> bool {
+        matches!(self, Self::Toggle | Self::Action)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ControlWidget {
+    pub id: String,
+    pub plugin_path: PathBuf,
+    pub kind: ControlWidgetKind,
+    pub title: String,
+    pub subtitle: String,
+    pub icon: ShellIcon,
+    pub active: bool,
+    pub value: Option<f32>,
+    pub value_label: Option<String>,
+    pub accent_rgb: Option<u32>,
+    pub order: i32,
+}
+
+/// Discovers safe executable plugins in `dirs`, capped at `MAX_PLUGINS_PER_SURFACE`.
+pub fn discover_executables(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for path in entries {
+            if found.len() >= MAX_PLUGINS_PER_SURFACE {
+                return found;
+            }
+            if is_safe_executable(&path) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// Discovers declarative `.json` rule files in `dirs`.
+pub fn discover_rule_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for path in entries {
+            if found.len() >= MAX_PLUGINS_PER_SURFACE * 2 {
+                return found;
+            }
+            if path.extension().and_then(|e| e.to_str()) == Some("json")
+                && is_safe_regular_file(&path)
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+fn is_safe_regular_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return false;
+    }
+    // Reject world-writable files to prevent local privilege/tamper escalation.
+    (meta.permissions().mode() & 0o002) == 0
+}
+
+fn is_safe_executable(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let mode = meta.permissions().mode();
+    (mode & 0o111) != 0 && (mode & 0o002) == 0
+}
+
+/// Parses `#RRGGBB` into a 24-bit `0xRRGGBB` integer.
+pub fn parse_hex_rgb(raw: &str) -> Option<u32> {
+    let s = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(s, 16).ok()
+}
+
+fn sanitize_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|&c| c == ' ' || !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Parses a single Control Center widget JSON payload returned by `--render` or `--action`.
+pub fn parse_widget_json(raw: &str, plugin_path: &Path) -> Option<ControlWidget> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let obj = val.as_object()?;
+    let title = sanitize_text(obj.get("title")?.as_str()?, 48);
+    if title.is_empty() {
+        return None;
+    }
+    let id = obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(|s| sanitize_text(s, 48))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            plugin_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("widget")
+                .to_string()
+        });
+    let kind = obj
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .map(ControlWidgetKind::from_str_lossy)
+        .unwrap_or(ControlWidgetKind::Action);
+    let subtitle = obj
+        .get("subtitle")
+        .and_then(|v| v.as_str())
+        .map(|s| sanitize_text(s, 64))
+        .unwrap_or_default();
+    let icon = obj
+        .get("icon")
+        .and_then(|v| v.as_str())
+        .map(ShellIcon::from_sdk_name)
+        .unwrap_or(ShellIcon::Bolt);
+    let active = obj.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+    let value = obj
+        .get("value")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .map(|v| (v as f32).clamp(0.0, 1.0));
+    let value_label = obj
+        .get("value_label")
+        .and_then(|v| v.as_str())
+        .map(|s| sanitize_text(s, 24))
+        .filter(|s| !s.is_empty());
+    let accent_rgb = obj
+        .get("accent")
+        .and_then(|v| v.as_str())
+        .and_then(parse_hex_rgb);
+    let order = obj
+        .get("order")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(100)
+        .clamp(-10_000, 10_000) as i32;
+
+    Some(ControlWidget {
+        id,
+        plugin_path: plugin_path.to_path_buf(),
+        kind,
+        title,
+        subtitle,
+        icon,
+        active,
+        value,
+        value_label,
+        accent_rgb,
+        order,
+    })
+}
+
+/// Loads all Control Center widgets from the standard RenkuOS add-on folders.
+pub fn load_control_center_widgets() -> Vec<ControlWidget> {
+    let dirs: Vec<PathBuf> = CONTROL_CENTER_WIDGET_DIRS
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    load_control_center_widgets_from(&dirs)
+}
+
+/// Loads all Control Center widgets from explicit directories (used in tests).
+pub fn load_control_center_widgets_from(dirs: &[PathBuf]) -> Vec<ControlWidget> {
+    let paths = discover_executables(dirs);
+    let mut widgets = Vec::new();
+    for path in paths {
+        if let Some(stdout) = run_plugin_bounded(&path, &["--render"], None, PLUGIN_RENDER_TIMEOUT)
+            && let Some(widget) = parse_widget_json(&stdout, &path)
+        {
+            widgets.push(widget);
+        }
+    }
+    widgets.sort_by(|a, b| {
+        a.order
+            .cmp(&b.order)
+            .then_with(|| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    widgets
+}
+
+/// Invokes a Control Center widget's `--action <action_id> [--value <f32>]`
+/// callback and returns the refreshed [`ControlWidget`] state.
+pub fn invoke_widget_action(
+    plugin_path: &Path,
+    action_id: &str,
+    value: Option<f32>,
+) -> Option<ControlWidget> {
+    if !is_safe_executable(plugin_path) {
+        return None;
+    }
+    let val_str = value.map(|v| format!("{:.4}", v.clamp(0.0, 1.0)));
+    let mut args = vec!["--action", action_id];
+    if let Some(ref vs) = val_str {
+        args.push("--value");
+        args.push(vs.as_str());
+    }
+    if let Some(stdout) = run_plugin_bounded(plugin_path, &args, None, PLUGIN_ACTION_TIMEOUT)
+        && let Some(updated) = parse_widget_json(&stdout, plugin_path)
+    {
+        return Some(updated);
+    }
+    let rendered = run_plugin_bounded(plugin_path, &["--render"], None, PLUGIN_RENDER_TIMEOUT)?;
+    parse_widget_json(&rendered, plugin_path)
+}
+
+// ---------------------------------------------------------------------------
+// Notification Center Customization (Declarative Rules + Executable Plugins)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotificationActionTarget {
+    OpenApp(String),
+    CopyText(String),
+    PluginCallback { plugin_path: PathBuf, action_id: String },
+    DismissOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedNotificationAction {
+    pub id: String,
+    pub label: String,
+    pub target: NotificationActionTarget,
+    pub dismiss_after: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotificationOverride {
+    pub id: i64,
+    pub accent_rgb: Option<u32>,
+    pub badge: Option<String>,
+    pub icon: Option<ShellIcon>,
+    pub title: Option<String>,
+    pub content: Option<String>,
+    pub pinned: Option<bool>,
+    pub hidden: Option<bool>,
+    pub actions: Vec<ResolvedNotificationAction>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotificationRuleSpec {
+    pub match_group: Option<String>,
+    pub match_source_sig: Option<String>,
+    pub match_title_contains: Option<String>,
+    pub match_content_contains: Option<String>,
+    pub accent_rgb: Option<u32>,
+    pub badge: Option<String>,
+    pub icon: Option<ShellIcon>,
+    pub pinned: Option<bool>,
+    pub hidden: Option<bool>,
+    pub actions: Vec<ResolvedNotificationAction>,
+}
+
+impl NotificationRuleSpec {
+    pub fn matches(&self, item: &NotificationItem) -> bool {
+        let has_matcher = self.match_group.is_some()
+            || self.match_source_sig.is_some()
+            || self.match_title_contains.is_some()
+            || self.match_content_contains.is_some();
+        if !has_matcher {
+            return false;
+        }
+        if let Some(ref g) = self.match_group
+            && !item.group.eq_ignore_ascii_case(g)
+        {
+            return false;
+        }
+        if let Some(ref sig) = self.match_source_sig
+            && !item.source_sig.eq_ignore_ascii_case(sig)
+        {
+            return false;
+        }
+        if let Some(ref needle) = self.match_title_contains
+            && !item
+                .title
+                .to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase())
+        {
+            return false;
+        }
+        if let Some(ref needle) = self.match_content_contains
+            && !item
+                .content
+                .to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase())
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Visual & behavioral overrides resolved for a single notification entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotificationStyle {
+    pub accent_rgb: Option<u32>,
+    pub badge: Option<String>,
+    pub icon: Option<ShellIcon>,
+    pub pinned: bool,
+    pub actions: Vec<ResolvedNotificationAction>,
+}
+
+/// Notification entry list after applying rules & executable customizers, plus
+/// a per-ID styling map used by `RenkuNotificationCenter`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CustomizedNotifications {
+    pub entries: Vec<NotificationItem>,
+    pub styles: HashMap<i64, NotificationStyle>,
+}
+
+fn parse_actions_array(
+    arr: &[serde_json::Value],
+    plugin_path: Option<&Path>,
+) -> Vec<ResolvedNotificationAction> {
+    let mut actions = Vec::new();
+    for item in arr.iter().take(4) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(label) = obj
+            .get("label")
+            .and_then(|v| v.as_str())
+            .map(|s| sanitize_text(s, 28))
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| sanitize_text(s, 36))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| label.to_ascii_lowercase());
+        let dismiss_after = obj
+            .get("dismiss")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let target = if let Some(app) = obj
+            .get("open_app")
+            .and_then(|v| v.as_str())
+            .map(|s| sanitize_text(s, 256))
+            .filter(|s| s.starts_with('/'))
+        {
+            NotificationActionTarget::OpenApp(app)
+        } else if let Some(txt) = obj
+            .get("copy_text")
+            .and_then(|v| v.as_str())
+            .map(|s| sanitize_text(s, 512))
+            .filter(|s| !s.is_empty())
+        {
+            NotificationActionTarget::CopyText(txt)
+        } else if let Some(path) = plugin_path {
+            NotificationActionTarget::PluginCallback {
+                plugin_path: path.to_path_buf(),
+                action_id: id.clone(),
+            }
+        } else if dismiss_after {
+            NotificationActionTarget::DismissOnly
+        } else {
+            continue;
+        };
+
+        actions.push(ResolvedNotificationAction {
+            id,
+            label,
+            target,
+            dismiss_after,
+        });
+    }
+    actions
+}
+
+/// Parses a declarative notification rules JSON file (`{"rules":[...]}` or `[...]`).
+pub fn parse_notification_rules_json(raw: &str) -> Vec<NotificationRuleSpec> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let arr = if let Some(a) = val.as_array() {
+        a
+    } else if let Some(a) = val.get("rules").and_then(|v| v.as_array()) {
+        a
+    } else {
+        return Vec::new();
+    };
+
+    let mut rules = Vec::new();
+    for item in arr.iter().take(64) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let rule = NotificationRuleSpec {
+            match_group: obj
+                .get("match_group")
+                .and_then(|v| v.as_str())
+                .map(|s| sanitize_text(s, 64))
+                .filter(|s| !s.is_empty()),
+            match_source_sig: obj
+                .get("match_source_sig")
+                .and_then(|v| v.as_str())
+                .map(|s| sanitize_text(s, 128))
+                .filter(|s| !s.is_empty()),
+            match_title_contains: obj
+                .get("match_title_contains")
+                .and_then(|v| v.as_str())
+                .map(|s| sanitize_text(s, 128))
+                .filter(|s| !s.is_empty()),
+            match_content_contains: obj
+                .get("match_content_contains")
+                .and_then(|v| v.as_str())
+                .map(|s| sanitize_text(s, 128))
+                .filter(|s| !s.is_empty()),
+            accent_rgb: obj
+                .get("accent")
+                .and_then(|v| v.as_str())
+                .and_then(parse_hex_rgb),
+            badge: obj
+                .get("badge")
+                .and_then(|v| v.as_str())
+                .map(|s| sanitize_text(s, 20))
+                .filter(|s| !s.is_empty()),
+            icon: obj
+                .get("icon")
+                .and_then(|v| v.as_str())
+                .map(ShellIcon::from_sdk_name),
+            pinned: obj.get("pinned").and_then(|v| v.as_bool()),
+            hidden: obj.get("hidden").and_then(|v| v.as_bool()),
+            actions: obj
+                .get("actions")
+                .and_then(|v| v.as_array())
+                .map(|a| parse_actions_array(a, None))
+                .unwrap_or_default(),
+        };
+        rules.push(rule);
+    }
+    rules
+}
+
+/// Parses a JSON array returned by an executable notification customizer's `--customize`.
+pub fn parse_notification_overrides_json(
+    raw: &str,
+    plugin_path: &Path,
+) -> Vec<NotificationOverride> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr.iter().take(256) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = obj.get("id").and_then(|v| v.as_i64()) else {
+            continue;
+        };
+        out.push(NotificationOverride {
+            id,
+            accent_rgb: obj
+                .get("accent")
+                .and_then(|v| v.as_str())
+                .and_then(parse_hex_rgb),
+            badge: obj
+                .get("badge")
+                .and_then(|v| v.as_str())
+                .map(|s| sanitize_text(s, 20))
+                .filter(|s| !s.is_empty()),
+            icon: obj
+                .get("icon")
+                .and_then(|v| v.as_str())
+                .map(ShellIcon::from_sdk_name),
+            title: obj
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(|s| sanitize_text(s, 120))
+                .filter(|s| !s.is_empty()),
+            content: obj
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(|s| sanitize_text(s, 280))
+                .filter(|s| !s.is_empty()),
+            pinned: obj.get("pinned").and_then(|v| v.as_bool()),
+            hidden: obj.get("hidden").and_then(|v| v.as_bool()),
+            actions: obj
+                .get("actions")
+                .and_then(|v| v.as_array())
+                .map(|a| parse_actions_array(a, Some(plugin_path)))
+                .unwrap_or_default(),
+        });
+    }
+    out
+}
+
+/// Loads all declarative notification rules from `dirs`.
+pub fn load_notification_rules_from(dirs: &[PathBuf]) -> Vec<NotificationRuleSpec> {
+    let mut all = Vec::new();
+    for path in discover_rule_files(dirs) {
+        let Ok(f) = fs::File::open(&path) else {
+            continue;
+        };
+        let mut raw = String::new();
+        if f.take(MAX_RULE_FILE_BYTES)
+            .read_to_string(&mut raw)
+            .is_ok()
+        {
+            all.extend(parse_notification_rules_json(&raw));
+        }
+    }
+    all
+}
+
+fn serialize_notifications_for_plugins(entries: &[NotificationItem]) -> Vec<u8> {
+    let vals: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| {
+            let kind = match e.kind {
+                NotificationKind::Information => "information",
+                NotificationKind::Important => "important",
+                NotificationKind::Error => "error",
+                NotificationKind::Progress => "progress",
+            };
+            serde_json::json!({
+                "id": e.id,
+                "timestamp": e.timestamp,
+                "kind": kind,
+                "group": e.group,
+                "title": e.title,
+                "content": e.content,
+                "source_sig": e.source_sig,
+                "source_name": e.source_name,
+                "read": e.read,
+            })
+        })
+        .collect();
+    serde_json::to_vec(&vals).unwrap_or_else(|_| b"[]".to_vec())
+}
+
+/// Pure composition engine: applies static JSON rules first, then dynamic
+/// plugin overrides, hides filtered entries, and pins important entries first.
+pub fn apply_notification_customizations(
+    entries: &[NotificationItem],
+    rules: &[NotificationRuleSpec],
+    overrides: &[NotificationOverride],
+) -> CustomizedNotifications {
+    let mut override_map: HashMap<i64, Vec<&NotificationOverride>> = HashMap::new();
+    for ov in overrides {
+        override_map.entry(ov.id).or_default().push(ov);
+    }
+
+    let mut pinned_entries = Vec::new();
+    let mut normal_entries = Vec::new();
+    let mut styles = HashMap::new();
+
+    for entry in entries {
+        let mut item = entry.clone();
+        let mut style = NotificationStyle::default();
+        let mut hidden = false;
+
+        for rule in rules {
+            if !rule.matches(&item) {
+                continue;
+            }
+            if rule.accent_rgb.is_some() {
+                style.accent_rgb = rule.accent_rgb;
+            }
+            if rule.badge.is_some() {
+                style.badge = rule.badge.clone();
+            }
+            if rule.icon.is_some() {
+                style.icon = rule.icon;
+            }
+            if let Some(p) = rule.pinned {
+                style.pinned = p;
+            }
+            if let Some(h) = rule.hidden {
+                hidden = h;
+            }
+            if !rule.actions.is_empty() {
+                style.actions.extend(rule.actions.iter().cloned());
+                style.actions.truncate(4);
+            }
+        }
+
+        if let Some(ovs) = override_map.get(&item.id) {
+            for ov in ovs {
+                if ov.accent_rgb.is_some() {
+                    style.accent_rgb = ov.accent_rgb;
+                }
+                if ov.badge.is_some() {
+                    style.badge = ov.badge.clone();
+                }
+                if ov.icon.is_some() {
+                    style.icon = ov.icon;
+                }
+                if let Some(ref t) = ov.title {
+                    item.title = t.clone();
+                }
+                if let Some(ref c) = ov.content {
+                    item.content = c.clone();
+                }
+                if let Some(p) = ov.pinned {
+                    style.pinned = p;
+                }
+                if let Some(h) = ov.hidden {
+                    hidden = h;
+                }
+                if !ov.actions.is_empty() {
+                    style.actions.extend(ov.actions.iter().cloned());
+                    style.actions.truncate(4);
+                }
+            }
+        }
+
+        if hidden {
+            continue;
+        }
+        let is_pinned = style.pinned;
+        if style != NotificationStyle::default() {
+            styles.insert(item.id, style);
+        }
+        if is_pinned {
+            pinned_entries.push(item);
+        } else {
+            normal_entries.push(item);
+        }
+    }
+
+    pinned_entries.extend(normal_entries);
+    CustomizedNotifications {
+        entries: pinned_entries,
+        styles,
+    }
+}
+
+/// Runs all discovered declarative rules and executable Notification customizers
+/// across the standard RenkuOS directories.
+pub fn customize_notifications(entries: &[NotificationItem]) -> CustomizedNotifications {
+    let rule_dirs: Vec<PathBuf> = NOTIFICATION_RULES_DIRS.iter().map(PathBuf::from).collect();
+    let plugin_dirs: Vec<PathBuf> = NOTIFICATION_PLUGIN_DIRS.iter().map(PathBuf::from).collect();
+    customize_notifications_from(entries, &rule_dirs, &plugin_dirs)
+}
+
+pub fn customize_notifications_from(
+    entries: &[NotificationItem],
+    rule_dirs: &[PathBuf],
+    plugin_dirs: &[PathBuf],
+) -> CustomizedNotifications {
+    if entries.is_empty() {
+        return CustomizedNotifications::default();
+    }
+    let rules = load_notification_rules_from(rule_dirs);
+    let plugins = discover_executables(plugin_dirs);
+    let mut overrides = Vec::new();
+    if !plugins.is_empty() {
+        let stdin_json = serialize_notifications_for_plugins(entries);
+        for plugin in plugins {
+            if let Some(stdout) = run_plugin_bounded(
+                &plugin,
+                &["--customize"],
+                Some(&stdin_json),
+                PLUGIN_RENDER_TIMEOUT,
+            ) {
+                overrides.extend(parse_notification_overrides_json(&stdout, &plugin));
+            }
+        }
+    }
+    apply_notification_customizations(entries, &rules, &overrides)
+}
+
+/// Executes a custom notification button callback and returns `true` if the
+/// notification should be dismissed afterwards.
+pub fn invoke_notification_action(action: &ResolvedNotificationAction, notif_id: i64) -> bool {
+    let mut should_dismiss = action.dismiss_after;
+    match &action.target {
+        NotificationActionTarget::OpenApp(path) => {
+            let _ = Command::new("/bin/open").arg(path).spawn();
+        }
+        NotificationActionTarget::CopyText(text) => {
+            let _ = Command::new("/bin/clipboard")
+                .args(["-c", text.as_str()])
+                .spawn();
+        }
+        NotificationActionTarget::PluginCallback {
+            plugin_path,
+            action_id,
+        } => {
+            if is_safe_executable(plugin_path) {
+                let id_str = notif_id.to_string();
+                if let Some(stdout) = run_plugin_bounded(
+                    plugin_path,
+                    &["--action", action_id.as_str(), "--id", id_str.as_str()],
+                    None,
+                    PLUGIN_ACTION_TIMEOUT,
+                ) && let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout.trim())
+                    && val.get("dismiss").and_then(|v| v.as_bool()) == Some(true)
+                {
+                    should_dismiss = true;
+                }
+            }
+        }
+        NotificationActionTarget::DismissOnly => {
+            should_dismiss = true;
+        }
+    }
+    should_dismiss
+}
+
+// ---------------------------------------------------------------------------
+// Bounded, safe subprocess runner (`#![forbid(unsafe_code)]`)
+// ---------------------------------------------------------------------------
+
+fn run_plugin_bounded(
+    path: &Path,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Option<String> {
+    let mut cmd = Command::new(path);
+    cmd.args(args)
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd.spawn().ok()?;
+    if let (Some(bytes), Some(mut stdin)) = (stdin_bytes, child.stdin.take()) {
+        let payload = bytes.to_vec();
+        thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+        });
+    }
+
+    let stdout_pipe = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.take(MAX_STDOUT_BYTES).read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                thread::sleep(Duration::from_millis(8));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+
+    if !exited_ok {
+        return None;
+    }
+    let bytes = reader.join().ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "renku-shell-sdk-test-{}-{}-{n}",
+            prefix,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_exec(path: &Path, body: &str, mode: u32) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn loads_executes_and_rejects_world_writable_or_timed_out_widgets() {
+        let dir = temp_dir("widgets");
+
+        // 1. Valid interactive toggle widget
+        let toggle_script = dir.join("01-caffeinate.sh");
+        write_exec(
+            &toggle_script,
+            r##"#!/bin/sh
+if [ "$1" = "--action" ] && [ "$2" = "toggle" ]; then
+  echo '{"id":"keep-awake","kind":"toggle","title":"Keep Awake","subtitle":"Active","icon":"bolt","active":true,"accent":"#d97706","order":10}'
+else
+  echo '{"id":"keep-awake","kind":"toggle","title":"Keep Awake","subtitle":"Off","icon":"bolt","active":false,"accent":"#d97706","order":10}'
+fi
+"##,
+            0o755,
+        );
+
+        // 2. Valid meter widget
+        let meter_script = dir.join("02-cpu.sh");
+        write_exec(
+            &meter_script,
+            r#"#!/bin/sh
+echo '{"id":"cpu","kind":"meter","title":"CPU Load","subtitle":"4 cores","icon":"cpu","value":0.42,"value_label":"42%","order":20}'
+"#,
+            0o755,
+        );
+
+        // 3. World-writable script must be rejected by security gate
+        let bad_perms = dir.join("03-unsafe.sh");
+        write_exec(
+            &bad_perms,
+            "#!/bin/sh\necho '{\"id\":\"bad\",\"title\":\"Bad\"}'\n",
+            0o777,
+        );
+
+        // 4. Hung plugin must be killed cleanly at timeout without stalling
+        let slow_script = dir.join("04-slow.sh");
+        write_exec(&slow_script, "#!/bin/sh\nsleep 5\n", 0o755);
+
+        let widgets = load_control_center_widgets_from(std::slice::from_ref(&dir));
+        assert_eq!(widgets.len(), 2);
+        assert_eq!(widgets[0].id, "keep-awake");
+        assert!(!widgets[0].active);
+        assert_eq!(widgets[0].accent_rgb, Some(0xd97706));
+        assert_eq!(widgets[1].id, "cpu");
+        assert_eq!(widgets[1].kind, ControlWidgetKind::Meter);
+        assert_eq!(widgets[1].value_label.as_deref(), Some("42%"));
+
+        let toggled = invoke_widget_action(&toggle_script, "toggle", None).unwrap();
+        assert!(toggled.active);
+        assert_eq!(toggled.subtitle, "Active");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn applies_declarative_rules_and_dynamic_notification_customizer_plugins() {
+        let rules_dir = temp_dir("rules");
+        let plugins_dir = temp_dir("notif-plugins");
+
+        fs::write(
+            rules_dir.join("01-rules.json"),
+            r##"{
+              "rules": [
+                {
+                  "match_group": "Mail",
+                  "match_title_contains": "urgent",
+                  "accent": "#d94848",
+                  "badge": "VIP",
+                  "icon": "mail",
+                  "pinned": true,
+                  "actions": [
+                    {"id": "open", "label": "Open Mail", "open_app": "/boot/system/apps/Mail"}
+                  ]
+                },
+                {
+                  "match_group": "Spam",
+                  "hidden": true
+                }
+              ]
+            }"##,
+        )
+        .unwrap();
+
+        let plugin_script = plugins_dir.join("01-ci.sh");
+        write_exec(
+            &plugin_script,
+            r##"#!/bin/sh
+if [ "$1" = "--customize" ]; then
+  cat >/dev/null
+  echo '[{"id":10,"accent":"#2d9f68","badge":"CI","icon":"terminal","actions":[{"id":"ack","label":"Acknowledge"}]}]'
+elif [ "$1" = "--action" ] && [ "$2" = "ack" ]; then
+  echo '{"dismiss":true}'
+fi
+"##,
+            0o755,
+        );
+
+        let entries = vec![
+            NotificationItem {
+                id: 10,
+                timestamp: 300,
+                kind: NotificationKind::Information,
+                group: "Build".into(),
+                title: "Build finished".into(),
+                content: "All green".into(),
+                source_sig: "app/build".into(),
+                source_name: "Build".into(),
+                on_click_app: String::new(),
+                read: false,
+            },
+            NotificationItem {
+                id: 11,
+                timestamp: 200,
+                kind: NotificationKind::Information,
+                group: "Spam".into(),
+                title: "Noise".into(),
+                content: "Ignored".into(),
+                source_sig: "app/spam".into(),
+                source_name: "Spam".into(),
+                on_click_app: String::new(),
+                read: false,
+            },
+            NotificationItem {
+                id: 12,
+                timestamp: 100,
+                kind: NotificationKind::Important,
+                group: "Mail".into(),
+                title: "URGENT invoice".into(),
+                content: "Please review".into(),
+                source_sig: "app/mail".into(),
+                source_name: "Mail".into(),
+                on_click_app: String::new(),
+                read: false,
+            },
+        ];
+
+        let customized = customize_notifications_from(
+            &entries,
+            std::slice::from_ref(&rules_dir),
+            std::slice::from_ref(&plugins_dir),
+        );
+        // Spam (#11) hidden; Mail (#12) pinned above Build (#10)
+        assert_eq!(customized.entries.len(), 2);
+        assert_eq!(customized.entries[0].id, 12);
+        assert_eq!(customized.entries[1].id, 10);
+
+        let mail_style = customized.styles.get(&12).expect("mail style");
+        assert_eq!(mail_style.accent_rgb, Some(0xd94848));
+        assert_eq!(mail_style.badge.as_deref(), Some("VIP"));
+        assert_eq!(mail_style.icon, Some(ShellIcon::Mail));
+        assert!(mail_style.pinned);
+        assert_eq!(mail_style.actions.len(), 1);
+
+        let ci_style = customized.styles.get(&10).expect("ci style");
+        assert_eq!(ci_style.accent_rgb, Some(0x2d9f68));
+        assert_eq!(ci_style.badge.as_deref(), Some("CI"));
+        assert_eq!(ci_style.actions.len(), 1);
+        assert!(invoke_notification_action(&ci_style.actions[0], 10));
+
+        let _ = fs::remove_dir_all(&rules_dir);
+        let _ = fs::remove_dir_all(&plugins_dir);
+    }
+}

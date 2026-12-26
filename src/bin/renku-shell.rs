@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 use renku_shell::bridge;
+use renku_shell::plugins;
+use std::path::PathBuf;
 use std::process::Command;
 
 const DEFAULT_TRAY_ADDON: &str = "/boot/system/add-ons/RenkuShell/RenkuShellTray";
@@ -40,6 +42,51 @@ fn main() {
         Some("--notification-center") => {
             let _ = Command::new("/boot/system/apps/RenkuNotificationCenter").spawn();
         }
+        Some("--sdk-dirs") => {
+            println!("Control Center widgets:");
+            for d in plugins::CONTROL_CENTER_WIDGET_DIRS {
+                println!("  {d}");
+            }
+            println!("Notification customizer plugins:");
+            for d in plugins::NOTIFICATION_PLUGIN_DIRS {
+                println!("  {d}");
+            }
+            println!("Declarative notification rules (*.json):");
+            for d in plugins::NOTIFICATION_RULES_DIRS {
+                println!("  {d}");
+            }
+        }
+        Some("--list-plugins") => {
+            let widgets = plugins::load_control_center_widgets();
+            println!("Control Center widgets ({}):", widgets.len());
+            for w in &widgets {
+                println!(
+                    "  - [{}] {} ({:?}) — {}",
+                    w.id,
+                    w.title,
+                    w.kind,
+                    w.plugin_path.display()
+                );
+            }
+            let notif_dirs: Vec<PathBuf> = plugins::NOTIFICATION_PLUGIN_DIRS
+                .iter()
+                .map(PathBuf::from)
+                .collect();
+            let notif_plugins = plugins::discover_executables(&notif_dirs);
+            println!("Notification customizers ({}):", notif_plugins.len());
+            for p in &notif_plugins {
+                println!("  - {}", p.display());
+            }
+            let rule_dirs: Vec<PathBuf> = plugins::NOTIFICATION_RULES_DIRS
+                .iter()
+                .map(PathBuf::from)
+                .collect();
+            let rules = plugins::discover_rule_files(&rule_dirs);
+            println!("Notification rule files ({}):", rules.len());
+            for r in &rules {
+                println!("  - {}", r.display());
+            }
+        }
         Some("--test-notification") => {
             let group = args.get(1).map(|s| s.as_str()).unwrap_or("RenkuOS");
             let title = args
@@ -59,7 +106,7 @@ fn main() {
         }
         _ => {
             println!(
-                "Usage: renku-shell [--install-tray [path] | --remove-tray | --control-center | --notification-center | --test-notification [group title body]]"
+                "Usage: renku-shell [--install-tray [path] | --remove-tray | --control-center | --notification-center | --sdk-dirs | --list-plugins | --test-notification [group title body]]"
             );
         }
     }

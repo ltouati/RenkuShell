@@ -1,0 +1,8 @@
+[package]
+name = "renku-shell-sdk"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Zero-dependency Rust SDK for RenkuShell Control Center widgets and Notification Center customizers"
+
+[dependencies]

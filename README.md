@@ -95,8 +95,14 @@ Usage: renku-shell [command]
   --remove-tray                         Remove RenkuShellTray from Deskbar
   --control-center                      Toggle Control Center popover
   --notification-center                 Toggle Notification Center drawer
+  --sdk-dirs                            Print Control Center & Notification SDK directories
+  --list-plugins                        List discovered widgets, notification plugins, and rules
   --test-notification [group title body] Send a test notification via notification_server
 ```
+
+### Extending RenkuShell (SDK)
+
+RenkuShell ships a zero-dependency Rust SDK (`sdk/renku-shell-sdk`) and language-agnostic JSON/CLI protocol for adding custom **Control Center widgets** (`toggle`, `action`, `meter`, `slider`) and **Notification Center customizers** (declarative `.json` rules or executable plugins with custom accents, badges, icons, pinning, filtering, and inline action buttons). See [sdk/README.md](sdk/README.md) and [sdk/examples/](sdk/examples/).
 
 Optional OS backends (gracefully degrades when running on older builds):
 - **Persistent notification history, unread badge & DND:** `notification_server` history IPC (`ltouati/Source#4`).

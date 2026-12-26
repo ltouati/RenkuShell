@@ -20,8 +20,10 @@ use renku_shell::i18n::Catalog;
 use renku_shell::icons::{ShellIcon, icon_image};
 use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, toggle_acquire};
 use renku_shell::notifications::{
-    NotificationKind, NotificationSnapshot, build_visible_cards, format_relative_time,
+    NotificationItem, NotificationKind, NotificationSnapshot, build_visible_cards,
+    format_relative_time,
 };
+use renku_shell::plugins::{self, CustomizedNotifications, ResolvedNotificationAction};
 use renku_shell::status::{
     SystemStatus, blend_rgb, contrast_on, current_unix_secs, ensure_white_text_accent,
     format_today_header,
@@ -36,6 +38,7 @@ struct NotificationCenterView {
     theme: HaikuTheme,
     catalog: Catalog,
     snapshot: NotificationSnapshot,
+    customized: CustomizedNotifications,
     status: SystemStatus,
     expanded_groups: HashSet<String>,
     scrollbar: ScrollBarState,
@@ -50,10 +53,54 @@ impl NotificationCenterView {
         catalog: Catalog,
         drawer_height: f32,
         dismiss_on_blur: bool,
+        preview_sample: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let snapshot = bridge::query_notifications();
+        let mut snapshot = bridge::query_notifications();
+        if preview_sample && snapshot.entries.is_empty() {
+            let now = current_unix_secs();
+            snapshot.entries = vec![
+                NotificationItem {
+                    id: 9001,
+                    timestamp: now - 45,
+                    kind: NotificationKind::Information,
+                    group: "Build".to_string(),
+                    title: "RenkuOS Build Succeeded".to_string(),
+                    content: "x86_64 .hpkg packaged cleanly in 14s.".to_string(),
+                    source_sig: "application/x-vnd.RenkuOS-Build".to_string(),
+                    source_name: "Build".to_string(),
+                    on_click_app: String::new(),
+                    read: false,
+                },
+                NotificationItem {
+                    id: 9002,
+                    timestamp: now - 240,
+                    kind: NotificationKind::Important,
+                    group: "Mail".to_string(),
+                    title: "Urgent: Release Review".to_string(),
+                    content: "PR #4 and #5 are ready for sign-off.".to_string(),
+                    source_sig: "application/x-vnd.Be-MAIL".to_string(),
+                    source_name: "Mail".to_string(),
+                    on_click_app: String::new(),
+                    read: false,
+                },
+                NotificationItem {
+                    id: 9003,
+                    timestamp: now - 900,
+                    kind: NotificationKind::Information,
+                    group: "RenkuOS".to_string(),
+                    title: "Welcome to RenkuShell".to_string(),
+                    content: "Notification customization rules are active.".to_string(),
+                    source_sig: "application/x-vnd.RenkuOS-Shell".to_string(),
+                    source_name: "RenkuOS".to_string(),
+                    on_click_app: String::new(),
+                    read: true,
+                },
+            ];
+            snapshot.server_available = true;
+        }
+        let customized = plugins::customize_notifications(&snapshot.entries);
         let status = bridge::query_status();
         // Clear unread badge on open.
         if snapshot.unread_count > 0 {
@@ -81,6 +128,7 @@ impl NotificationCenterView {
             theme,
             catalog,
             snapshot,
+            customized,
             status,
             expanded_groups: HashSet::new(),
             scrollbar: ScrollBarState::new(),
@@ -92,6 +140,7 @@ impl NotificationCenterView {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.snapshot = bridge::query_notifications();
+        self.customized = plugins::customize_notifications(&self.snapshot.entries);
         self.status = bridge::query_status();
         cx.notify();
     }
@@ -107,6 +156,7 @@ impl NotificationCenterView {
     fn clear_all(&mut self, cx: &mut Context<Self>) {
         let _ = bridge::clear_notifications();
         self.snapshot.entries.clear();
+        self.customized = CustomizedNotifications::default();
         self.snapshot.unread_count = 0;
         self.expanded_groups.clear();
         self.scrollbar.offset = 0;
@@ -116,7 +166,29 @@ impl NotificationCenterView {
     fn dismiss_entry(&mut self, id: i64, cx: &mut Context<Self>) {
         let _ = bridge::dismiss_notification(id);
         self.snapshot.entries.retain(|e| e.id != id);
+        self.customized.entries.retain(|e| e.id != id);
+        self.customized.styles.remove(&id);
         cx.notify();
+    }
+
+    fn run_custom_action(
+        &mut self,
+        notif_id: i64,
+        action: ResolvedNotificationAction,
+        cx: &mut Context<Self>,
+    ) {
+        let bg = cx
+            .background_executor()
+            .spawn(async move { plugins::invoke_notification_action(&action, notif_id) });
+        cx.spawn(async move |weak, cx| {
+            let should_dismiss = bg.await;
+            if should_dismiss {
+                let _ = weak.update(cx, |this, cx| {
+                    this.dismiss_entry(notif_id, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn toggle_group(&mut self, group: String, cx: &mut Context<Self>) {
@@ -186,7 +258,7 @@ impl Render for NotificationCenterView {
         let status_summary = self.status.summary_line(&self.catalog);
         let now_secs = current_unix_secs();
 
-        let cards = build_visible_cards(&self.snapshot.entries, &self.expanded_groups);
+        let cards = build_visible_cards(&self.customized.entries, &self.expanded_groups);
         let est_card_h = (m.plain_font * 6.0).max(76.0);
         let list_h = (self.drawer_height - 124.0).max(160.0);
         let visible_cards = ((list_h / est_card_h).floor() as usize).max(2);
@@ -348,11 +420,68 @@ impl Render for NotificationCenterView {
                 let id = card.item.id;
                 let group_name = card.group_name.clone();
                 let rel_time = format_relative_time(card.item.timestamp, now_secs, &self.catalog);
-                let kind_bar = match card.item.kind {
-                    NotificationKind::Error => 0xd94848,
-                    NotificationKind::Important => 0xd98a1f,
-                    NotificationKind::Progress | NotificationKind::Information => accent,
-                };
+                let custom_style = self.customized.styles.get(&id);
+                let kind_bar = custom_style
+                    .and_then(|s| s.accent_rgb)
+                    .map(ensure_white_text_accent)
+                    .unwrap_or(match card.item.kind {
+                        NotificationKind::Error => 0xd94848,
+                        NotificationKind::Important => 0xd98a1f,
+                        NotificationKind::Progress | NotificationKind::Information => accent,
+                    });
+                let has_custom_accent = custom_style.and_then(|s| s.accent_rgb).is_some();
+
+                let icon_px = (m.sub_font + 1.0).round() as u32;
+                let mut left_group = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_1()
+                    .overflow_hidden();
+
+                if let Some(custom_icon) = custom_style.and_then(|s| s.icon) {
+                    left_group = left_group.child(
+                        img(icon_image(custom_icon, icon_px, kind_bar, card_bg))
+                            .w(px(icon_px as f32))
+                            .h(px(icon_px as f32))
+                            .flex_shrink_0(),
+                    );
+                } else {
+                    left_group = left_group.child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded(px(3.5))
+                            .bg(rgb(kind_bar))
+                            .flex_shrink_0(),
+                    );
+                }
+
+                left_group = left_group.child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(m.sub_font))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(card_text))
+                        .child(card.group_name.clone()),
+                );
+
+                if let Some(badge) = custom_style.and_then(|s| s.badge.as_deref()) {
+                    left_group = left_group.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(kind_bar))
+                            .text_size(px((m.sub_font - 2.0).max(9.5)))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .child(SharedString::from(badge.to_string())),
+                    );
+                }
 
                 let top_row = div()
                     .w_full()
@@ -361,32 +490,7 @@ impl Render for NotificationCenterView {
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .flex_1()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
-                                    .rounded(px(3.5))
-                                    .bg(rgb(kind_bar))
-                                    .flex_shrink_0(),
-                            )
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(px(m.sub_font))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(card_text))
-                                    .child(card.group_name.clone()),
-                            ),
-                    )
+                    .child(left_group)
                     .child(
                         div()
                             .flex()
@@ -429,6 +533,9 @@ impl Render for NotificationCenterView {
                     .flex_col()
                     .gap(px(4.0))
                     .child(top_row);
+                if has_custom_accent {
+                    card_el = card_el.border_l(px(3.0)).border_color(rgb(kind_bar));
+                }
 
                 if !card.item.title.is_empty() {
                     card_el = card_el.child(
@@ -451,6 +558,38 @@ impl Render for NotificationCenterView {
                             .text_color(rgb(muted_card))
                             .child(card.item.content.clone()),
                     );
+                }
+
+                if let Some(actions) = custom_style.map(|s| &s.actions).filter(|a| !a.is_empty()) {
+                    let mut action_row = div()
+                        .w_full()
+                        .pt(px(3.0))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(6.0));
+                    for (a_idx, act) in actions.iter().enumerate() {
+                        let act_cloned = act.clone();
+                        action_row = action_row.child(
+                            div()
+                                .id(("nc-custom-act", idx * 8 + a_idx))
+                                .cursor_pointer()
+                                .px(px(8.0))
+                                .py(px(2.5))
+                                .rounded(px(3.0))
+                                .bg(rgb(btn_bg))
+                                .border_1()
+                                .border_color(rgb(card_border))
+                                .text_size(px((m.sub_font - 0.5).max(10.0)))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(panel_text))
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.run_custom_action(id, act_cloned.clone(), cx);
+                                }))
+                                .child(SharedString::from(act.label.clone())),
+                        );
+                    }
+                    card_el = card_el.child(action_row);
                 }
 
                 if card.collapsed_extra > 0 || card.group_expanded {
@@ -552,6 +691,7 @@ impl DivExt for gpui::Stateful<gpui::Div> {}
 
 fn main() {
     let keep_open = std::env::args().any(|a| a == "--keep-open");
+    let preview_sample = std::env::args().any(|a| a == "--preview-sample");
     let pid_path = pid_file_for("notification-center");
     let (action, _guard) = toggle_acquire(pid_path);
     if action == ToggleAction::ClosedExisting {
@@ -594,7 +734,17 @@ fn main() {
         };
 
         cx.open_window(options, move |window, cx| {
-            cx.new(|cx| NotificationCenterView::new(theme, catalog, height, !keep_open, window, cx))
+            cx.new(|cx| {
+                NotificationCenterView::new(
+                    theme,
+                    catalog,
+                    height,
+                    !keep_open,
+                    preview_sample,
+                    window,
+                    cx,
+                )
+            })
         })
         .detach();
     });

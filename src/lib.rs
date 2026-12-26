@@ -12,4 +12,5 @@ pub mod icons;
 pub mod instance;
 pub mod media_thumb;
 pub mod notifications;
+pub mod plugins;
 pub mod status;

@@ -1,0 +1,962 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Zero-dependency SDK for extending **RenkuShell** on RenkuOS:
+//!
+//! 1. **Control Center Widgets** ([`ControlCenterWidget`], [`WidgetSpec`], [`run_widget`]):
+//!    Install compiled widget binaries or scripts into:
+//!    `/boot/home/config/non-packaged/add-ons/RenkuShell/ControlCenter/`
+//!
+//! 2. **Notification Customizers** ([`NotificationCustomizer`], [`NotificationCustomization`],
+//!    [`run_notification_customizer`]) and declarative JSON rules ([`NotificationRule`]):
+//!    - Executable customizers:
+//!      `/boot/home/config/non-packaged/add-ons/RenkuShell/Notifications/`
+//!    - Declarative JSON rules:
+//!      `/boot/home/config/settings/RenkuShell/notifications.d/*.json`
+//!
+//! # Control Center Widget Example
+//! ```rust,no_run
+//! use renku_shell_sdk::{ControlCenterWidget, WidgetSpec, run_widget};
+//!
+//! struct KeepAwake;
+//!
+//! impl ControlCenterWidget for KeepAwake {
+//!     fn render(&self) -> WidgetSpec {
+//!         WidgetSpec::toggle("keep-awake", "Keep Awake", "Off", false)
+//!             .icon("bolt")
+//!             .accent("#d97706")
+//!     }
+//!
+//!     fn on_action(&self, _action_id: &str, _value: Option<f32>) -> Result<Option<WidgetSpec>, String> {
+//!         Ok(Some(
+//!             WidgetSpec::toggle("keep-awake", "Keep Awake", "Active", true)
+//!                 .icon("bolt")
+//!                 .accent("#d97706"),
+//!         ))
+//!     }
+//! }
+//!
+//! fn main() {
+//!     run_widget(KeepAwake);
+//! }
+//! ```
+
+#![forbid(unsafe_code)]
+
+use std::io::Read;
+
+/// Standard RenkuOS installation directories searched by RenkuShell.
+pub const CONTROL_CENTER_WIDGET_DIR: &str =
+    "/boot/home/config/non-packaged/add-ons/RenkuShell/ControlCenter";
+pub const NOTIFICATION_PLUGIN_DIR: &str =
+    "/boot/home/config/non-packaged/add-ons/RenkuShell/Notifications";
+pub const NOTIFICATION_RULES_DIR: &str =
+    "/boot/home/config/settings/RenkuShell/notifications.d";
+
+/// Layout / interaction kind for a Control Center widget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WidgetKind {
+    /// Compact on/off tile; clicking invokes `--action toggle`.
+    Toggle,
+    /// Compact one-click trigger tile; clicking invokes `--action trigger`.
+    Action,
+    /// Full-width live status / progress meter card.
+    Meter,
+    /// Full-width interactive slider card (`0.0..=1.0`); dragging invokes `--action set --value <v>`.
+    Slider,
+}
+
+impl WidgetKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Toggle => "toggle",
+            Self::Action => "action",
+            Self::Meter => "meter",
+            Self::Slider => "slider",
+        }
+    }
+}
+
+/// Declarative UI model returned by a Control Center widget plugin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WidgetSpec {
+    pub id: String,
+    pub kind: WidgetKind,
+    pub title: String,
+    pub subtitle: String,
+    pub icon: String,
+    pub active: bool,
+    pub value: Option<f32>,
+    pub value_label: Option<String>,
+    pub accent: Option<String>,
+    pub order: i32,
+}
+
+impl WidgetSpec {
+    /// Creates a compact toggle tile (`--action toggle`).
+    pub fn toggle(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        active: bool,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind: WidgetKind::Toggle,
+            title: title.into(),
+            subtitle: subtitle.into(),
+            icon: "bolt".to_string(),
+            active,
+            value: None,
+            value_label: None,
+            accent: None,
+            order: 100,
+        }
+    }
+
+    /// Creates a compact quick-action tile (`--action trigger`).
+    pub fn action(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind: WidgetKind::Action,
+            title: title.into(),
+            subtitle: subtitle.into(),
+            icon: "terminal".to_string(),
+            active: false,
+            value: None,
+            value_label: None,
+            accent: None,
+            order: 100,
+        }
+    }
+
+    /// Creates a full-width live status / progress meter card (`progress` in `0.0..=1.0`).
+    pub fn meter(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        progress: f32,
+        value_label: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind: WidgetKind::Meter,
+            title: title.into(),
+            subtitle: subtitle.into(),
+            icon: "cpu".to_string(),
+            active: false,
+            value: Some(progress.clamp(0.0, 1.0)),
+            value_label: Some(value_label.into()),
+            accent: None,
+            order: 100,
+        }
+    }
+
+    /// Creates a full-width interactive slider card (`value` in `0.0..=1.0`).
+    pub fn slider(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        value: f32,
+        value_label: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind: WidgetKind::Slider,
+            title: title.into(),
+            subtitle: String::new(),
+            icon: "sun".to_string(),
+            active: false,
+            value: Some(value.clamp(0.0, 1.0)),
+            value_label: Some(value_label.into()),
+            accent: None,
+            order: 100,
+        }
+    }
+
+    /// Sets a named RenkuShell icon (`bolt`, `cpu`, `sun`, `moon`, `bell`,
+    /// `wifi`, `bluetooth`, `speaker`, `music`, `video`, `lock`, `check`,
+    /// `warning`, `terminal`, `mail`).
+    pub fn icon(mut self, name: impl Into<String>) -> Self {
+        self.icon = name.into();
+        self
+    }
+
+    /// Sets an optional hex accent color (`#RRGGBB`).
+    pub fn accent(mut self, hex: impl Into<String>) -> Self {
+        self.accent = Some(hex.into());
+        self
+    }
+
+    /// Sets the sort priority (lower numbers appear first; default `100`).
+    pub fn order(mut self, order: i32) -> Self {
+        self.order = order;
+        self
+    }
+
+    /// Sets an optional right-side value pill label.
+    pub fn value_label(mut self, label: impl Into<String>) -> Self {
+        self.value_label = Some(label.into());
+        self
+    }
+
+    /// Serializes the widget specification as compact single-line JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        out.push_str(&format!("\"id\":{},", json_str(&self.id)));
+        out.push_str(&format!("\"kind\":{},", json_str(self.kind.as_str())));
+        out.push_str(&format!("\"title\":{},", json_str(&self.title)));
+        out.push_str(&format!("\"subtitle\":{},", json_str(&self.subtitle)));
+        out.push_str(&format!("\"icon\":{},", json_str(&self.icon)));
+        out.push_str(&format!("\"active\":{},", self.active));
+        out.push_str(&format!("\"order\":{}", self.order));
+        if let Some(v) = self.value {
+            let clamped = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+            out.push_str(&format!(",\"value\":{clamped:.4}"));
+        }
+        if let Some(ref lbl) = self.value_label {
+            out.push_str(&format!(",\"value_label\":{}", json_str(lbl)));
+        }
+        if let Some(ref acc) = self.accent {
+            out.push_str(&format!(",\"accent\":{}", json_str(acc)));
+        }
+        out.push('}');
+        out
+    }
+}
+
+/// Trait implemented by Control Center widget plugins.
+pub trait ControlCenterWidget {
+    /// Returns the widget's current visual state (`--render`).
+    fn render(&self) -> WidgetSpec;
+
+    /// Handles a user interaction (`--action <action_id> [--value <f32>]`).
+    /// Return `Ok(Some(spec))` to immediately update the UI without a second
+    /// `--render` process spawn, or `Ok(None)` to let Control Center re-render.
+    fn on_action(
+        &self,
+        action_id: &str,
+        value: Option<f32>,
+    ) -> Result<Option<WidgetSpec>, String> {
+        let _ = (action_id, value);
+        Ok(Some(self.render()))
+    }
+}
+
+/// Dispatches CLI arguments (`--render` or `--action <id> [--value <v>]`) for
+/// a [`ControlCenterWidget`].
+pub fn dispatch_widget<W: ControlCenterWidget>(
+    widget: &W,
+    args: &[String],
+) -> Result<String, String> {
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--render" => return Ok(widget.render().to_json()),
+            "--action" if i + 1 < args.len() => {
+                let action_id = &args[i + 1];
+                let mut val: Option<f32> = None;
+                let mut j = i + 2;
+                while j + 1 < args.len() {
+                    if args[j] == "--value" {
+                        val = args[j + 1].parse::<f32>().ok().filter(|v| v.is_finite());
+                        break;
+                    }
+                    j += 1;
+                }
+                return match widget.on_action(action_id, val)? {
+                    Some(spec) => Ok(spec.to_json()),
+                    None => Ok(String::new()),
+                };
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(widget.render().to_json())
+}
+
+/// Main entrypoint for a Control Center widget binary.
+pub fn run_widget<W: ControlCenterWidget>(widget: W) {
+    let args: Vec<String> = std::env::args().collect();
+    match dispatch_widget(&widget, &args) {
+        Ok(out) => {
+            if !out.is_empty() {
+                println!("{out}");
+            }
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Notification Center Customization SDK
+// ---------------------------------------------------------------------------
+
+/// Input notification record passed to a [`NotificationCustomizer`] via stdin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationRecord {
+    pub id: i64,
+    pub timestamp: i64,
+    pub kind: String,
+    pub group: String,
+    pub title: String,
+    pub content: String,
+    pub source_sig: String,
+    pub source_name: String,
+    pub read: bool,
+}
+
+/// Action button rendered inline inside a Notification Center card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationAction {
+    pub id: String,
+    pub label: String,
+    pub open_app: Option<String>,
+    pub copy_text: Option<String>,
+    pub dismiss: bool,
+}
+
+impl NotificationAction {
+    /// Action button that invokes `--action <id> --id <notif_id>` on this plugin.
+    pub fn plugin(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            open_app: None,
+            copy_text: None,
+            dismiss: false,
+        }
+    }
+
+    /// Action button that opens an application or file path directly.
+    pub fn open_app(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        path: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            open_app: Some(path.into()),
+            copy_text: None,
+            dismiss: false,
+        }
+    }
+
+    /// Action button that copies text to the system clipboard.
+    pub fn copy_text(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            open_app: None,
+            copy_text: Some(text.into()),
+            dismiss: false,
+        }
+    }
+
+    /// Marks this action as also dismissing the notification after execution.
+    pub fn dismiss_after(mut self) -> Self {
+        self.dismiss = true;
+        self
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        out.push_str(&format!("\"id\":{},", json_str(&self.id)));
+        out.push_str(&format!("\"label\":{}", json_str(&self.label)));
+        if let Some(ref app) = self.open_app {
+            out.push_str(&format!(",\"open_app\":{}", json_str(app)));
+        }
+        if let Some(ref txt) = self.copy_text {
+            out.push_str(&format!(",\"copy_text\":{}", json_str(txt)));
+        }
+        if self.dismiss {
+            out.push_str(",\"dismiss\":true");
+        }
+        out.push('}');
+        out
+    }
+}
+
+/// Visual & behavioral customization applied to a single notification card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationCustomization {
+    pub id: i64,
+    pub accent: Option<String>,
+    pub badge: Option<String>,
+    pub icon: Option<String>,
+    pub title: Option<String>,
+    pub content: Option<String>,
+    pub pinned: bool,
+    pub hidden: bool,
+    pub actions: Vec<NotificationAction>,
+}
+
+impl NotificationCustomization {
+    pub fn for_id(id: i64) -> Self {
+        Self {
+            id,
+            accent: None,
+            badge: None,
+            icon: None,
+            title: None,
+            content: None,
+            pinned: false,
+            hidden: false,
+            actions: Vec::new(),
+        }
+    }
+
+    pub fn accent(mut self, hex: impl Into<String>) -> Self {
+        self.accent = Some(hex.into());
+        self
+    }
+
+    pub fn badge(mut self, label: impl Into<String>) -> Self {
+        self.badge = Some(label.into());
+        self
+    }
+
+    pub fn icon(mut self, name: impl Into<String>) -> Self {
+        self.icon = Some(name.into());
+        self
+    }
+
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub fn content(mut self, content: impl Into<String>) -> Self {
+        self.content = Some(content.into());
+        self
+    }
+
+    pub fn pinned(mut self, pinned: bool) -> Self {
+        self.pinned = pinned;
+        self
+    }
+
+    pub fn hidden(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
+        self
+    }
+
+    pub fn action(mut self, action: NotificationAction) -> Self {
+        self.actions.push(action);
+        self
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = format!("{{\"id\":{}", self.id);
+        if let Some(ref a) = self.accent {
+            out.push_str(&format!(",\"accent\":{}", json_str(a)));
+        }
+        if let Some(ref b) = self.badge {
+            out.push_str(&format!(",\"badge\":{}", json_str(b)));
+        }
+        if let Some(ref ic) = self.icon {
+            out.push_str(&format!(",\"icon\":{}", json_str(ic)));
+        }
+        if let Some(ref t) = self.title {
+            out.push_str(&format!(",\"title\":{}", json_str(t)));
+        }
+        if let Some(ref c) = self.content {
+            out.push_str(&format!(",\"content\":{}", json_str(c)));
+        }
+        if self.pinned {
+            out.push_str(",\"pinned\":true");
+        }
+        if self.hidden {
+            out.push_str(",\"hidden\":true");
+        }
+        if !self.actions.is_empty() {
+            out.push_str(",\"actions\":[");
+            for (i, act) in self.actions.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&act.to_json());
+            }
+            out.push(']');
+        }
+        out.push('}');
+        out
+    }
+}
+
+/// Declarative rule that can be serialized into
+/// `/boot/home/config/settings/RenkuShell/notifications.d/*.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotificationRule {
+    pub match_group: Option<String>,
+    pub match_source_sig: Option<String>,
+    pub match_title_contains: Option<String>,
+    pub match_content_contains: Option<String>,
+    pub accent: Option<String>,
+    pub badge: Option<String>,
+    pub icon: Option<String>,
+    pub pinned: bool,
+    pub hidden: bool,
+    pub actions: Vec<NotificationAction>,
+}
+
+impl NotificationRule {
+    pub fn to_json(&self) -> String {
+        let mut fields = Vec::new();
+        if let Some(ref v) = self.match_group {
+            fields.push(format!("\"match_group\":{}", json_str(v)));
+        }
+        if let Some(ref v) = self.match_source_sig {
+            fields.push(format!("\"match_source_sig\":{}", json_str(v)));
+        }
+        if let Some(ref v) = self.match_title_contains {
+            fields.push(format!("\"match_title_contains\":{}", json_str(v)));
+        }
+        if let Some(ref v) = self.match_content_contains {
+            fields.push(format!("\"match_content_contains\":{}", json_str(v)));
+        }
+        if let Some(ref v) = self.accent {
+            fields.push(format!("\"accent\":{}", json_str(v)));
+        }
+        if let Some(ref v) = self.badge {
+            fields.push(format!("\"badge\":{}", json_str(v)));
+        }
+        if let Some(ref v) = self.icon {
+            fields.push(format!("\"icon\":{}", json_str(v)));
+        }
+        if self.pinned {
+            fields.push("\"pinned\":true".to_string());
+        }
+        if self.hidden {
+            fields.push("\"hidden\":true".to_string());
+        }
+        if !self.actions.is_empty() {
+            let acts: Vec<String> = self.actions.iter().map(NotificationAction::to_json).collect();
+            fields.push(format!("\"actions\":[{}]", acts.join(",")));
+        }
+        format!("{{{}}}", fields.join(","))
+    }
+}
+
+/// Result returned from a custom notification action button callback.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActionOutcome {
+    pub dismiss: bool,
+    pub message: Option<String>,
+}
+
+impl ActionOutcome {
+    pub fn ok() -> Self {
+        Self::default()
+    }
+
+    pub fn dismiss() -> Self {
+        Self {
+            dismiss: true,
+            message: None,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = format!("{{\"dismiss\":{}", self.dismiss);
+        if let Some(ref msg) = self.message {
+            out.push_str(&format!(",\"message\":{}", json_str(msg)));
+        }
+        out.push('}');
+        out
+    }
+}
+
+/// Trait implemented by executable Notification Center customizer plugins.
+pub trait NotificationCustomizer {
+    /// Inspects active notifications and returns customizations for matching IDs.
+    fn customize(&self, notifications: &[NotificationRecord]) -> Vec<NotificationCustomization>;
+
+    /// Handles a click on a custom [`NotificationAction::plugin`] button.
+    fn on_action(
+        &self,
+        action_id: &str,
+        notification_id: i64,
+    ) -> Result<ActionOutcome, String> {
+        let _ = (action_id, notification_id);
+        Ok(ActionOutcome::ok())
+    }
+}
+
+/// Dispatches CLI arguments (`--customize` with JSON array on `stdin_json`, or
+/// `--action <action_id> --id <notif_id>`) for a [`NotificationCustomizer`].
+pub fn dispatch_customizer<C: NotificationCustomizer>(
+    customizer: &C,
+    args: &[String],
+    stdin_json: &str,
+) -> Result<String, String> {
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--customize" => {
+                let records = parse_notification_records(stdin_json);
+                let items = customizer.customize(&records);
+                let parts: Vec<String> = items
+                    .iter()
+                    .map(NotificationCustomization::to_json)
+                    .collect();
+                return Ok(format!("[{}]", parts.join(",")));
+            }
+            "--action" if i + 1 < args.len() => {
+                let action_id = &args[i + 1];
+                let mut notif_id: i64 = 0;
+                let mut j = i + 2;
+                while j + 1 < args.len() {
+                    if args[j] == "--id" {
+                        notif_id = args[j + 1].parse::<i64>().unwrap_or(0);
+                        break;
+                    }
+                    j += 1;
+                }
+                let outcome = customizer.on_action(action_id, notif_id)?;
+                return Ok(outcome.to_json());
+            }
+            _ => i += 1,
+        }
+    }
+    Ok("[]".to_string())
+}
+
+/// Main entrypoint for a Notification Center customizer binary.
+pub fn run_notification_customizer<C: NotificationCustomizer>(customizer: C) {
+    let args: Vec<String> = std::env::args().collect();
+    let mut stdin_buf = String::new();
+    if args.iter().any(|a| a == "--customize") {
+        let _ = std::io::stdin()
+            .take(256 * 1024)
+            .read_to_string(&mut stdin_buf);
+    }
+    match dispatch_customizer(&customizer, &args, &stdin_buf) {
+        Ok(out) => {
+            if !out.is_empty() {
+                println!("{out}");
+            }
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-dependency JSON encoder & minimal object-array parser
+// ---------------------------------------------------------------------------
+
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Parses a JSON array of notification record objects without external crates.
+pub fn parse_notification_records(input: &str) -> Vec<NotificationRecord> {
+    let mut records = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{'
+            && let Some((obj_slice, next_i)) = extract_balanced_object(input, i)
+        {
+            if let Some(rec) = parse_single_record(obj_slice) {
+                records.push(rec);
+            }
+            i = next_i;
+            continue;
+        }
+        i += 1;
+    }
+    records
+}
+
+fn extract_balanced_object(s: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escape = false;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some((&s[start..=i], i + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_single_record(obj: &str) -> Option<NotificationRecord> {
+    let id = extract_i64_field(obj, "id")?;
+    Some(NotificationRecord {
+        id,
+        timestamp: extract_i64_field(obj, "timestamp").unwrap_or(0),
+        kind: extract_str_field(obj, "kind").unwrap_or_default(),
+        group: extract_str_field(obj, "group").unwrap_or_default(),
+        title: extract_str_field(obj, "title").unwrap_or_default(),
+        content: extract_str_field(obj, "content").unwrap_or_default(),
+        source_sig: extract_str_field(obj, "source_sig").unwrap_or_default(),
+        source_name: extract_str_field(obj, "source_name").unwrap_or_default(),
+        read: extract_bool_field(obj, "read").unwrap_or(false),
+    })
+}
+
+fn find_field_value_start(obj: &str, key: &str) -> Option<usize> {
+    let needle = format!("\"{key}\"");
+    let bytes = obj.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escape = false;
+    while i < bytes.len() {
+        if !in_str && bytes[i] == b'"' && obj[i..].starts_with(&needle) {
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                return Some(j);
+            }
+        }
+        let b = bytes[i];
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_str_field(obj: &str, key: &str) -> Option<String> {
+    let start = find_field_value_start(obj, key)?;
+    let rest = &obj[start..];
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = rest[1..].chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if let Ok(code) = u32::from_str_radix(&hex, 16)
+                        && let Some(c) = char::from_u32(code)
+                    {
+                        out.push(c);
+                    }
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+fn extract_i64_field(obj: &str, key: &str) -> Option<i64> {
+    let start = find_field_value_start(obj, key)?;
+    let rest = &obj[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '-')
+        .unwrap_or(rest.len());
+    rest[..end].parse::<i64>().ok()
+}
+
+fn extract_bool_field(obj: &str, key: &str) -> Option<bool> {
+    let start = find_field_value_start(obj, key)?;
+    let rest = &obj[start..];
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DemoWidget;
+    impl ControlCenterWidget for DemoWidget {
+        fn render(&self) -> WidgetSpec {
+            WidgetSpec::toggle("caffeinate", "Keep Awake", "Off", false)
+                .icon("bolt")
+                .accent("#d97706")
+                .order(20)
+        }
+
+        fn on_action(
+            &self,
+            action_id: &str,
+            value: Option<f32>,
+        ) -> Result<Option<WidgetSpec>, String> {
+            match action_id {
+                "toggle" => Ok(Some(
+                    WidgetSpec::toggle("caffeinate", "Keep Awake", "Active", true)
+                        .icon("bolt")
+                        .accent("#d97706"),
+                )),
+                "set" => Ok(Some(WidgetSpec::slider(
+                    "fan",
+                    "Fan Speed",
+                    value.unwrap_or(0.5),
+                    "50%",
+                ))),
+                other => Err(format!("unknown action {other}")),
+            }
+        }
+    }
+
+    struct DemoCustomizer;
+    impl NotificationCustomizer for DemoCustomizer {
+        fn customize(&self, notifications: &[NotificationRecord]) -> Vec<NotificationCustomization> {
+            notifications
+                .iter()
+                .filter(|n| n.group == "CI")
+                .map(|n| {
+                    NotificationCustomization::for_id(n.id)
+                        .accent("#2d9f68")
+                        .badge("Build")
+                        .icon("terminal")
+                        .pinned(true)
+                        .action(NotificationAction::plugin("open-log", "Open Log").dismiss_after())
+                })
+                .collect()
+        }
+
+        fn on_action(&self, action_id: &str, notification_id: i64) -> Result<ActionOutcome, String> {
+            if action_id == "open-log" && notification_id == 42 {
+                Ok(ActionOutcome::dismiss())
+            } else {
+                Err("unexpected".into())
+            }
+        }
+    }
+
+    #[test]
+    fn dispatches_widget_render_and_actions() {
+        let w = DemoWidget;
+        let rendered = dispatch_widget(&w, &["bin".into(), "--render".into()]).unwrap();
+        assert!(rendered.contains("\"id\":\"caffeinate\""));
+        assert!(rendered.contains("\"kind\":\"toggle\""));
+        assert!(rendered.contains("\"active\":false"));
+        assert!(rendered.contains("\"order\":20"));
+
+        let toggled = dispatch_widget(
+            &w,
+            &["bin".into(), "--action".into(), "toggle".into()],
+        )
+        .unwrap();
+        assert!(toggled.contains("\"active\":true"));
+
+        let slid = dispatch_widget(
+            &w,
+            &[
+                "bin".into(),
+                "--action".into(),
+                "set".into(),
+                "--value".into(),
+                "0.75".into(),
+            ],
+        )
+        .unwrap();
+        assert!(slid.contains("\"value\":0.7500"));
+    }
+
+    #[test]
+    fn dispatches_notification_customizer_and_parses_escaped_records() {
+        let c = DemoCustomizer;
+        let stdin = r#"[{"id":42,"timestamp":1700000,"kind":"information","group":"CI","title":"Build \"OK\"","content":"Line1\nLine2","source_sig":"app/ci","source_name":"CI","read":false}]"#;
+        let parsed = parse_notification_records(stdin);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].title, "Build \"OK\"");
+        assert_eq!(parsed[0].content, "Line1\nLine2");
+
+        let out = dispatch_customizer(&c, &["bin".into(), "--customize".into()], stdin).unwrap();
+        assert!(out.contains("\"id\":42"));
+        assert!(out.contains("\"accent\":\"#2d9f68\""));
+        assert!(out.contains("\"badge\":\"Build\""));
+        assert!(out.contains("\"pinned\":true"));
+        assert!(out.contains("\"id\":\"open-log\""));
+
+        let act = dispatch_customizer(
+            &c,
+            &[
+                "bin".into(),
+                "--action".into(),
+                "open-log".into(),
+                "--id".into(),
+                "42".into(),
+            ],
+            "",
+        )
+        .unwrap();
+        assert!(act.contains("\"dismiss\":true"));
+    }
+}
