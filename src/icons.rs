@@ -1,0 +1,369 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Pure-Rust 4×4 supersampled anti-aliased vector icons for RenkuShell
+//! (Control Center & Notification Center), cached in `renku_kit`'s bounded AA
+//! sprite cache so every glyph renders razor-sharp across Light, Dark, and HiDPI.
+
+#![forbid(unsafe_code)]
+
+use gpui::{ImageSource, RenderImage};
+use renku_kit::{AaCanvas, aa_cache_key, cached_aa_image};
+use std::f32::consts::PI;
+use std::sync::Arc;
+
+/// Icon catalog for Control Center and Notification Center surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShellIcon {
+    Wifi,
+    Bluetooth,
+    Moon,
+    DarkMode,
+    Sun,
+    Speaker,
+    SpeakerMuted,
+    PlayPause,
+    NextTrack,
+    Bell,
+}
+
+const ICON_CACHE_TAG: u32 = 0x5253_4943; // "RSIC"
+
+/// Returns a cached `gpui::ImageSource` for `icon` rendered at `size_px × size_px`
+/// with foreground color `fg_rgb` over opaque background `bg_rgb` (used for
+/// exact crescent/eclipse cutout antialiasing).
+pub fn icon_image(icon: ShellIcon, size_px: u32, fg_rgb: u32, bg_rgb: u32) -> ImageSource {
+    ImageSource::Render(render_icon_cached(icon, size_px, fg_rgb, bg_rgb))
+}
+
+/// Returns a cached `Arc<RenderImage>` for `icon`.
+pub fn render_icon_cached(
+    icon: ShellIcon,
+    size_px: u32,
+    fg_rgb: u32,
+    bg_rgb: u32,
+) -> Arc<RenderImage> {
+    let sz = size_px.clamp(10, 64);
+    let key = aa_cache_key(ICON_CACHE_TAG, &(icon, sz, fg_rgb, bg_rgb));
+    cached_aa_image(key, move || draw_icon_canvas(icon, sz, fg_rgb, bg_rgb))
+}
+
+/// Rasterizes `icon` onto a fresh 4×4 supersampled `AaCanvas`.
+pub fn draw_icon_canvas(icon: ShellIcon, size_px: u32, fg: u32, bg: u32) -> AaCanvas {
+    let sz = size_px.clamp(10, 64);
+    let s = sz as f32;
+    let mut c = AaCanvas::new(sz, sz, bg, 0);
+
+    match icon {
+        ShellIcon::Wifi => draw_wifi(&mut c, s, fg),
+        ShellIcon::Bluetooth => draw_bluetooth(&mut c, s, fg),
+        ShellIcon::Moon => draw_moon(&mut c, s, fg, bg),
+        ShellIcon::DarkMode => draw_dark_mode(&mut c, s, fg, bg),
+        ShellIcon::Sun => draw_sun(&mut c, s, fg),
+        ShellIcon::Speaker => draw_speaker(&mut c, s, fg, false),
+        ShellIcon::SpeakerMuted => draw_speaker(&mut c, s, fg, true),
+        ShellIcon::PlayPause => draw_play_pause(&mut c, s, fg),
+        ShellIcon::NextTrack => draw_next_track(&mut c, s, fg),
+        ShellIcon::Bell => draw_bell(&mut c, s, fg),
+    }
+
+    c
+}
+
+struct ArcSpec {
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    start_rad: f32,
+    end_rad: f32,
+    width: f32,
+    color: u32,
+    segments: usize,
+}
+
+fn stroke_arc(c: &mut AaCanvas, arc: ArcSpec) {
+    let steps = arc.segments.max(4);
+    let mut prev_x = arc.cx + arc.radius * arc.start_rad.cos();
+    let mut prev_y = arc.cy + arc.radius * arc.start_rad.sin();
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let ang = arc.start_rad + (arc.end_rad - arc.start_rad) * t;
+        let nx = arc.cx + arc.radius * ang.cos();
+        let ny = arc.cy + arc.radius * ang.sin();
+        c.stroke_line(prev_x, prev_y, nx, ny, arc.width, arc.color);
+        prev_x = nx;
+        prev_y = ny;
+    }
+}
+
+fn draw_wifi(c: &mut AaCanvas, s: f32, fg: u32) {
+    let cx = s * 0.5;
+    let base_y = s * 0.77;
+    let stroke = (s * 0.11).max(1.4);
+
+    // Base dot
+    c.fill_circle(cx, base_y, (s * 0.085).max(1.2), fg);
+
+    // Three concentric upward arcs (-135 deg .. -45 deg in screen coordinates)
+    let a0 = -PI * 0.76;
+    let a1 = -PI * 0.24;
+    for (rad, segs) in [(s * 0.24, 10), (s * 0.42, 14), (s * 0.60, 16)] {
+        stroke_arc(
+            c,
+            ArcSpec {
+                cx,
+                cy: base_y,
+                radius: rad,
+                start_rad: a0,
+                end_rad: a1,
+                width: stroke,
+                color: fg,
+                segments: segs,
+            },
+        );
+    }
+}
+
+fn draw_bluetooth(c: &mut AaCanvas, s: f32, fg: u32) {
+    let stroke = (s * 0.105).max(1.3);
+    let cx = s * 0.49;
+    let top = s * 0.15;
+    let bot = s * 0.85;
+    let right = s * 0.75;
+    let left = s * 0.25;
+    let upper = s * 0.32;
+    let lower = s * 0.68;
+
+    // Vertical spine
+    c.stroke_line(cx, top, cx, bot, stroke, fg);
+    // Upper diamond
+    c.stroke_line(cx, top, right, upper, stroke, fg);
+    c.stroke_line(right, upper, left, lower, stroke, fg);
+    // Lower diamond
+    c.stroke_line(cx, bot, right, lower, stroke, fg);
+    c.stroke_line(right, lower, left, upper, stroke, fg);
+}
+
+fn draw_moon(c: &mut AaCanvas, s: f32, fg: u32, bg: u32) {
+    let cx = s * 0.50;
+    let cy = s * 0.50;
+    let r = s * 0.36;
+    // Opaque canvas backing inside the circle so the offset cutout cleanly
+    // erases back to the exact pill background color without dark fringing.
+    c.fill_circle(cx, cy, r, fg);
+    c.fill_circle(cx + r * 0.44, cy - r * 0.24, r * 0.80, bg);
+}
+
+fn draw_dark_mode(c: &mut AaCanvas, s: f32, fg: u32, bg: u32) {
+    let cx = s * 0.50;
+    let cy = s * 0.50;
+    let r_out = s * 0.38;
+    let r_in = r_out - (s * 0.10).max(1.4);
+
+    // Outer contrast ring
+    c.stroke_circle_directional(cx, cy, r_in, r_out, fg, fg);
+
+    // Left semicircle filled using a fan of smooth triangles inside r_in
+    let steps = 16;
+    let r_fill = r_in + 0.35;
+    for i in 0..steps {
+        let a0 = PI * 0.5 + PI * (i as f32 / steps as f32);
+        let a1 = PI * 0.5 + PI * ((i + 1) as f32 / steps as f32);
+        let p1 = (cx + r_fill * a0.cos(), cy + r_fill * a0.sin());
+        let p2 = (cx + r_fill * a1.cos(), cy + r_fill * a1.sin());
+        c.fill_triangle((cx, cy), p1, p2, fg);
+    }
+    let _ = bg;
+}
+
+fn draw_sun(c: &mut AaCanvas, s: f32, fg: u32) {
+    let cx = s * 0.50;
+    let cy = s * 0.50;
+    let core_r = s * 0.20;
+    let ray_in = s * 0.30;
+    let ray_out = s * 0.43;
+    let stroke = (s * 0.095).max(1.25);
+
+    c.fill_circle(cx, cy, core_r, fg);
+    for i in 0..8 {
+        let ang = (i as f32) * (PI * 0.25);
+        let ca = ang.cos();
+        let sa = ang.sin();
+        c.stroke_line(
+            cx + ray_in * ca,
+            cy + ray_in * sa,
+            cx + ray_out * ca,
+            cy + ray_out * sa,
+            stroke,
+            fg,
+        );
+    }
+}
+
+fn draw_speaker(c: &mut AaCanvas, s: f32, fg: u32, muted: bool) {
+    let stroke = (s * 0.10).max(1.25);
+    let cy = s * 0.50;
+
+    // Speaker body (left rectangle built from 2 triangles)
+    let x0 = s * 0.14;
+    let x1 = s * 0.32;
+    let y0 = s * 0.36;
+    let y1 = s * 0.64;
+    c.fill_triangle((x0, y0), (x1, y0), (x1, y1), fg);
+    c.fill_triangle((x0, y0), (x1, y1), (x0, y1), fg);
+
+    // Speaker flare cone
+    let x2 = s * 0.54;
+    let yc0 = s * 0.18;
+    let yc1 = s * 0.82;
+    c.fill_triangle((x1, y0), (x2, yc0), (x2, yc1), fg);
+    c.fill_triangle((x1, y0), (x2, yc1), (x1, y1), fg);
+
+    if muted {
+        c.stroke_line(s * 0.64, s * 0.34, s * 0.88, s * 0.66, stroke, fg);
+        c.stroke_line(s * 0.88, s * 0.34, s * 0.64, s * 0.66, stroke, fg);
+    } else {
+        stroke_arc(
+            c,
+            ArcSpec {
+                cx: s * 0.52,
+                cy,
+                radius: s * 0.20,
+                start_rad: -PI * 0.28,
+                end_rad: PI * 0.28,
+                width: stroke,
+                color: fg,
+                segments: 8,
+            },
+        );
+        stroke_arc(
+            c,
+            ArcSpec {
+                cx: s * 0.52,
+                cy,
+                radius: s * 0.34,
+                start_rad: -PI * 0.32,
+                end_rad: PI * 0.32,
+                width: stroke,
+                color: fg,
+                segments: 10,
+            },
+        );
+    }
+}
+
+fn draw_play_pause(c: &mut AaCanvas, s: f32, fg: u32) {
+    // Play triangle on left
+    c.fill_triangle(
+        (s * 0.14, s * 0.22),
+        (s * 0.50, s * 0.50),
+        (s * 0.14, s * 0.78),
+        fg,
+    );
+    // Twin pause bars on right
+    let stroke = (s * 0.12).max(1.6);
+    c.stroke_line(s * 0.65, s * 0.25, s * 0.65, s * 0.75, stroke, fg);
+    c.stroke_line(s * 0.84, s * 0.25, s * 0.84, s * 0.75, stroke, fg);
+}
+
+fn draw_next_track(c: &mut AaCanvas, s: f32, fg: u32) {
+    // Forward triangle
+    c.fill_triangle(
+        (s * 0.18, s * 0.22),
+        (s * 0.64, s * 0.50),
+        (s * 0.18, s * 0.78),
+        fg,
+    );
+    // Vertical bar
+    let stroke = (s * 0.13).max(1.7);
+    c.stroke_line(s * 0.78, s * 0.24, s * 0.78, s * 0.76, stroke, fg);
+}
+
+fn draw_bell(c: &mut AaCanvas, s: f32, fg: u32) {
+    let cx = s * 0.50;
+    let stroke = (s * 0.085).max(1.4);
+
+    // Top crown arc
+    stroke_arc(
+        c,
+        ArcSpec {
+            cx,
+            cy: s * 0.42,
+            radius: s * 0.24,
+            start_rad: -PI,
+            end_rad: 0.0,
+            width: stroke,
+            color: fg,
+            segments: 12,
+        },
+    );
+    // Flared bell sides
+    c.stroke_line(cx - s * 0.24, s * 0.42, cx - s * 0.31, s * 0.69, stroke, fg);
+    c.stroke_line(cx + s * 0.24, s * 0.42, cx + s * 0.31, s * 0.69, stroke, fg);
+    // Base brim
+    c.stroke_line(cx - s * 0.35, s * 0.69, cx + s * 0.35, s * 0.69, stroke, fg);
+    // Top finial & bottom clapper
+    c.fill_circle(cx, s * 0.15, (s * 0.055).max(1.1), fg);
+    c.fill_circle(cx, s * 0.81, (s * 0.085).max(1.5), fg);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn count_fg_pixels(c: &AaCanvas) -> usize {
+        let mut count = 0;
+        for y in 0..c.height {
+            for x in 0..c.width {
+                if c.pixel(x, y)[3] > 32 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn all_shell_icons_rasterize_non_empty_crisp_coverage() {
+        let icons = [
+            ShellIcon::Wifi,
+            ShellIcon::Bluetooth,
+            ShellIcon::Moon,
+            ShellIcon::DarkMode,
+            ShellIcon::Sun,
+            ShellIcon::Speaker,
+            ShellIcon::SpeakerMuted,
+            ShellIcon::PlayPause,
+            ShellIcon::NextTrack,
+            ShellIcon::Bell,
+        ];
+        for icon in icons {
+            let canvas = draw_icon_canvas(icon, 20, 0xffffff, 0x336698);
+            let covered = count_fg_pixels(&canvas);
+            assert!(
+                covered >= 24,
+                "icon {icon:?} produced too few visible pixels ({covered})"
+            );
+            assert!(
+                covered < (20 * 20),
+                "icon {icon:?} should not flood the entire canvas"
+            );
+            let _img = render_icon_cached(icon, 20, 0xffffff, 0x336698);
+        }
+    }
+
+    #[test]
+    fn muted_speaker_differs_from_active_speaker() {
+        let active = draw_icon_canvas(ShellIcon::Speaker, 20, 0x222222, 0xf2f2f2);
+        let muted = draw_icon_canvas(ShellIcon::SpeakerMuted, 20, 0x222222, 0xf2f2f2);
+        let mut diffs = 0;
+        for y in 0..20 {
+            for x in 0..20 {
+                if active.pixel(x, y) != muted.pixel(x, y) {
+                    diffs += 1;
+                }
+            }
+        }
+        assert!(diffs >= 10, "expected visible difference between Speaker and SpeakerMuted");
+    }
+}

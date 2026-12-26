@@ -1,0 +1,55 @@
+1	japanese	x-vnd.RenkuOS-Shell	0
+Control Center	Shell		コントロールセンター
+Notification Center	Shell		通知センター
+Wi-Fi	Shell		Wi-Fi
+Ethernet	Shell		イーサネット
+Network	Shell		ネットワーク
+Connected	Shell		接続済み
+Offline	Shell		オフライン
+Bluetooth	Shell		Bluetooth
+On	Shell		オン
+Off	Shell		オフ
+Do Not Disturb	Shell		おやすみモード
+Silenced	Shell		消音中
+Dark Mode	Shell		ダークモード
+Light Mode	Shell		ライトモード
+Night Shift	Shell		Night Shift
+Warm	Shell		暖色
+Display	Shell		ディスプレイ
+Sound	Shell		サウンド
+Muted	Shell		ミュート
+System Audio	Shell		システムオーディオ
+Now Playing	Shell		再生中
+Media Player	Shell		メディアプレーヤー
+Open	Shell		開く
+Play / Pause	Shell		再生 / 一時停止
+Next	Shell		次へ
+Clear All	Shell		すべて消去
+No Notifications	Shell		通知はありません
+You're all caught up.	Shell		すべて確認済みです。
+Battery	Shell		バッテリー
+Charging	Shell		充電中
+Just now	Shell		たった今
+more	Shell		件
+Show less	Shell		折りたたむ
+Appearance	Shell		外観
+Settings	Shell		設定
+Sunday	Shell		日曜日
+Monday	Shell		月曜日
+Tuesday	Shell		火曜日
+Wednesday	Shell		水曜日
+Thursday	Shell		木曜日
+Friday	Shell		金曜日
+Saturday	Shell		土曜日
+January	Shell		1月
+February	Shell		2月
+March	Shell		3月
+April	Shell		4月
+May	Shell		5月
+June	Shell		6月
+July	Shell		7月
+August	Shell		8月
+September	Shell		9月
+October	Shell		10月
+November	Shell		11月
+December	Shell		12月

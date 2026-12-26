@@ -1,0 +1,378 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Safe Rust facade over `cpp/renku_shell_bridge.cpp`.
+
+use crate::anchor::DesktopLayout;
+#[cfg(target_os = "haiku")]
+use crate::notifications::{NotificationItem, NotificationKind};
+use crate::notifications::NotificationSnapshot;
+use crate::status::SystemStatus;
+
+#[cfg(target_os = "haiku")]
+mod sys {
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_void};
+
+    #[repr(C)]
+    pub struct RenkuShellStatusRaw {
+        pub wifi_connected: u8,
+        pub wifi_label: [c_char; 64],
+        pub ipv4: [c_char; 48],
+        pub bluetooth_running: u8,
+        pub brightness: f32,
+        pub brightness_supported: u8,
+        pub night_shift_enabled: u8,
+        pub night_shift_kelvin: u32,
+        pub volume: f32,
+        pub muted: u8,
+        pub audio_available: u8,
+        pub audio_device: [c_char; 64],
+        pub battery_present: u8,
+        pub battery_percent: u8,
+        pub battery_charging: u8,
+        pub media_player_running: u8,
+        pub dnd_enabled: u8,
+        pub dark_mode: u8,
+    }
+
+    impl Default for RenkuShellStatusRaw {
+        fn default() -> Self {
+            Self {
+                wifi_connected: 0,
+                wifi_label: [0; 64],
+                ipv4: [0; 48],
+                bluetooth_running: 0,
+                brightness: 0.75,
+                brightness_supported: 0,
+                night_shift_enabled: 0,
+                night_shift_kelvin: 3800,
+                volume: 0.65,
+                muted: 0,
+                audio_available: 0,
+                audio_device: [0; 64],
+                battery_present: 0,
+                battery_percent: 0,
+                battery_charging: 0,
+                media_player_running: 0,
+                dnd_enabled: 0,
+                dark_mode: 0,
+            }
+        }
+    }
+
+    pub type RenkuNotifEntryCallback = unsafe extern "C" fn(
+        id: i64,
+        timestamp: i64,
+        kind: i32,
+        group: *const c_char,
+        title: *const c_char,
+        content: *const c_char,
+        source_sig: *const c_char,
+        source_name: *const c_char,
+        on_click_app: *const c_char,
+        read_flag: u8,
+        user_data: *mut c_void,
+    );
+
+    unsafe extern "C" {
+        pub fn renku_shell_query_notifications(
+            out_dnd: *mut u8,
+            out_unread: *mut i32,
+            cb: Option<RenkuNotifEntryCallback>,
+            user_data: *mut c_void,
+        ) -> i32;
+        pub fn renku_shell_set_dnd(enabled: u8) -> i32;
+        pub fn renku_shell_dismiss_notification(id: i64) -> i32;
+        pub fn renku_shell_dismiss_group(group: *const c_char) -> i32;
+        pub fn renku_shell_clear_notifications() -> i32;
+        pub fn renku_shell_mark_notifications_read() -> i32;
+        pub fn renku_shell_send_test_notification(
+            group: *const c_char,
+            title: *const c_char,
+            content: *const c_char,
+        ) -> i32;
+        pub fn renku_shell_set_brightness(value: f32) -> i32;
+        pub fn renku_shell_set_night_shift(enabled: u8, kelvin: u32) -> i32;
+        pub fn renku_shell_set_volume(normalized: f32, muted: u8) -> i32;
+        pub fn renku_shell_query_status(out: *mut RenkuShellStatusRaw) -> i32;
+        pub fn renku_shell_media_control(action: i32) -> i32;
+        pub fn renku_shell_install_tray(addon_path: *const c_char) -> i32;
+        pub fn renku_shell_remove_tray() -> i32;
+    }
+
+    pub unsafe fn c_buf_to_string(buf: &[c_char]) -> String {
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    pub unsafe fn c_ptr_to_string(ptr: *const c_char) -> String {
+        if ptr.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+        }
+    }
+
+    pub fn to_cstring(s: &str) -> Option<CString> {
+        CString::new(s).ok()
+    }
+}
+
+pub fn query_desktop_layout(scale_factor: f32) -> DesktopLayout {
+    renku_window::query_desktop_layout()
+        .map(|raw| DesktopLayout::from_raw(raw, scale_factor))
+        .unwrap_or_default()
+}
+
+pub fn query_notifications() -> NotificationSnapshot {
+    #[cfg(target_os = "haiku")]
+    {
+        use std::os::raw::{c_char, c_void};
+
+        unsafe extern "C" fn collect_entry(
+            id: i64,
+            timestamp: i64,
+            kind: i32,
+            group: *const c_char,
+            title: *const c_char,
+            content: *const c_char,
+            source_sig: *const c_char,
+            source_name: *const c_char,
+            on_click_app: *const c_char,
+            read_flag: u8,
+            user_data: *mut c_void,
+        ) {
+            if user_data.is_null() {
+                return;
+            }
+            let list = unsafe { &mut *user_data.cast::<Vec<NotificationItem>>() };
+            list.push(NotificationItem {
+                id,
+                timestamp,
+                kind: NotificationKind::from_raw(kind),
+                group: unsafe { sys::c_ptr_to_string(group) },
+                title: unsafe { sys::c_ptr_to_string(title) },
+                content: unsafe { sys::c_ptr_to_string(content) },
+                source_sig: unsafe { sys::c_ptr_to_string(source_sig) },
+                source_name: unsafe { sys::c_ptr_to_string(source_name) },
+                on_click_app: unsafe { sys::c_ptr_to_string(on_click_app) },
+                read: read_flag != 0,
+            });
+        }
+
+        let mut dnd = 0u8;
+        let mut unread = 0i32;
+        let mut entries: Vec<NotificationItem> = Vec::new();
+        let rc = unsafe {
+            sys::renku_shell_query_notifications(
+                &mut dnd,
+                &mut unread,
+                Some(collect_entry),
+                (&mut entries as *mut Vec<NotificationItem>).cast::<c_void>(),
+            )
+        };
+        if rc == 0 {
+            return NotificationSnapshot {
+                dnd: dnd != 0,
+                unread_count: unread.max(0) as usize,
+                entries,
+                server_available: true,
+            };
+        }
+    }
+    NotificationSnapshot::default()
+}
+
+pub fn set_dnd(enabled: bool) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_set_dnd(u8::from(enabled)) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = enabled;
+        false
+    }
+}
+
+pub fn dismiss_notification(id: i64) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_dismiss_notification(id) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = id;
+        false
+    }
+}
+
+pub fn dismiss_group(group: &str) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        let Some(c) = sys::to_cstring(group) else {
+            return false;
+        };
+        unsafe { sys::renku_shell_dismiss_group(c.as_ptr()) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = group;
+        false
+    }
+}
+
+pub fn clear_notifications() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_clear_notifications() == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
+}
+
+pub fn mark_notifications_read() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_mark_notifications_read() == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
+}
+
+pub fn send_test_notification(group: &str, title: &str, content: &str) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        let (Some(cg), Some(ct), Some(cc)) = (
+            sys::to_cstring(group),
+            sys::to_cstring(title),
+            sys::to_cstring(content),
+        ) else {
+            return false;
+        };
+        unsafe {
+            sys::renku_shell_send_test_notification(cg.as_ptr(), ct.as_ptr(), cc.as_ptr()) == 0
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (group, title, content);
+        false
+    }
+}
+
+pub fn set_brightness(value: f32) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_set_brightness(value) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = value;
+        false
+    }
+}
+
+pub fn set_night_shift(enabled: bool, kelvin: u32) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_set_night_shift(u8::from(enabled), kelvin) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (enabled, kelvin);
+        false
+    }
+}
+
+pub fn set_volume(normalized: f32, muted: bool) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_set_volume(normalized, u8::from(muted)) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (normalized, muted);
+        false
+    }
+}
+
+pub fn query_status() -> SystemStatus {
+    #[cfg(target_os = "haiku")]
+    {
+        let mut raw = sys::RenkuShellStatusRaw::default();
+        if unsafe { sys::renku_shell_query_status(&mut raw) == 0 } {
+            return SystemStatus {
+                wifi_connected: raw.wifi_connected != 0,
+                wifi_label: unsafe { sys::c_buf_to_string(&raw.wifi_label) },
+                ipv4: unsafe { sys::c_buf_to_string(&raw.ipv4) },
+                bluetooth_running: raw.bluetooth_running != 0,
+                brightness: raw.brightness,
+                brightness_supported: raw.brightness_supported != 0,
+                night_shift_enabled: raw.night_shift_enabled != 0,
+                night_shift_kelvin: raw.night_shift_kelvin,
+                volume: raw.volume,
+                muted: raw.muted != 0,
+                audio_available: raw.audio_available != 0,
+                audio_device: unsafe { sys::c_buf_to_string(&raw.audio_device) },
+                battery_present: raw.battery_present != 0,
+                battery_percent: raw.battery_percent,
+                battery_charging: raw.battery_charging != 0,
+                media_player_running: raw.media_player_running != 0,
+                dnd_enabled: raw.dnd_enabled != 0,
+                dark_mode: raw.dark_mode != 0,
+            };
+        }
+    }
+    SystemStatus::default()
+}
+
+pub fn media_control(next_track: bool) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_media_control(i32::from(next_track)) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = next_track;
+        false
+    }
+}
+
+pub fn install_tray(addon_path: &str) -> Result<(), String> {
+    #[cfg(target_os = "haiku")]
+    {
+        let c = sys::to_cstring(addon_path).ok_or_else(|| "invalid tray path".to_string())?;
+        let rc = unsafe { sys::renku_shell_install_tray(c.as_ptr()) };
+        if rc == 0 {
+            return Ok(());
+        }
+        return Err(format!("BDeskbar::AddItem failed with code {rc}"));
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = addon_path;
+        Ok(())
+    }
+}
+
+pub fn remove_tray() -> Result<(), String> {
+    #[cfg(target_os = "haiku")]
+    {
+        let rc = unsafe { sys::renku_shell_remove_tray() };
+        if rc == 0 {
+            return Ok(());
+        }
+        return Err(format!("BDeskbar::RemoveItem failed with code {rc}"));
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        Ok(())
+    }
+}

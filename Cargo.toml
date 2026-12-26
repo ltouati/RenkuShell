@@ -1,0 +1,28 @@
+[package]
+name = "renku-shell"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "GPUI Control Center, Persistent Notification Center, and Deskbar tray replicant for RenkuOS"
+
+[[bin]]
+name = "renku-control-center"
+path = "src/bin/renku-control-center.rs"
+
+[[bin]]
+name = "renku-notification-center"
+path = "src/bin/renku-notification-center.rs"
+
+[[bin]]
+name = "renku-shell"
+path = "src/bin/renku-shell.rs"
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false }
+gpui-renku = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+renku-kit = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+renku-window = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"

@@ -1,0 +1,347 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Pure live system status snapshot powering Control Center and the
+//! Notification Center status strip.
+
+#![forbid(unsafe_code)]
+
+use crate::i18n::Catalog;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystemStatus {
+    pub wifi_connected: bool,
+    pub wifi_label: String,
+    pub ipv4: String,
+    pub bluetooth_running: bool,
+    pub brightness: f32,
+    pub brightness_supported: bool,
+    pub night_shift_enabled: bool,
+    pub night_shift_kelvin: u32,
+    pub volume: f32,
+    pub muted: bool,
+    pub audio_available: bool,
+    pub audio_device: String,
+    pub battery_present: bool,
+    pub battery_percent: u8,
+    pub battery_charging: bool,
+    pub media_player_running: bool,
+    pub dnd_enabled: bool,
+    pub dark_mode: bool,
+}
+
+impl Default for SystemStatus {
+    fn default() -> Self {
+        Self {
+            wifi_connected: false,
+            wifi_label: String::new(),
+            ipv4: String::new(),
+            bluetooth_running: false,
+            brightness: 0.75,
+            brightness_supported: false,
+            night_shift_enabled: false,
+            night_shift_kelvin: 3800,
+            volume: 0.65,
+            muted: false,
+            audio_available: false,
+            audio_device: String::new(),
+            battery_present: false,
+            battery_percent: 100,
+            battery_charging: false,
+            media_player_running: false,
+            dnd_enabled: false,
+            dark_mode: false,
+        }
+    }
+}
+
+impl SystemStatus {
+    /// Human-friendly network subtitle that never exposes raw kernel driver
+    /// device paths like `virtio/0` or `ipro1000/0`.
+    pub fn network_subtitle(&self, catalog: &Catalog) -> String {
+        if !self.wifi_connected {
+            return catalog.tr("Offline").to_string();
+        }
+        human_network_label(&self.wifi_label, &self.ipv4, catalog)
+    }
+
+    /// Human-friendly audio output subtitle that hides raw device paths.
+    pub fn audio_subtitle(&self, catalog: &Catalog) -> String {
+        if self.muted {
+            return catalog.tr("Muted").to_string();
+        }
+        human_audio_label(&self.audio_device, catalog)
+    }
+
+    /// Human-readable one-line status strip for Notification Center.
+    pub fn summary_line(&self, catalog: &Catalog) -> String {
+        let mut parts = vec!["RenkuOS".to_string()];
+        if self.battery_present {
+            let suffix = if self.battery_charging {
+                format!(" ({})", catalog.tr("Charging"))
+            } else {
+                String::new()
+            };
+            parts.push(format!(
+                "{} {}%{}",
+                catalog.tr("Battery"),
+                self.battery_percent.min(100),
+                suffix
+            ));
+        }
+        parts.push(self.network_subtitle(catalog));
+        parts.join(" · ")
+    }
+
+    pub fn brightness_percent(&self) -> u8 {
+        (self.brightness.clamp(0.0, 1.0) * 100.0).round() as u8
+    }
+
+    pub fn volume_percent(&self) -> u8 {
+        if self.muted {
+            0
+        } else {
+            (self.volume.clamp(0.0, 1.0) * 100.0).round() as u8
+        }
+    }
+}
+
+/// Formats today's local date header naturally for the active locale without
+/// external timezone crates.
+pub fn format_today_header(catalog: &Catalog) -> String {
+    let mut now: libc::time_t = 0;
+    let tm = local_tm(&mut now);
+    format_date_parts(tm.wday, tm.mon, tm.mday, catalog)
+}
+
+/// Pure locale-aware calendar date formatter (`wday`: 0=Sunday..6=Saturday,
+/// `mon`: 0=January..11=December).
+pub fn format_date_parts(wday: usize, mon: usize, mday: i32, catalog: &Catalog) -> String {
+    let weekdays = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let months = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let wd = catalog.tr(weekdays.get(wday).copied().unwrap_or("Today"));
+    let mo = catalog.tr(months.get(mon).copied().unwrap_or(""));
+    match catalog.lang() {
+        "fr" => format!("{wd} {mday} {mo}"),
+        "de" => format!("{wd}, {mday}. {mo}"),
+        "es" => format!("{wd}, {mday} de {mo}"),
+        "ja" => format!("{mo}{mday}日 ({wd})"),
+        _ => format!("{wd}, {mo} {mday}"),
+    }
+}
+
+/// Linearly blends two 24-bit `0xRRGGBB` colors (`t = 0.0` returns `fg`,
+/// `t = 1.0` returns `bg`).
+pub fn blend_rgb(fg: u32, bg: u32, t: f32) -> u32 {
+    let ch = |a: u32, b: u32, shift: u32| -> u32 {
+        let fa = ((a >> shift) & 0xff) as f32;
+        let fb = ((b >> shift) & 0xff) as f32;
+        (fa + (fb - fa) * t).round().clamp(0.0, 255.0) as u32
+    };
+    (ch(fg, bg, 16) << 16) | (ch(fg, bg, 8) << 8) | ch(fg, bg, 0)
+}
+
+/// Returns either white (`0xffffff`) or black (`0x000000`), whichever achieves
+/// higher WCAG contrast against `bg`.
+pub fn contrast_on(bg: u32) -> u32 {
+    if renku_kit::wcag_contrast_ratio(0xffffff, bg)
+        >= renku_kit::wcag_contrast_ratio(0x000000, bg)
+    {
+        0xffffff
+    } else {
+        0x000000
+    }
+}
+
+/// Darkens a light system highlight color just enough so white icons/labels
+/// drawn on top of active Control Center badges/tiles always achieve WCAG AA
+/// contrast (`>= 4.5:1`), while preserving already-strong accents untouched.
+pub fn ensure_white_text_accent(accent: u32) -> u32 {
+    if renku_kit::wcag_contrast_ratio(0xffffff, accent) >= 4.5 {
+        return accent;
+    }
+    let r = ((accent >> 16) & 0xff) as f32;
+    let g = ((accent >> 8) & 0xff) as f32;
+    let b = (accent & 0xff) as f32;
+    for step in 1..=20 {
+        let scale = 1.0 - (step as f32 * 0.045);
+        let nr = (r * scale).round().clamp(0.0, 255.0) as u32;
+        let ng = (g * scale).round().clamp(0.0, 255.0) as u32;
+        let nb = (b * scale).round().clamp(0.0, 255.0) as u32;
+        let cand = (nr << 16) | (ng << 8) | nb;
+        if renku_kit::wcag_contrast_ratio(0xffffff, cand) >= 4.5 {
+            return cand;
+        }
+    }
+    0x336698
+}
+
+pub fn human_network_label(raw_ifname: &str, ipv4: &str, catalog: &Catalog) -> String {
+    let trimmed = raw_ifname.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("wifi")
+        || lower.contains("wlan")
+        || lower.contains("iwl")
+        || lower.contains("atheros")
+        || lower.contains("broadcom")
+        || lower.contains("ralink")
+        || lower.contains("air")
+    {
+        return catalog.tr("Wi-Fi").to_string();
+    }
+    if trimmed.contains('/') || lower.starts_with("virtio") || lower.starts_with("ipro") {
+        return catalog.tr("Ethernet").to_string();
+    }
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    if !ipv4.trim().is_empty() {
+        return catalog.tr("Connected").to_string();
+    }
+    catalog.tr("Connected").to_string()
+}
+
+pub fn human_audio_label(raw_device: &str, catalog: &Catalog) -> String {
+    let trimmed = raw_device.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || lower == "null audio"
+        || lower == "audio output"
+        || lower.contains("multi_audio")
+    {
+        return catalog.tr("System Audio").to_string();
+    }
+    trimmed.to_string()
+}
+
+pub fn current_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+struct SimpleTm {
+    wday: usize,
+    mon: usize,
+    mday: i32,
+}
+
+fn local_tm(_now: &mut libc::time_t) -> SimpleTm {
+    // Pure calendar calculation from UTC/local Unix timestamp (Howard Hinnant's
+    // civil-from-days algorithm) so this module stays `#![forbid(unsafe_code)]`.
+    let secs = current_unix_secs();
+    let days = secs.div_euclid(86_400);
+    let wday = (days + 4).rem_euclid(7) as usize;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as i32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as usize;
+    SimpleTm {
+        wday,
+        mon: m.saturating_sub(1),
+        mday: d,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_line_includes_battery_charging_and_network_cleanly() {
+        let cat = Catalog::for_locale("en_US.UTF-8");
+        let st = SystemStatus {
+            wifi_connected: true,
+            wifi_label: "Home Wi-Fi".into(),
+            battery_present: true,
+            battery_percent: 92,
+            battery_charging: true,
+            ..SystemStatus::default()
+        };
+        assert_eq!(
+            st.summary_line(&cat),
+            "RenkuOS · Battery 92% (Charging) · Home Wi-Fi"
+        );
+    }
+
+    #[test]
+    fn percentages_clamp_and_respect_mute() {
+        let mut st = SystemStatus {
+            brightness: 1.5,
+            volume: 0.72,
+            muted: false,
+            ..SystemStatus::default()
+        };
+        assert_eq!(st.brightness_percent(), 100);
+        assert_eq!(st.volume_percent(), 72);
+        st.muted = true;
+        assert_eq!(st.volume_percent(), 0);
+    }
+
+    #[test]
+    fn sanitizes_raw_kernel_network_and_audio_paths() {
+        let en = Catalog::for_locale("en_US.UTF-8");
+        assert_eq!(human_network_label("virtio/0", "10.0.2.15", &en), "Ethernet");
+        assert_eq!(human_network_label("ipro1000/0", "192.168.1.5", &en), "Ethernet");
+        assert_eq!(human_network_label("iprowifi4965/0", "192.168.1.9", &en), "Wi-Fi");
+        assert_eq!(human_network_label("Office-5G", "10.0.0.2", &en), "Office-5G");
+        assert_eq!(human_audio_label("/dev/audio/hmulti/hda/0", &en), "System Audio");
+        assert_eq!(human_audio_label("Null Audio", &en), "System Audio");
+        assert_eq!(human_audio_label("HD Audio", &en), "HD Audio");
+    }
+
+    #[test]
+    fn formats_dates_naturally_across_locales() {
+        let en = Catalog::for_locale("en_US.UTF-8");
+        let fr = Catalog::for_locale("fr_FR.UTF-8");
+        let de = Catalog::for_locale("de_DE.UTF-8");
+        let es = Catalog::for_locale("es_ES.UTF-8");
+        let ja = Catalog::for_locale("ja_JP.UTF-8");
+        // Saturday (6), December (11), 26
+        assert_eq!(format_date_parts(6, 11, 26, &en), "Saturday, December 26");
+        assert_eq!(format_date_parts(6, 11, 26, &fr), "Samedi 26 décembre");
+        assert_eq!(format_date_parts(6, 11, 26, &de), "Samstag, 26. Dezember");
+        assert_eq!(format_date_parts(6, 11, 26, &es), "Sábado, 26 de diciembre");
+        assert_eq!(format_date_parts(6, 11, 26, &ja), "12月26日 (土曜日)");
+    }
+
+    #[test]
+    fn ensure_white_text_accent_guarantees_wcag_aa_contrast() {
+        // Haiku Light B_CONTROL_HIGHLIGHT_COLOR (#6699CC) fails 4.5:1 with white
+        let adjusted = ensure_white_text_accent(0x6699cc);
+        let ratio = renku_kit::wcag_contrast_ratio(0xffffff, adjusted);
+        assert!(
+            ratio >= 4.5,
+            "expected WCAG AA >= 4.5:1 on adjusted accent #{adjusted:06x}, got {ratio:.2}"
+        );
+        // Already-strong RenkuOS steel blue (#336698) is preserved untouched
+        assert_eq!(ensure_white_text_accent(0x336698), 0x336698);
+    }
+}

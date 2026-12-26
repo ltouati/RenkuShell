@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
+#
+# Build the native Deskbar tray replicant add-on (`RenkuShellTray`) and package
+# RenkuShell (RenkuControlCenter, RenkuNotificationCenter, renku-shell CLI,
+# RenkuShellTray add-on, HVIF icons, and .catkeys locales) as a standalone
+# RenkuOS x86_64 .hpkg archive.
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+VERSION="${VERSION:-0.1.0}"
+HAIKU_BUILD="${HAIKU_BUILD:-/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64}"
+SYSROOT="${HAIKU_SYSROOT:-$HAIKU_BUILD/cross-tools-x86_64/sysroot}"
+CROSS_CXX="${CROSS_CXX:-$HAIKU_BUILD/cross-tools-x86_64/bin/x86_64-unknown-haiku-g++}"
+TOOLS_DIR="$HAIKU_BUILD/objects/linux/x86_64/release/tools"
+
+CC_BIN="${CC_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-control-center}"
+NC_BIN="${NC_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-notification-center}"
+CLI_BIN="${CLI_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-shell}"
+OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
+
+PACKAGE_TOOL="${PACKAGE_TOOL:-$TOOLS_DIR/package/package}"
+RC_TOOL="${RC_TOOL:-$TOOLS_DIR/rc/rc}"
+XRES_TOOL="${XRES_TOOL:-$TOOLS_DIR/xres}"
+RESATTR_TOOL="${RESATTR_TOOL:-$TOOLS_DIR/resattr/resattr}"
+SETTYPE_TOOL="${SETTYPE_TOOL:-$TOOLS_DIR/settype}"
+
+export LD_LIBRARY_PATH="$HAIKU_BUILD/objects/linux/lib:${LD_LIBRARY_PATH:-}"
+
+for bin in "$CC_BIN" "$NC_BIN" "$CLI_BIN"; do
+  if [[ ! -f "$bin" ]]; then
+    echo "Error: missing binary $bin. Build first with:" >&2
+    echo "  cargo build -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku" >&2
+    exit 1
+  fi
+done
+
+STAGE_DIR="$(mktemp -d)"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+
+mkdir -p "$STAGE_DIR/apps"
+mkdir -p "$STAGE_DIR/bin"
+mkdir -p "$STAGE_DIR/add-ons/RenkuShell"
+mkdir -p "$STAGE_DIR/data/deskbar/menu/Applications"
+mkdir -p "$STAGE_DIR/data/licenses"
+mkdir -p "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Shell"
+mkdir -p "$OUT_DIR"
+
+# 1. Stage Rust + GPUI binaries
+cp "$CC_BIN" "$STAGE_DIR/apps/RenkuControlCenter"
+chmod 0755 "$STAGE_DIR/apps/RenkuControlCenter"
+cp "$NC_BIN" "$STAGE_DIR/apps/RenkuNotificationCenter"
+chmod 0755 "$STAGE_DIR/apps/RenkuNotificationCenter"
+cp "$CLI_BIN" "$STAGE_DIR/bin/renku-shell"
+chmod 0755 "$STAGE_DIR/bin/renku-shell"
+
+# 2. Cross-compile native Deskbar tray replicant add-on (`RenkuShellTray`)
+INC="$SYSROOT/boot/system/develop/headers"
+"$CROSS_CXX" \
+  --sysroot="$SYSROOT" \
+  -shared -fPIC -O2 -Wall -Wextra -Werror -fno-exceptions \
+  -I"$INC" -I"$INC/os" -I"$INC/os/app" -I"$INC/os/interface" \
+  -I"$INC/os/storage" -I"$INC/os/support" \
+  "$ROOT_DIR/tray/RenkuShellTray.cpp" \
+  -L"$SYSROOT/boot/system/develop/lib" \
+  -lbe -lroot \
+  -o "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray"
+chmod 0755 "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray"
+NM_TOOL="$HAIKU_BUILD/cross-tools-x86_64/bin/x86_64-unknown-haiku-nm"
+DYNSYM="$("$NM_TOOL" -D "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray")"
+if ! grep -q "RenkuShellTrayView11Instantiate" <<<"$DYNSYM"; then
+  echo "Error: RenkuShellTrayView::Instantiate is not exported in .dynsym!" >&2
+  exit 1
+fi
+if ! grep -q "instantiate_deskbar_item" <<<"$DYNSYM"; then
+  echo "Error: instantiate_deskbar_item is not exported in .dynsym!" >&2
+  exit 1
+fi
+echo "[OK] Built Deskbar replicant add-on: RenkuShellTray (verified exported symbols)"
+
+# 3. Embed native Haiku HVIF icons, app_signature, app_flags & BFS attributes
+embed_rdef() {
+  local target_bin="$1"
+  local rdef_file="$2"
+  local rsrc_tmp="$STAGE_DIR/$(basename "$target_bin").rsrc"
+  "$RC_TOOL" -o "$rsrc_tmp" "$rdef_file"
+  "$XRES_TOOL" -o "$target_bin" "$rsrc_tmp"
+  if [[ -x "$RESATTR_TOOL" ]]; then
+    "$RESATTR_TOOL" -O -o "$target_bin" "$rsrc_tmp"
+  fi
+  if [[ -x "$SETTYPE_TOOL" ]]; then
+    "$SETTYPE_TOOL" -t application/x-vnd.Be-elfexecutable "$target_bin"
+  fi
+  rm -f "$rsrc_tmp"
+}
+
+embed_rdef "$STAGE_DIR/apps/RenkuControlCenter" "$ROOT_DIR/packaging/RenkuControlCenter.rdef"
+embed_rdef "$STAGE_DIR/apps/RenkuNotificationCenter" "$ROOT_DIR/packaging/RenkuNotificationCenter.rdef"
+embed_rdef "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray" "$ROOT_DIR/packaging/RenkuShellTray.rdef"
+echo "[OK] Embedded HVIF icons + app_signature + BFS attributes"
+
+# 4. Deskbar menu entries, license, and .catkeys locales
+ln -sf "../../../../apps/RenkuControlCenter" "$STAGE_DIR/data/deskbar/menu/Applications/Control Center"
+ln -sf "../../../../apps/RenkuNotificationCenter" "$STAGE_DIR/data/deskbar/menu/Applications/Notification Center"
+cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/data/licenses/MIT"
+cp "$ROOT_DIR"/data/locale/catalogs/*.catkeys \
+  "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Shell/"
+
+# 5. Build .hpkg archive
+sed "s/@VERSION@/$VERSION/g" "$ROOT_DIR/packaging/PackageInfo.in" > "$STAGE_DIR/.PackageInfo"
+
+HPKG_PATH="$OUT_DIR/renku_shell-${VERSION}-1-x86_64.hpkg"
+rm -f "$HPKG_PATH"
+"$PACKAGE_TOOL" create -C "$STAGE_DIR" "$HPKG_PATH"
+
+echo "[OK] Built package: $HPKG_PATH"
+"$PACKAGE_TOOL" list "$HPKG_PATH"

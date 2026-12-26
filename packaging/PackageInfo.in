@@ -1,0 +1,28 @@
+name			renku_shell
+version			@VERSION@-1
+architecture		x86_64
+summary			"Control Center, Persistent Notification Center, and Deskbar tray for RenkuOS"
+description		"RenkuShell brings a native GPUI Control Center popover (Network, Bluetooth, Do Not Disturb, Dark Mode, Night Shift color temperature, Display brightness, Sound volume, Media Player, Battery), a Persistent Notification Center drawer (grouped history, collapse/expand, dismiss, Clear All, DND), and a zero-polling Deskbar tray replicant with live unread badge to RenkuOS."
+packager		"RenkuOS Contributors <contributors@renkuos.org>"
+vendor			"RenkuOS"
+licenses {
+	"MIT"
+}
+copyrights {
+	"2026 RenkuOS Contributors"
+}
+provides {
+	renku_shell = @VERSION@
+	app:RenkuControlCenter = @VERSION@
+	app:RenkuNotificationCenter = @VERSION@
+	cmd:renku_shell = @VERSION@
+}
+requires {
+	haiku
+}
+urls {
+	"https://github.com/ltouati/RenkuShell"
+}
+source-urls {
+	"https://github.com/ltouati/RenkuShell"
+}
