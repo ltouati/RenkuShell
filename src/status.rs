@@ -482,34 +482,36 @@ mod tests {
         let en = Catalog::for_locale("en_US.UTF-8");
         let fr = Catalog::for_locale("fr_FR.UTF-8");
 
-        // Connected Wi-Fi (b43ac/0) shows Wi-Fi title, real SSID, and 80% -> 3 bars
+        // Connected Wi-Fi (b43ac/0) at 74% -> 3/4 bars (outer arc greyed out)
         let wifi = SystemStatus {
             network_kind: NetworkKind::Wifi,
             wifi_connected: true,
             wifi_label: "b43ac/0".into(),
             wifi_ssid: "WIFI_DES_TOUATI".into(),
-            wifi_signal: Some(80),
+            wifi_signal: Some(74),
             ipv4: "192.168.86.33".into(),
             ..SystemStatus::default()
         };
         assert_eq!(wifi.network_title(&en), "Wi-Fi");
         assert_eq!(wifi.network_subtitle(&en), "WIFI_DES_TOUATI");
-        assert_eq!(wifi.wifi_signal_percent(), Some(80));
+        assert_eq!(wifi.wifi_signal_percent(), Some(74));
         assert_eq!(wifi.wifi_signal_bars(), 3);
         assert_eq!(
             wifi.summary_line(&en),
-            "RenkuOS · WIFI_DES_TOUATI (80%)"
+            "RenkuOS · WIFI_DES_TOUATI (74%)"
         );
 
-        // Weak and medium Wi-Fi signal bar thresholds
+        // Weak, medium, strong, and full 4/4 Wi-Fi signal bar thresholds
         let mut weak = wifi.clone();
         weak.wifi_signal = Some(22);
         assert_eq!(weak.wifi_signal_bars(), 1);
         weak.wifi_signal = Some(50);
         assert_eq!(weak.wifi_signal_bars(), 2);
+        weak.wifi_signal = Some(80);
+        assert_eq!(weak.wifi_signal_bars(), 3);
         weak.wifi_signal = Some(130);
         assert_eq!(weak.wifi_signal_percent(), Some(100));
-        assert_eq!(weak.wifi_signal_bars(), 3);
+        assert_eq!(weak.wifi_signal_bars(), 4);
 
         // Disconnected Wi-Fi still identifies real hardware as Wi-Fi + Offline
         let wifi_off = SystemStatus {

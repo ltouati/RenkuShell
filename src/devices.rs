@@ -32,13 +32,17 @@ pub struct BluetoothDeviceInfo {
     pub state: BtConnState,
 }
 
-/// Maps a `0..=100` Wi-Fi signal strength percentage into `0..=3` icon arcs.
+/// Maps a `0..=100` Wi-Fi signal strength percentage into `0..=4` visual
+/// segments (base dot + 3 concentric arcs = 4 quarters: 25% / 50% / 75% / 100%).
+/// Thus 74% lights 3 of 4 segments (leaving the outermost arc greyed out),
+/// while 88..=100% lights all 4 segments.
 pub fn wifi_signal_bars_for(signal: u8) -> u8 {
     match signal.min(100) {
         0 => 0,
-        1..=33 => 1,
-        34..=66 => 2,
-        _ => 3,
+        1..=37 => 1,
+        38..=62 => 2,
+        63..=87 => 3,
+        _ => 4,
     }
 }
 
@@ -228,7 +232,10 @@ mod tests {
 
         assert_eq!(wifi_signal_bars_for(0), 0);
         assert_eq!(wifi_signal_bars_for(20), 1);
-        assert_eq!(wifi_signal_bars_for(55), 2);
+        assert_eq!(wifi_signal_bars_for(50), 2);
+        assert_eq!(wifi_signal_bars_for(74), 3);
         assert_eq!(wifi_signal_bars_for(80), 3);
+        assert_eq!(wifi_signal_bars_for(92), 4);
+        assert_eq!(wifi_signal_bars_for(100), 4);
     }
 }

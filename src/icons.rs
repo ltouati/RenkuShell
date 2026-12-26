@@ -100,8 +100,8 @@ pub fn draw_icon_canvas(icon: ShellIcon, size_px: u32, fg: u32, bg: u32) -> AaCa
     let mut c = AaCanvas::new(sz, sz, bg, 0);
 
     match icon {
-        ShellIcon::Wifi => draw_wifi(&mut c, s, fg, bg, 3),
-        ShellIcon::WifiSignal(level) => draw_wifi(&mut c, s, fg, bg, level.min(3)),
+        ShellIcon::Wifi => draw_wifi(&mut c, s, fg, bg, 4),
+        ShellIcon::WifiSignal(level) => draw_wifi(&mut c, s, fg, bg, level.min(4)),
         ShellIcon::Ethernet => draw_ethernet(&mut c, s, fg),
         ShellIcon::Bluetooth => draw_bluetooth(&mut c, s, fg),
         ShellIcon::Moon => draw_moon(&mut c, s, fg, bg),
@@ -161,19 +161,24 @@ fn draw_wifi(c: &mut AaCanvas, s: f32, fg: u32, bg: u32, level: u8) {
     let cx = s * 0.5;
     let base_y = s * 0.77;
     let stroke = (s * 0.11).max(1.4);
-    let dim = crate::status::blend_rgb(fg, bg, 0.62);
+    let dim = crate::status::blend_rgb(fg, bg, 0.64);
 
-    // Base dot
-    c.fill_circle(cx, base_y, (s * 0.085).max(1.2), if level > 0 { fg } else { dim });
+    // Segment 1 of 4: base dot
+    c.fill_circle(
+        cx,
+        base_y,
+        (s * 0.085).max(1.2),
+        if level >= 1 { fg } else { dim },
+    );
 
-    // Three concentric upward arcs (-135 deg .. -45 deg in screen coordinates)
+    // Segments 2..=4 of 4: three concentric upward arcs (-135 deg .. -45 deg)
     let a0 = -PI * 0.76;
     let a1 = -PI * 0.24;
     for (idx, (rad, segs)) in [(s * 0.24, 10), (s * 0.42, 14), (s * 0.60, 16)]
         .into_iter()
         .enumerate()
     {
-        let col = if (level as usize) > idx { fg } else { dim };
+        let col = if (level as usize) >= idx + 2 { fg } else { dim };
         stroke_arc(
             c,
             ArcSpec {
@@ -578,6 +583,7 @@ mod tests {
             ShellIcon::WifiSignal(1),
             ShellIcon::WifiSignal(2),
             ShellIcon::WifiSignal(3),
+            ShellIcon::WifiSignal(4),
             ShellIcon::Ethernet,
             ShellIcon::Bluetooth,
             ShellIcon::Moon,
@@ -632,16 +638,16 @@ mod tests {
         }
         assert!(diffs >= 10, "expected visible difference between Speaker and SpeakerMuted");
 
-        let weak = draw_icon_canvas(ShellIcon::WifiSignal(1), 20, 0xffffff, 0x336698);
-        let strong = draw_icon_canvas(ShellIcon::WifiSignal(3), 20, 0xffffff, 0x336698);
+        let three_bars = draw_icon_canvas(ShellIcon::WifiSignal(3), 20, 0xffffff, 0x336698);
+        let full_bars = draw_icon_canvas(ShellIcon::WifiSignal(4), 20, 0xffffff, 0x336698);
         let mut wifi_diffs = 0;
         for y in 0..20 {
             for x in 0..20 {
-                if weak.pixel(x, y) != strong.pixel(x, y) {
+                if three_bars.pixel(x, y) != full_bars.pixel(x, y) {
                     wifi_diffs += 1;
                 }
             }
         }
-        assert!(wifi_diffs >= 10, "expected visible difference between WifiSignal(1) and WifiSignal(3)");
+        assert!(wifi_diffs >= 10, "expected outermost arc greyed out at 3/4 vs full 4/4");
     }
 }
