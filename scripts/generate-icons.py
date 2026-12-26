@@ -1,203 +1,621 @@
 #!/usr/bin/env python3
 # Copyright 2026, RenkuOS Contributors.
 # SPDX-License-Identifier: MIT
-#
-# Generates original MIT-licensed Haiku HVIF vector icons (.rdef) for:
-# - RenkuControlCenter (/boot/system/apps/RenkuControlCenter)
-# - RenkuNotificationCenter (/boot/system/apps/RenkuNotificationCenter)
-# - RenkuShellTray (/boot/system/add-ons/RenkuShell/RenkuShellTray)
+"""
+Generate authentic BeOS/Haiku 3D HVIF vector icons for RenkuShell:
+  1. Control Center: 3D isometric brushed-metal control deck with BeOS cobalt
+     blue and warm gold slider channels and glossy cylindrical slider knobs.
+  2. Notification Center: 3D sculpted glossy BeOS golden bell with bronze
+     interior mouth, gleaming brass clapper, curved specular highlight, and
+     crisp dark BeOS outline.
+
+Writes:
+  - packaging/RenkuControlCenter.rdef
+  - packaging/RenkuNotificationCenter.rdef
+  - packaging/RenkuShellTray.rdef
+  - tray/RenkuShellIcons.h (embedded byte arrays for BIconUtils::GetVectorIcon)
+"""
+
+from __future__ import annotations
 
 import math
-import os
+import pathlib
+import re
+import struct
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+STYLE_SOLID_RGBA = 1
+STYLE_GRADIENT = 2
+STYLE_SOLID_RGB = 3
+
+GRAD_LINEAR = 0
+GRAD_CIRCULAR = 1
+
+GRAD_FLAG_TRANSFORM = 1 << 1
+GRAD_FLAG_NO_ALPHA = 1 << 2
+
+PATH_FLAG_CLOSED = 1 << 1
+PATH_FLAG_NO_CURVES = 1 << 3
+
+SHAPE_TYPE_PATH_SOURCE = 10
+SHAPE_FLAG_HINTING = 1 << 2
+SHAPE_FLAG_HAS_TRANSFORMERS = 1 << 4
+
+TRANSFORMER_STROKE = 23
 
 
-def write_coord(val: float) -> bytes:
-    val = max(-128.0, min(192.0, val))
-    if abs(val - round(val)) < 1e-4 and -32.0 <= val <= 95.0:
-        return bytes([int(round(val)) + 32])
-    raw = int(round((val + 128.0) * 102.0)) | 0x8000
+def encode_coord(val: float) -> bytes:
+    val = max(-128.0, min(192.0, float(val)))
+    if int(round(val * 100.0)) == int(val) * 100 and -32.0 <= val <= 95.0:
+        return bytes([int(val) + 32])
+    raw = int(round((val + 128.0) * 102.0))
+    raw = max(0, min(0x7FFF, raw)) | 0x8000
     return bytes([(raw >> 8) & 0xFF, raw & 0xFF])
 
 
-def circle_points(cx: float, cy: float, r: float, segments: int = 24):
-    return [
-        (
-            cx + r * math.cos(2 * math.pi * i / segments),
-            cy + r * math.sin(2 * math.pi * i / segments),
-        )
-        for i in range(segments)
-    ]
+def encode_float24(val: float) -> bytes:
+    if val == 0.0:
+        return b"\x00\x00\x00"
+    bits = struct.unpack("<I", struct.pack("<f", float(val)))[0]
+    sign = (bits & 0x80000000) >> 31
+    exp = ((bits & 0x7F800000) >> 23) - 127
+    mant = bits & 0x007FFFFF
+    if exp >= 32 or exp < -32:
+        return b"\x00\x00\x00"
+    short = (sign << 23) | ((exp + 32) << 17) | (mant >> 6)
+    return bytes([(short >> 16) & 0xFF, (short >> 8) & 0xFF, short & 0xFF])
 
 
-def rounded_rect_points(x0: float, y0: float, x1: float, y1: float, r: float, segs: int = 5):
-    pts = []
-    corners = [
-        (x1 - r, y0 + r, -math.pi / 2, 0.0),
-        (x1 - r, y1 - r, 0.0, math.pi / 2),
-        (x0 + r, y1 - r, math.pi / 2, math.pi),
-        (x0 + r, y0 + r, math.pi, 3 * math.pi / 2),
-    ]
-    for cx, cy, a0, a1 in corners:
-        for i in range(segs + 1):
-            a = a0 + (a1 - a0) * (i / segs)
-            pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
-    return pts
+class HvifBuilder:
+    def __init__(self) -> None:
+        self.styles: list[bytes] = []
+        self.paths: list[bytes] = []
+        self.shapes: list[bytes] = []
 
+    def solid(self, r: int, g: int, b: int, a: int = 255) -> int:
+        if a == 255:
+            data = bytes([STYLE_SOLID_RGB, r, g, b])
+        else:
+            data = bytes([STYLE_SOLID_RGBA, r, g, b, a])
+        self.styles.append(data)
+        return len(self.styles) - 1
 
-def build_hvif(styles, paths, shapes) -> bytes:
-    out = bytearray(b"ncif")
-    out.append(len(styles))
-    for r, g, b in styles:
-        out.extend([3, r, g, b])
-    out.append(len(paths))
-    for pts in paths:
-        out.append(0x0A)
-        out.append(len(pts))
+    def linear_gradient(
+        self,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        stops: list[tuple[float, tuple[int, int, int, int]]],
+    ) -> int:
+        tx = (x0 + x1) * 0.5
+        ty = (y0 + y1) * 0.5
+        dx = (x1 - x0) / 128.0
+        dy = (y1 - y0) / 128.0
+        matrix = [dx, dy, -dy, dx, tx, ty]
+        return self._gradient(GRAD_LINEAR, matrix, stops)
+
+    def radial_gradient(
+        self,
+        cx: float,
+        cy: float,
+        rx: float,
+        ry: float,
+        stops: list[tuple[float, tuple[int, int, int, int]]],
+    ) -> int:
+        matrix = [rx / 64.0, 0.0, 0.0, ry / 64.0, cx, cy]
+        return self._gradient(GRAD_CIRCULAR, matrix, stops)
+
+    def _gradient(
+        self,
+        gtype: int,
+        matrix: list[float],
+        stops: list[tuple[float, tuple[int, int, int, int]]],
+    ) -> int:
+        has_alpha = any(c[3] < 255 for _, c in stops)
+        flags = GRAD_FLAG_TRANSFORM | (0 if has_alpha else GRAD_FLAG_NO_ALPHA)
+        out = bytearray([STYLE_GRADIENT, gtype, flags, len(stops)])
+        for m in matrix:
+            out.extend(encode_float24(m))
+        for offset, (r, g, b, a) in stops:
+            off_byte = max(0, min(255, int(round(offset * 255.0))))
+            out.append(off_byte)
+            if has_alpha:
+                out.extend([r, g, b, a])
+            else:
+                out.extend([r, g, b])
+        self.styles.append(bytes(out))
+        return len(self.styles) - 1
+
+    def polygon(self, pts: list[tuple[float, float]], closed: bool = True) -> int:
+        flags = PATH_FLAG_NO_CURVES | (PATH_FLAG_CLOSED if closed else 0)
+        out = bytearray([flags, len(pts)])
         for x, y in pts:
-            out.extend(write_coord(x))
-            out.extend(write_coord(y))
-    out.append(len(shapes))
-    for style_idx, path_idx in shapes:
-        out.extend([10, style_idx, 1, path_idx, 0])
-    return bytes(out)
+            out.extend(encode_coord(x))
+            out.extend(encode_coord(y))
+        self.paths.append(bytes(out))
+        return len(self.paths) - 1
+
+    def bezier(
+        self,
+        nodes: list[tuple[float, float, float, float, float, float]],
+        closed: bool = True,
+    ) -> int:
+        """Each node is (x, y, x_in, y_in, x_out, y_out)."""
+        flags = PATH_FLAG_CLOSED if closed else 0
+        out = bytearray([flags, len(nodes)])
+        for x, y, xi, yi, xo, yo in nodes:
+            out.extend(encode_coord(x))
+            out.extend(encode_coord(y))
+            out.extend(encode_coord(xi))
+            out.extend(encode_coord(yi))
+            out.extend(encode_coord(xo))
+            out.extend(encode_coord(yo))
+        self.paths.append(bytes(out))
+        return len(self.paths) - 1
+
+    def ellipse(self, cx: float, cy: float, rx: float, ry: float, tilt_deg: float = 0.0) -> int:
+        k = 0.55228475
+        rad = math.radians(tilt_deg)
+        ca, sa = math.cos(rad), math.sin(rad)
+
+        def xf(lx: float, ly: float) -> tuple[float, float]:
+            return (cx + lx * ca - ly * sa, cy + lx * sa + ly * ca)
+
+        raw = [
+            ((0, -ry), (-rx * k, -ry), (rx * k, -ry)),
+            ((rx, 0), (rx, -ry * k), (rx, ry * k)),
+            ((0, ry), (rx * k, ry), (-rx * k, ry)),
+            ((-rx, 0), (-rx, ry * k), (-rx, -ry * k)),
+        ]
+        nodes = []
+        for p, pin, pout in raw:
+            x, y = xf(*p)
+            xi, yi = xf(*pin)
+            xo, yo = xf(*pout)
+            nodes.append((x, y, xi, yi, xo, yo))
+        return self.bezier(nodes, closed=True)
+
+    def fill(self, style_idx: int, path_indices: list[int], hinting: bool = False) -> None:
+        flags = SHAPE_FLAG_HINTING if hinting else 0
+        out = bytearray([SHAPE_TYPE_PATH_SOURCE, style_idx, len(path_indices)])
+        out.extend(path_indices)
+        out.append(flags)
+        self.shapes.append(bytes(out))
+
+    def stroke(
+        self,
+        style_idx: int,
+        path_indices: list[int],
+        width: float = 2.0,
+        round_caps: bool = True,
+    ) -> None:
+        flags = SHAPE_FLAG_HAS_TRANSFORMERS
+        out = bytearray([SHAPE_TYPE_PATH_SOURCE, style_idx, len(path_indices)])
+        out.extend(path_indices)
+        out.append(flags)
+        out.append(1)  # transformer count
+        w_byte = max(0, min(255, int(round(width)) + 128))
+        # AGG line_cap_e: butt=0, square=1, round=2; line_join_e: miter=0, round=2
+        line_opts = 0x22 if round_caps else 0x00
+        out.extend([TRANSFORMER_STROKE, w_byte, line_opts, 4])
+        self.shapes.append(bytes(out))
+
+    def build(self) -> bytes:
+        out = bytearray(b"ncif")
+        out.append(len(self.styles))
+        for s in self.styles:
+            out.extend(s)
+        out.append(len(self.paths))
+        for p in self.paths:
+            out.extend(p)
+        out.append(len(self.shapes))
+        for sh in self.shapes:
+            out.extend(sh)
+        return bytes(out)
 
 
-def control_center_hvif() -> bytes:
-    styles = [
-        (0x1F, 0x42, 0x66),  # 0: dark steel edge
-        (0x33, 0x66, 0x98),  # 1: RenkuOS steel blue plate
-        (0x48, 0x7E, 0xB2),  # 2: top sheen
-        (0xFF, 0xFF, 0xFF),  # 3: white capsule
-        (0xFF, 0xCB, 0x00),  # 4: golden knob
-        (0x9E, 0x7B, 0x12),  # 5: ochre knob border
-        (0xD6, 0xEC, 0xFF),  # 6: soft sky track
-    ]
-    paths = [
-        rounded_rect_points(4, 4, 60, 60, 12, 5),         # 0 outer
-        rounded_rect_points(6.5, 6.5, 57.5, 57.5, 10, 5), # 1 inner
-        rounded_rect_points(8, 8, 56, 30, 8, 4),          # 2 sheen
-        rounded_rect_points(14, 18, 50, 29, 5.5, 4),      # 3 top pill
-        rounded_rect_points(14, 35, 50, 46, 5.5, 4),      # 4 bottom pill
-        circle_points(24, 23.5, 5.8, 16),                 # 5 top knob ring
-        circle_points(24, 23.5, 4.4, 16),                 # 6 top knob fill
-        circle_points(40, 40.5, 5.8, 16),                 # 7 bottom knob ring
-        circle_points(40, 40.5, 4.4, 16),                 # 8 bottom knob fill
-    ]
-    shapes = [
-        (0, 0),
-        (1, 1),
-        (2, 2),
-        (6, 3),
-        (3, 4),
-        (5, 5),
-        (4, 6),
-        (0, 7),
-        (1, 8),
-    ]
-    return build_hvif(styles, paths, shapes)
+def build_control_center_icon() -> bytes:
+    """
+    Authentic BeOS/Haiku 3D isometric mixer/control deck icon:
+    - Soft translucent ground shadow
+    - 3D isometric metallic silver panel slab with slate-blue extruded sides
+    - Recessed glossy BeOS Cobalt Blue top slider + BeOS Gold bottom slider
+    - Two sculpted 3D glossy pearl-white cylindrical knobs (right / left)
+    - Crisp dark BeOS contour outline
+    """
+    b = HvifBuilder()
+
+    # Palette & gradients
+    s_shadow = b.radial_gradient(
+        33.0,
+        46.0,
+        30.0,
+        16.0,
+        [(0.0, (0, 0, 0, 125)), (0.72, (0, 0, 0, 52)), (1.0, (0, 0, 0, 0))],
+    )
+    s_outline = b.solid(24, 30, 38)
+    s_top_deck = b.linear_gradient(
+        10.0,
+        14.0,
+        54.0,
+        42.0,
+        [
+            (0.0, (252, 254, 255, 255)),
+            (0.55, (224, 232, 240, 255)),
+            (1.0, (186, 198, 212, 255)),
+        ],
+    )
+    s_left_wall = b.linear_gradient(
+        6.0,
+        36.0,
+        36.0,
+        56.0,
+        [(0.0, (142, 160, 180, 255)), (1.0, (96, 114, 134, 255))],
+    )
+    s_right_wall = b.linear_gradient(
+        36.0,
+        44.0,
+        58.0,
+        38.0,
+        [(0.0, (78, 96, 116, 255)), (1.0, (52, 66, 84, 255))],
+    )
+    s_deck_hilite = b.solid(255, 255, 255, 190)
+
+    s_groove = b.solid(46, 56, 68)
+    s_blue_bar = b.linear_gradient(
+        16.0,
+        24.0,
+        46.0,
+        18.0,
+        [(0.0, (30, 108, 214, 255)), (0.6, (72, 158, 255, 255)), (1.0, (130, 198, 255, 255))],
+    )
+    s_gold_bar = b.linear_gradient(
+        22.0,
+        39.0,
+        50.0,
+        29.0,
+        [(0.0, (224, 132, 0, 255)), (0.55, (255, 196, 16, 255)), (1.0, (255, 234, 120, 255))],
+    )
+
+    s_knob_side_blue = b.linear_gradient(
+        34.0,
+        18.0,
+        50.0,
+        24.0,
+        [(0.0, (176, 194, 212, 255)), (1.0, (88, 108, 130, 255))],
+    )
+    s_knob_top = b.radial_gradient(
+        39.0,
+        15.0,
+        9.0,
+        6.0,
+        [(0.0, (255, 255, 255, 255)), (0.65, (236, 242, 248, 255)), (1.0, (186, 198, 212, 255))],
+    )
+    s_knob_side_gold = b.linear_gradient(
+        26.0,
+        30.0,
+        42.0,
+        36.0,
+        [(0.0, (184, 198, 214, 255)), (1.0, (92, 108, 126, 255))],
+    )
+    s_knob_top_2 = b.radial_gradient(
+        31.5,
+        27.5,
+        9.0,
+        6.0,
+        [(0.0, (255, 255, 255, 255)), (0.65, (238, 244, 250, 255)), (1.0, (186, 198, 212, 255))],
+    )
+    s_knob_shadow = b.solid(0, 0, 0, 75)
+    s_knob_dot_blue = b.solid(44, 126, 232)
+    s_knob_dot_gold = b.solid(238, 154, 0)
+
+    # Isometric deck geometry (diamond rotated ~26 deg like Haiku Prefs/Hardware icons)
+    # Top diamond vertices: Back(31, 8), Right(59, 22), Front(33, 44), Left(5, 30)
+    # Extrusion height: +11px downwards
+    p_shadow = b.ellipse(33.5, 45.0, 29.0, 15.5)
+    p_top = b.polygon([(31.0, 8.0), (59.0, 22.0), (33.0, 44.0), (5.0, 30.0)])
+    p_left = b.polygon([(5.0, 30.0), (33.0, 44.0), (33.0, 55.0), (5.0, 41.0)])
+    p_right = b.polygon([(33.0, 44.0), (59.0, 22.0), (59.0, 33.0), (33.0, 55.0)])
+    p_silhouette = b.polygon(
+        [(31.0, 8.0), (59.0, 22.0), (59.0, 33.0), (33.0, 55.0), (5.0, 41.0), (5.0, 30.0)]
+    )
+    p_front_ridge = b.polygon([(6.5, 30.2), (33.0, 43.2), (57.5, 22.4)], closed=False)
+
+    # Slider tracks aligned cleanly along the deck's (Left->Back / Front->Right) axis
+    # Direction vector along deck width: u = (+26, -22) normalized ~= (+0.763, -0.646)
+    # Top slider groove (upper-left to upper-right):
+    p_groove1 = b.polygon([(12.5, 29.0), (41.0, 13.5), (45.2, 16.0), (16.7, 31.5)])
+    p_fill1 = b.polygon([(13.5, 28.8), (38.8, 15.0), (42.0, 16.9), (16.7, 30.7)])
+
+    # Bottom slider groove (parallel, shifted toward front-right):
+    p_groove2 = b.polygon([(22.5, 35.2), (50.5, 20.0), (54.7, 22.5), (26.7, 37.7)])
+    p_fill2 = b.polygon([(23.5, 35.0), (37.5, 27.4), (40.7, 29.3), (26.7, 36.9)])
+
+    # Knob 1 (top blue slider, positioned upper-right at cx=40, cy=15.5)
+    p_k1_sh = b.ellipse(41.2, 20.5, 7.6, 4.9)
+    p_k1_body = b.polygon(
+        [(33.0, 14.5), (47.0, 14.5), (47.0, 19.2), (40.0, 22.8), (33.0, 19.2)]
+    )
+    p_k1_bot = b.ellipse(40.0, 19.2, 7.0, 4.4)
+    p_k1_top = b.ellipse(40.0, 14.5, 7.0, 4.4)
+    p_k1_dot = b.ellipse(40.0, 14.5, 2.9, 1.8)
+
+    # Knob 2 (bottom gold slider, positioned center-left at cx=33.5, cy=29.5)
+    p_k2_sh = b.ellipse(34.7, 34.5, 7.6, 4.9)
+    p_k2_body = b.polygon(
+        [(26.5, 28.5), (40.5, 28.5), (40.5, 33.2), (33.5, 36.8), (26.5, 33.2)]
+    )
+    p_k2_bot = b.ellipse(33.5, 33.2, 7.0, 4.4)
+    p_k2_top = b.ellipse(33.5, 28.5, 7.0, 4.4)
+    p_k2_dot = b.ellipse(33.5, 28.5, 2.9, 1.8)
+
+    # Render layers (back to front)
+    b.fill(s_shadow, [p_shadow])
+    b.fill(s_left_wall, [p_left])
+    b.fill(s_right_wall, [p_right])
+    b.fill(s_top_deck, [p_top])
+    b.stroke(s_deck_hilite, [p_front_ridge], width=1.6)
+    b.stroke(s_outline, [p_silhouette], width=2.8)
+    b.stroke(s_outline, [b.polygon([(33.0, 44.0), (33.0, 55.0)], closed=False)], width=1.6)
+
+    # Slider channels + glowing BeOS fills
+    b.fill(s_groove, [p_groove1])
+    b.stroke(s_outline, [p_groove1], width=1.4)
+    b.fill(s_blue_bar, [p_fill1])
+
+    b.fill(s_groove, [p_groove2])
+    b.stroke(s_outline, [p_groove2], width=1.4)
+    b.fill(s_gold_bar, [p_fill2])
+
+    # Sculpted 3D Knob 1 (blue)
+    b.fill(s_knob_shadow, [p_k1_sh])
+    b.fill(s_knob_side_blue, [p_k1_bot, p_k1_body])
+    b.stroke(s_outline, [p_k1_bot], width=2.4)
+    b.fill(s_knob_top, [p_k1_top])
+    b.stroke(s_outline, [p_k1_top], width=2.0)
+    b.fill(s_knob_dot_blue, [p_k1_dot])
+
+    # Sculpted 3D Knob 2 (gold)
+    b.fill(s_knob_shadow, [p_k2_sh])
+    b.fill(s_knob_side_gold, [p_k2_bot, p_k2_body])
+    b.stroke(s_outline, [p_k2_bot], width=2.4)
+    b.fill(s_knob_top_2, [p_k2_top])
+    b.stroke(s_outline, [p_k2_top], width=2.0)
+    b.fill(s_knob_dot_gold, [p_k2_dot])
+
+    return b.build()
 
 
-def notification_center_hvif() -> bytes:
-    styles = [
-        (0x1F, 0x42, 0x66),  # 0: dark steel edge
-        (0x33, 0x66, 0x98),  # 1: RenkuOS steel blue plate
-        (0x48, 0x7E, 0xB2),  # 2: top sheen
-        (0xFF, 0xFF, 0xFF),  # 3: white bell
-        (0xFF, 0xCB, 0x00),  # 4: golden unread badge
-        (0x9E, 0x7B, 0x12),  # 5: ochre badge ring
-    ]
-    # Stylized bell silhouette
-    bell = [
-        (32, 14), (39, 16), (43, 22), (44, 35), (49, 42),
-        (49, 45), (15, 45), (15, 42), (20, 35), (21, 22), (25, 16),
-    ]
-    paths = [
-        rounded_rect_points(4, 4, 60, 60, 12, 5),         # 0 outer
-        rounded_rect_points(6.5, 6.5, 57.5, 57.5, 10, 5), # 1 inner
-        rounded_rect_points(8, 8, 56, 30, 8, 4),          # 2 sheen
-        bell,                                             # 3 bell body
-        circle_points(32, 49, 4.2, 16),                   # 4 clapper
-        circle_points(46, 18, 7.6, 18),                   # 5 badge border
-        circle_points(46, 18, 6.0, 18),                   # 6 badge fill
-    ]
-    shapes = [
-        (0, 0),
-        (1, 1),
-        (2, 2),
-        (3, 3),
-        (3, 4),
-        (5, 5),
-        (4, 6),
-    ]
-    return build_hvif(styles, paths, shapes)
+def build_notification_center_icon() -> bytes:
+    """
+    Authentic BeOS/Haiku 3D sculpted glossy Golden Bell icon:
+    - Soft translucent ground drop shadow
+    - Dark bronze bell interior cavity + gleaming 3D spherical brass clapper
+    - Sculpted flared metallic BeOS gold/amber dome with warm gradient
+    - Luminous white curved specular sheen on upper-left cheek
+    - Golden top crown ring finial and bold warm dark BeOS outline
+    """
+    b = HvifBuilder()
+
+    s_shadow = b.radial_gradient(
+        33.0,
+        56.5,
+        24.0,
+        7.5,
+        [(0.0, (0, 0, 0, 130)), (0.68, (0, 0, 0, 56)), (1.0, (0, 0, 0, 0))],
+    )
+    s_outline = b.solid(38, 22, 4)
+    s_finial = b.linear_gradient(
+        26.0,
+        4.0,
+        38.0,
+        15.0,
+        [(0.0, (255, 245, 168, 255)), (0.55, (255, 196, 16, 255)), (1.0, (176, 94, 0, 255))],
+    )
+    s_mouth_dark = b.linear_gradient(
+        18.0,
+        44.0,
+        46.0,
+        52.0,
+        [(0.0, (118, 58, 4, 255)), (0.5, (58, 26, 2, 255)), (1.0, (96, 44, 4, 255))],
+    )
+    s_clapper = b.radial_gradient(
+        30.0,
+        51.0,
+        7.5,
+        7.5,
+        [
+            (0.0, (255, 250, 200, 255)),
+            (0.45, (255, 196, 24, 255)),
+            (1.0, (148, 72, 0, 255)),
+        ],
+    )
+    s_bell_gold = b.linear_gradient(
+        14.0,
+        14.0,
+        52.0,
+        48.0,
+        [
+            (0.0, (255, 248, 190, 255)),
+            (0.26, (255, 214, 42, 255)),
+            (0.62, (244, 158, 0, 255)),
+            (1.0, (176, 84, 0, 255)),
+        ],
+    )
+    s_rim_gold = b.linear_gradient(
+        12.0,
+        44.0,
+        52.0,
+        50.0,
+        [
+            (0.0, (255, 238, 140, 255)),
+            (0.45, (255, 194, 16, 255)),
+            (1.0, (182, 92, 0, 255)),
+        ],
+    )
+    s_gloss = b.linear_gradient(
+        21.0,
+        16.0,
+        30.0,
+        38.0,
+        [(0.0, (255, 255, 255, 220)), (1.0, (255, 255, 255, 25))],
+    )
+    s_rim_shine = b.solid(255, 252, 224, 190)
+
+    # Paths
+    p_shadow = b.ellipse(33.0, 56.5, 23.0, 6.8)
+    p_finial = b.ellipse(32.0, 9.5, 5.2, 5.0)
+    p_clapper = b.ellipse(32.0, 52.5, 6.8, 6.2)
+    p_mouth = b.ellipse(32.0, 48.0, 21.5, 6.0)
+
+    # Contoured 3D BeOS bell body (smooth cubic Bezier silhouette)
+    # Top crown -> right flank -> flared skirt -> curved 3D front bottom lip -> left flank
+    p_bell = b.bezier(
+        [
+            # Crown top center
+            (32.0, 12.0, 22.0, 12.0, 42.0, 12.0),
+            # Right shoulder curving into bell body
+            (47.0, 26.5, 47.0, 17.0, 47.0, 35.0),
+            # Right flared skirt outer edge
+            (55.5, 45.5, 51.0, 40.5, 56.5, 48.5),
+            # Front bottom rim curve (gently convex for 3D perspective!)
+            (32.0, 51.5, 46.0, 51.5, 18.0, 51.5),
+            # Left flared skirt outer edge
+            (8.5, 45.5, 7.5, 48.5, 13.0, 40.5),
+            # Left shoulder curving back up to crown
+            (17.0, 26.5, 17.0, 35.0, 17.0, 17.0),
+        ],
+        closed=True,
+    )
+
+    # Subtle 3D rim band along the bottom skirt
+    p_rim_band = b.bezier(
+        [
+            (10.0, 44.5, 10.0, 44.5, 19.0, 48.0),
+            (32.0, 48.5, 24.0, 48.5, 40.0, 48.5),
+            (54.0, 44.5, 45.0, 48.0, 54.0, 44.5),
+            (54.5, 46.8, 54.5, 46.8, 45.5, 51.0),
+            (32.0, 51.5, 40.5, 51.5, 23.5, 51.5),
+            (9.5, 46.8, 18.5, 51.0, 9.5, 46.8),
+        ],
+        closed=True,
+    )
+
+    # Glossy white curved highlight on upper-left cheek of the bell
+    p_gloss = b.bezier(
+        [
+            (28.5, 15.5, 26.0, 15.5, 29.8, 16.5),
+            (24.0, 25.5, 25.8, 19.8, 22.6, 30.8),
+            (19.5, 39.2, 20.6, 35.8, 17.0, 39.6),
+            (17.2, 36.2, 16.5, 38.4, 18.4, 31.0),
+            (21.2, 21.5, 19.4, 26.2, 23.6, 16.8),
+        ],
+        closed=True,
+    )
+
+    p_rim_highlight = b.bezier(
+        [
+            (13.5, 46.0, 13.5, 46.0, 21.0, 49.0),
+            (32.0, 49.3, 26.0, 49.3, 38.0, 49.3),
+        ],
+        closed=False,
+    )
+
+    # Layer composition (back to front)
+    b.fill(s_shadow, [p_shadow])
+    b.fill(s_finial, [p_finial])
+    b.stroke(s_outline, [p_finial], width=2.8)
+    b.fill(s_mouth_dark, [p_mouth])
+    b.stroke(s_outline, [p_mouth], width=2.4)
+    b.fill(s_clapper, [p_clapper])
+    b.stroke(s_outline, [p_clapper], width=2.6)
+    b.fill(s_bell_gold, [p_bell])
+    b.fill(s_rim_gold, [p_rim_band])
+    b.fill(s_gloss, [p_gloss])
+    b.stroke(s_rim_shine, [p_rim_highlight], width=1.6)
+    b.stroke(s_outline, [p_bell], width=3.0)
+
+    return b.build()
 
 
-def format_rdef_bytes(data: bytes) -> str:
-    hex_str = data.hex().upper()
+def format_rdef_hex(hvif: bytes) -> str:
     lines = []
-    for i in range(0, len(hex_str), 64):
-        lines.append(f'\t$"{hex_str[i:i+64]}"')
-    return "\n".join(lines)
+    hx = hvif.hex().upper()
+    for i in range(0, len(hx), 64):
+        lines.append(f'\t$"{hx[i:i + 64]}"')
+    return "resource vector_icon {\n" + "\n".join(lines) + "\n};"
 
 
-def write_rdef(path: str, sig: str, flags: str, short_info: str, long_info: str, hvif: bytes | None):
-    body = [
-        f'resource app_signature "{sig}";',
-        "",
-        f"resource app_flags {flags};",
-        "",
-        "resource app_version {",
-        "\tmajor      = 0,",
-        "\tmiddle     = 1,",
-        "\tminor      = 0,",
-        "\tvariety    = B_APPV_FINAL,",
-        "\tinternal   = 0,",
-        f'\tshort_info = "{short_info}",',
-        f'\tlong_info  = "{long_info}"',
-        "};",
-    ]
-    if hvif is not None:
-        body.extend([
-            "",
-            "resource vector_icon {",
-            format_rdef_bytes(hvif),
-            "};",
-        ])
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(body) + "\n")
-
-
-def main():
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    pkg_dir = os.path.join(root, "packaging")
-    os.makedirs(pkg_dir, exist_ok=True)
-
-    write_rdef(
-        os.path.join(pkg_dir, "RenkuControlCenter.rdef"),
-        "application/x-vnd.RenkuOS-ControlCenter",
-        "B_MULTIPLE_LAUNCH | B_BACKGROUND_APP",
-        "Control Center",
-        "Control Center 0.1.0 - Quick system toggles and sliders for RenkuOS",
-        control_center_hvif(),
+def update_rdef(path: pathlib.Path, hvif: bytes) -> None:
+    text = path.read_text(encoding="utf-8")
+    new_block = format_rdef_hex(hvif)
+    updated, n = re.subn(
+        r"resource vector_icon \{[^}]*\};",
+        new_block,
+        text,
+        count=1,
+        flags=re.S,
     )
-    write_rdef(
-        os.path.join(pkg_dir, "RenkuNotificationCenter.rdef"),
-        "application/x-vnd.RenkuOS-NotificationCenter",
-        "B_MULTIPLE_LAUNCH | B_BACKGROUND_APP",
-        "Notification Center",
-        "Notification Center 0.1.0 - Persistent notification history for RenkuOS",
-        notification_center_hvif(),
+    if n != 1:
+        raise RuntimeError(f"Could not find resource vector_icon block in {path}")
+    path.write_text(updated, encoding="utf-8")
+
+
+def write_tray_header(cc_hvif: bytes, nc_hvif: bytes) -> None:
+    def fmt_array(name: str, data: bytes) -> str:
+        rows = []
+        for i in range(0, len(data), 12):
+            chunk = ", ".join(f"0x{b:02X}" for b in data[i : i + 12])
+            rows.append(f"\t{chunk},")
+        body = "\n".join(rows)
+        return (
+            f"static const uint8 {name}[] = {{\n{body}\n}};\n"
+            f"static const size_t {name}Size = sizeof({name});\n"
+        )
+
+    header = (
+        "/*\n"
+        " * Copyright 2026, RenkuOS Contributors.\n"
+        " * SPDX-License-Identifier: MIT\n"
+        " *\n"
+        " * Auto-generated by scripts/generate-icons.py — native BeOS/Haiku\n"
+        " * HVIF vector icons for RenkuControlCenter & RenkuNotificationCenter.\n"
+        " */\n\n"
+        "#ifndef RENKU_SHELL_ICONS_H\n"
+        "#define RENKU_SHELL_ICONS_H\n\n"
+        "#include <SupportDefs.h>\n"
+        "#include <stddef.h>\n\n"
+        + fmt_array("kControlCenterHvif", cc_hvif)
+        + "\n"
+        + fmt_array("kNotificationCenterHvif", nc_hvif)
+        + "\n#endif // RENKU_SHELL_ICONS_H\n"
     )
-    write_rdef(
-        os.path.join(pkg_dir, "RenkuShellTray.rdef"),
-        "application/x-vnd.RenkuOS-ShellTray",
-        "B_MULTIPLE_LAUNCH | B_BACKGROUND_APP",
-        "RenkuShell Tray",
-        "RenkuShell Tray 0.1.0 - Deskbar replicant for Control & Notification Center",
-        control_center_hvif(),
-    )
-    print("Generated .rdef files cleanly.")
+    (ROOT / "tray" / "RenkuShellIcons.h").write_text(header, encoding="utf-8")
+
+
+def main() -> int:
+    cc = build_control_center_icon()
+    nc = build_notification_center_icon()
+
+    update_rdef(ROOT / "packaging" / "RenkuControlCenter.rdef", cc)
+    update_rdef(ROOT / "packaging" / "RenkuNotificationCenter.rdef", nc)
+    update_rdef(ROOT / "packaging" / "RenkuShellTray.rdef", cc)
+    write_tray_header(cc, nc)
+
+    print(f"Control Center HVIF: {len(cc)} bytes")
+    print(f"Notification Center HVIF: {len(nc)} bytes")
+
+    if "--dump-dir" in sys.argv:
+        idx = sys.argv.index("--dump-dir")
+        out_dir = pathlib.Path(sys.argv[idx + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "control_center.hvif").write_bytes(cc)
+        (out_dir / "notification_center.hvif").write_bytes(nc)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

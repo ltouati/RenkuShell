@@ -3,14 +3,17 @@
  * SPDX-License-Identifier: MIT
  *
  * Native RenkuOS Deskbar tray replicant add-on (`RenkuShellTray`).
- * Draws twin-slider (Control Center) and bell (Notification Center + live
- * unread badge / DND indicator) icons side-by-side inside Deskbar's tray.
+ * Renders authentic BeOS/Haiku 3D HVIF vector icons for Control Center
+ * (isometric brushed-metal slider deck) and Notification Center (glossy golden
+ * bell with live ruby-red unread badge / DND indicator) via BIconUtils.
  * Subscribes to notification_server (`kNotificationStateChanged`) for 0.0%
  * polling and 0.0% idle CPU.
  */
 
+#include <Bitmap.h>
 #include <Deskbar.h>
 #include <Entry.h>
+#include <IconUtils.h>
 #include <InterfaceDefs.h>
 #include <MenuItem.h>
 #include <Message.h>
@@ -23,6 +26,9 @@
 #include <math.h>
 #include <new>
 #include <stdlib.h>
+#include <string.h>
+
+#include "RenkuShellIcons.h"
 
 static const char* kTrayViewName = "RenkuShellTray";
 static const char* kTrayAddonSignature = "application/x-vnd.RenkuOS-ShellTray";
@@ -47,7 +53,10 @@ public:
 			B_WILL_DRAW | B_SUBPIXEL_PRECISE | B_TRANSPARENT_BACKGROUND),
 		fUnreadCount(0),
 		fDnd(false),
-		fHoverHalf(0)
+		fHoverHalf(0),
+		fIconSize(0),
+		fControlIcon(NULL),
+		fNotifIcon(NULL)
 	{
 	}
 
@@ -56,12 +65,17 @@ public:
 		BView(archive),
 		fUnreadCount(0),
 		fDnd(false),
-		fHoverHalf(0)
+		fHoverHalf(0),
+		fIconSize(0),
+		fControlIcon(NULL),
+		fNotifIcon(NULL)
 	{
 	}
 
 	virtual ~RenkuShellTrayView()
 	{
+		delete fControlIcon;
+		delete fNotifIcon;
 	}
 
 	static BArchivable* Instantiate(BMessage* archive);
@@ -175,94 +189,112 @@ public:
 	{
 		BRect b = Bounds();
 		rgb_color bg = ui_color(B_PANEL_BACKGROUND_COLOR);
-		rgb_color fg = ui_color(B_PANEL_TEXT_COLOR);
-		rgb_color accent = ui_color(B_CONTROL_HIGHLIGHT_COLOR);
 
 		float halfW = floorf(b.Width() * 0.5f);
 		BRect leftRect(b.left, b.top, b.left + halfW - 1.0f, b.bottom);
 		BRect rightRect(b.left + halfW + 1.0f, b.top, b.right, b.bottom);
 
+		float slotDim = leftRect.Width() < leftRect.Height()
+			? leftRect.Width() : leftRect.Height();
+		int32 iconPx = static_cast<int32>(floorf(slotDim + 0.5f));
+		if (iconPx < 16)
+			iconPx = 16;
+		if (iconPx > 64)
+			iconPx = 64;
+
+		_EnsureIcons(iconPx);
+
 		PushState();
 		SetDrawingMode(B_OP_ALPHA);
+		SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
 
 		// Subtle translucent hover chip over Deskbar's native gradient
 		if (fHoverHalf == 1 || fHoverHalf == 2) {
 			BRect hr = (fHoverHalf == 1) ? leftRect : rightRect;
 			rgb_color hoverFill = bg.IsDark()
-				? make_color(255, 255, 255, 36)
+				? make_color(255, 255, 255, 38)
 				: make_color(0, 0, 0, 24);
 			SetHighColor(hoverFill);
 			FillRoundRect(hr.InsetByCopy(0.5f, 0.5f), 2.5f, 2.5f);
 		}
 
-		// Left glyph: Control Center twin sliders
-		_DrawControlSliders(leftRect, fHoverHalf == 1 ? accent : fg);
+		// Left icon: Control Center (3D BeOS isometric slider deck HVIF)
+		if (fControlIcon != NULL) {
+			BPoint pos(
+				floorf((leftRect.left + leftRect.right + 1.0f - iconPx) * 0.5f),
+				floorf((leftRect.top + leftRect.bottom + 1.0f - iconPx) * 0.5f));
+			DrawBitmap(fControlIcon, pos);
+		}
 
-		// Right glyph: Notification Center bell (+ unread dot / DND slash)
-		_DrawBellGlyph(rightRect, fHoverHalf == 2 ? accent : fg, accent);
+		// Right icon: Notification Center (3D BeOS golden bell HVIF)
+		if (fNotifIcon != NULL) {
+			BPoint pos(
+				floorf((rightRect.left + rightRect.right + 1.0f - iconPx) * 0.5f),
+				floorf((rightRect.top + rightRect.bottom + 1.0f - iconPx) * 0.5f));
+			DrawBitmap(fNotifIcon, pos);
+			_DrawNotificationOverlay(BRect(pos.x, pos.y,
+				pos.x + iconPx - 1.0f, pos.y + iconPx - 1.0f));
+		}
 
 		PopState();
 	}
 
 private:
-	void _DrawControlSliders(BRect r, rgb_color color)
+	static BBitmap* _RenderHvif(const uint8* data, size_t size, int32 iconPx)
 	{
-		float cx = (r.left + r.right) * 0.5f;
-		float cy = (r.top + r.bottom) * 0.5f;
-		float s = r.Width() < r.Height() ? r.Width() : r.Height();
-		if (s < 14.0f)
-			s = 14.0f;
-
-		float w = s * 0.68f;
-		float x0 = cx - w * 0.5f;
-		float x1 = cx + w * 0.5f;
-		float dy = s * 0.19f;
-		float yTop = cy - dy;
-		float yBot = cy + dy;
-
-		SetHighColor(color);
-		SetPenSize(s >= 20.0f ? 1.7f : 1.3f);
-		SetLineMode(B_ROUND_CAP, B_ROUND_JOIN);
-		StrokeLine(BPoint(x0, yTop), BPoint(x1, yTop));
-		StrokeLine(BPoint(x0, yBot), BPoint(x1, yBot));
-
-		float knobR = s * 0.135f;
-		FillEllipse(BPoint(x0 + w * 0.28f, yTop), knobR, knobR);
-		FillEllipse(BPoint(x0 + w * 0.72f, yBot), knobR, knobR);
+		BBitmap* bmp = new(std::nothrow) BBitmap(
+			BRect(0.0f, 0.0f, iconPx - 1.0f, iconPx - 1.0f), B_RGBA32);
+		if (bmp == NULL || bmp->InitCheck() != B_OK) {
+			delete bmp;
+			return NULL;
+		}
+		memset(bmp->Bits(), 0, bmp->BitsLength());
+		if (BIconUtils::GetVectorIcon(data, size, bmp) != B_OK) {
+			delete bmp;
+			return NULL;
+		}
+		return bmp;
 	}
 
-	void _DrawBellGlyph(BRect r, rgb_color color, rgb_color accent)
+	void _EnsureIcons(int32 iconPx)
 	{
-		float cx = (r.left + r.right) * 0.5f;
-		float cy = (r.top + r.bottom) * 0.5f;
-		float s = r.Width() < r.Height() ? r.Width() : r.Height();
-		if (s < 14.0f)
-			s = 14.0f;
+		if (fIconSize == iconPx && fControlIcon != NULL && fNotifIcon != NULL)
+			return;
+		delete fControlIcon;
+		delete fNotifIcon;
+		fControlIcon = _RenderHvif(kControlCenterHvif, kControlCenterHvifSize, iconPx);
+		fNotifIcon = _RenderHvif(kNotificationCenterHvif, kNotificationCenterHvifSize, iconPx);
+		fIconSize = iconPx;
+	}
 
-		SetHighColor(color);
-		SetPenSize(s >= 20.0f ? 1.6f : 1.25f);
-		SetLineMode(B_ROUND_CAP, B_ROUND_JOIN);
-
-		// Bell dome + flared sides + brim + clapper scaled to tray height
-		float domeW = s * 0.23f;
-		float domeTop = cy - s * 0.28f;
-		float domeMid = cy - s * 0.05f;
-		float brimY = cy + s * 0.18f;
-		BRect dome(cx - domeW, domeTop, cx + domeW, domeMid + domeW);
-		StrokeArc(dome, 0.0f, 180.0f);
-		StrokeLine(BPoint(cx - domeW, domeMid), BPoint(cx - s * 0.29f, brimY));
-		StrokeLine(BPoint(cx + domeW, domeMid), BPoint(cx + s * 0.29f, brimY));
-		StrokeLine(BPoint(cx - s * 0.33f, brimY), BPoint(cx + s * 0.33f, brimY));
-		FillEllipse(BPoint(cx, cy + s * 0.29f), s * 0.085f, s * 0.085f);
-
+	void _DrawNotificationOverlay(BRect r)
+	{
+		float s = r.Width() + 1.0f;
 		if (fDnd) {
-			SetPenSize(s >= 20.0f ? 1.8f : 1.4f);
-			StrokeLine(BPoint(cx - s * 0.33f, cy - s * 0.30f),
-				BPoint(cx + s * 0.33f, cy + s * 0.30f));
+			// Crisp BeOS-style prohibition slash with dark rim over golden bell
+			float pad = s * 0.16f;
+			BPoint p0(r.left + pad, r.top + pad);
+			BPoint p1(r.right - pad, r.bottom - pad);
+			SetLineMode(B_ROUND_CAP, B_ROUND_JOIN);
+			SetHighColor(make_color(38, 12, 8, 220));
+			SetPenSize(s >= 22.0f ? 3.8f : 3.0f);
+			StrokeLine(p0, p1);
+			SetHighColor(make_color(232, 42, 34, 255));
+			SetPenSize(s >= 22.0f ? 2.1f : 1.6f);
+			StrokeLine(p0, p1);
 		} else if (fUnreadCount > 0) {
-			SetHighColor(accent);
-			FillEllipse(BPoint(cx + s * 0.27f, cy - s * 0.24f),
-				s * 0.15f, s * 0.15f);
+			// Glossy BeOS ruby-red badge dot with dark outline & specular spot
+			float rad = s * 0.19f;
+			if (rad < 2.8f)
+				rad = 2.8f;
+			BPoint c(r.right - rad - 0.5f, r.top + rad + 0.5f);
+			SetHighColor(make_color(68, 10, 8, 235));
+			FillEllipse(c, rad + 0.9f, rad + 0.9f);
+			SetHighColor(make_color(228, 38, 32, 255));
+			FillEllipse(c, rad, rad);
+			SetHighColor(make_color(255, 225, 220, 215));
+			FillEllipse(BPoint(c.x - rad * 0.32f, c.y - rad * 0.32f),
+				rad * 0.34f, rad * 0.34f);
 		}
 	}
 
@@ -318,9 +350,12 @@ private:
 		menu->Go(screenWhere, true, true, true);
 	}
 
-	int32	fUnreadCount;
-	bool	fDnd;
-	int		fHoverHalf;
+	int32		fUnreadCount;
+	bool		fDnd;
+	int			fHoverHalf;
+	int32		fIconSize;
+	BBitmap*	fControlIcon;
+	BBitmap*	fNotifIcon;
 };
 
 
@@ -337,7 +372,7 @@ extern "C" _EXPORT BView*
 instantiate_deskbar_item(float maxWidth, float maxHeight)
 {
 	float h = maxHeight >= 16.0f ? maxHeight : 16.0f;
-	float w = ceilf(h * 2.25f);
+	float w = ceilf(h * 2.0f + 5.0f);
 	if (maxWidth > 0.0f && w > maxWidth)
 		w = maxWidth;
 	return new(std::nothrow) RenkuShellTrayView(
