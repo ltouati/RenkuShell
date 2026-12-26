@@ -55,7 +55,7 @@
 
 ## Highlights
 
-- **Deskbar-aware everywhere:** Anchors cleanly 8 px from Deskbar in Bottom, Top-Right, Top-Left, and Top layouts, and scales automatically with the system font size.
+- **Native compositor drop shadows & Deskbar-aware anchoring:** Both popovers cast soft Gaussian `app_server` drop shadows (`WindowFlags::SHADOW` / `B_BORDERED_WINDOW_LOOK`), anchor cleanly 8 px from Deskbar in Bottom, Top-Right, Top-Left, and Top layouts, and scale automatically with the system font size.
 - **Zero-polling efficiency:** Both popovers and the Deskbar tray stay at **0.0% idle CPU** — live updates flow over `notification_server` push subscriptions.
 - **Native Light & Dark themes:** Adapts live to RenkuOS Light, Dark, and Automatic appearance changes across all 5 WCAG-AA accent presets.
 - **Extensible SDK:** Drop custom Control Center widgets, Today widgets, declarative JSON notification rules, or executable customizers into `~/config/non-packaged/add-ons/RenkuShell/`.
@@ -70,7 +70,7 @@ Built in Rust with **GPUI (`gpui.rs`)** via [`ltouati/renku-gpui`](https://githu
 
 | Path | Responsibility |
 | :--- | :--- |
-| `src/anchor.rs` | Pure Deskbar-aware popover & drawer geometry solver for all 6 `deskbar_location` positions |
+| `src/anchor.rs` | Pure Deskbar-aware popover & drawer geometry solver for all 6 `deskbar_location` positions and shared `WindowFlags::SHADOW` native drop-shadow flags |
 | `src/devices.rs` | Wi-Fi mesh SSID deduplication, Bluetooth device classification, audio output sorting, and scan progress curve |
 | `src/equalizer.rs` | Pure 6-bar rounded-pill animated equalizer geometry for active media playback |
 | `src/layout.rs` | Timed Do Not Disturb deadline computation and Control Center `layout.json` section ordering/visibility |
