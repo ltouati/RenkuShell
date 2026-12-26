@@ -16,6 +16,8 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShellIcon {
     Wifi,
+    WifiSignal(u8),
+    Ethernet,
     Bluetooth,
     Moon,
     DarkMode,
@@ -60,7 +62,9 @@ pub fn draw_icon_canvas(icon: ShellIcon, size_px: u32, fg: u32, bg: u32) -> AaCa
     let mut c = AaCanvas::new(sz, sz, bg, 0);
 
     match icon {
-        ShellIcon::Wifi => draw_wifi(&mut c, s, fg),
+        ShellIcon::Wifi => draw_wifi(&mut c, s, fg, bg, 3),
+        ShellIcon::WifiSignal(level) => draw_wifi(&mut c, s, fg, bg, level.min(3)),
+        ShellIcon::Ethernet => draw_ethernet(&mut c, s, fg),
         ShellIcon::Bluetooth => draw_bluetooth(&mut c, s, fg),
         ShellIcon::Moon => draw_moon(&mut c, s, fg, bg),
         ShellIcon::DarkMode => draw_dark_mode(&mut c, s, fg, bg),
@@ -106,18 +110,23 @@ fn stroke_arc(c: &mut AaCanvas, arc: ArcSpec) {
     }
 }
 
-fn draw_wifi(c: &mut AaCanvas, s: f32, fg: u32) {
+fn draw_wifi(c: &mut AaCanvas, s: f32, fg: u32, bg: u32, level: u8) {
     let cx = s * 0.5;
     let base_y = s * 0.77;
     let stroke = (s * 0.11).max(1.4);
+    let dim = crate::status::blend_rgb(fg, bg, 0.62);
 
     // Base dot
-    c.fill_circle(cx, base_y, (s * 0.085).max(1.2), fg);
+    c.fill_circle(cx, base_y, (s * 0.085).max(1.2), if level > 0 { fg } else { dim });
 
     // Three concentric upward arcs (-135 deg .. -45 deg in screen coordinates)
     let a0 = -PI * 0.76;
     let a1 = -PI * 0.24;
-    for (rad, segs) in [(s * 0.24, 10), (s * 0.42, 14), (s * 0.60, 16)] {
+    for (idx, (rad, segs)) in [(s * 0.24, 10), (s * 0.42, 14), (s * 0.60, 16)]
+        .into_iter()
+        .enumerate()
+    {
+        let col = if (level as usize) > idx { fg } else { dim };
         stroke_arc(
             c,
             ArcSpec {
@@ -127,11 +136,32 @@ fn draw_wifi(c: &mut AaCanvas, s: f32, fg: u32) {
                 start_rad: a0,
                 end_rad: a1,
                 width: stroke,
-                color: fg,
+                color: col,
                 segments: segs,
             },
         );
     }
+}
+
+fn fill_rect(c: &mut AaCanvas, x0: f32, y0: f32, x1: f32, y1: f32, col: u32) {
+    c.fill_triangle((x0, y0), (x1, y0), (x1, y1), col);
+    c.fill_triangle((x0, y0), (x1, y1), (x0, y1), col);
+}
+
+fn draw_ethernet(c: &mut AaCanvas, s: f32, fg: u32) {
+    let stroke = (s * 0.095).max(1.3);
+    // Top node
+    fill_rect(c, s * 0.36, s * 0.14, s * 0.64, s * 0.36, fg);
+    // Vertical trunk from top node to horizontal bus
+    c.stroke_line(s * 0.50, s * 0.34, s * 0.50, s * 0.54, stroke, fg);
+    // Horizontal bus bar
+    c.stroke_line(s * 0.25, s * 0.54, s * 0.75, s * 0.54, stroke, fg);
+    // Left and right drops to bottom nodes
+    c.stroke_line(s * 0.25, s * 0.54, s * 0.25, s * 0.68, stroke, fg);
+    c.stroke_line(s * 0.75, s * 0.54, s * 0.75, s * 0.68, stroke, fg);
+    // Bottom two LAN nodes
+    fill_rect(c, s * 0.13, s * 0.66, s * 0.37, s * 0.86, fg);
+    fill_rect(c, s * 0.63, s * 0.66, s * 0.87, s * 0.86, fg);
 }
 
 fn draw_bluetooth(c: &mut AaCanvas, s: f32, fg: u32) {
@@ -396,6 +426,10 @@ mod tests {
     fn all_shell_icons_rasterize_non_empty_crisp_coverage() {
         let icons = [
             ShellIcon::Wifi,
+            ShellIcon::WifiSignal(1),
+            ShellIcon::WifiSignal(2),
+            ShellIcon::WifiSignal(3),
+            ShellIcon::Ethernet,
             ShellIcon::Bluetooth,
             ShellIcon::Moon,
             ShellIcon::DarkMode,
@@ -439,5 +473,17 @@ mod tests {
             }
         }
         assert!(diffs >= 10, "expected visible difference between Speaker and SpeakerMuted");
+
+        let weak = draw_icon_canvas(ShellIcon::WifiSignal(1), 20, 0xffffff, 0x336698);
+        let strong = draw_icon_canvas(ShellIcon::WifiSignal(3), 20, 0xffffff, 0x336698);
+        let mut wifi_diffs = 0;
+        for y in 0..20 {
+            for x in 0..20 {
+                if weak.pixel(x, y) != strong.pixel(x, y) {
+                    wifi_diffs += 1;
+                }
+            }
+        }
+        assert!(wifi_diffs >= 10, "expected visible difference between WifiSignal(1) and WifiSignal(3)");
     }
 }

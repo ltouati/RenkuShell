@@ -26,6 +26,10 @@
 #include <MediaTrack.h>
 #include <Message.h>
 #include <Messenger.h>
+#include <NetworkAddress.h>
+#include <NetworkDevice.h>
+#include <NetworkInterface.h>
+#include <NetworkRoster.h>
 #include <Notification.h>
 #include <ParameterWeb.h>
 #include <Path.h>
@@ -336,8 +340,12 @@ find_media_player_window(BMessenger& player, int32* outIndex,
 extern "C" {
 
 struct RenkuShellStatusRaw {
+	uint8_t  network_kind; // 0 = unknown, 1 = ethernet, 2 = wifi
 	uint8_t  wifi_connected;
 	char     wifi_label[64];
+	char     wifi_ssid[64];
+	uint8_t  wifi_signal;
+	uint8_t  wifi_signal_valid;
 	char     ipv4[48];
 	uint8_t  bluetooth_running;
 	float    brightness;
@@ -679,61 +687,130 @@ renku_shell_query_status(RenkuShellStatusRaw* out)
 		}
 	}
 
-	// 6. Active network interface + IPv4 via Haiku SIOCGIFCONF
+	// 6. Real network interface type (Wi-Fi vs Ethernet), SSID & signal strength
+	// via Haiku's official BNetworkRoster / BNetworkInterface / BNetworkDevice.
 	{
-		int sock = ::socket(AF_INET, SOCK_DGRAM, 0);
-		if (sock >= 0) {
-			uint8_t buf[4096];
-			struct ifconf ifc = {};
-			ifc.ifc_len = static_cast<int>(sizeof(buf));
-			ifc.ifc_buf = reinterpret_cast<caddr_t>(buf);
+		BNetworkRoster& roster = BNetworkRoster::Default();
+		BNetworkInterface iface;
+		uint32 cookie = 0;
 
-			if (ioctl(sock, SIOCGIFCONF, &ifc, sizeof(ifc)) == 0
-				&& ifc.ifc_len > 0) {
-				size_t len = static_cast<size_t>(ifc.ifc_len);
-				if (len > sizeof(buf))
-					len = sizeof(buf);
-				size_t offset = 0;
-				while (offset + sizeof(struct ifreq) <= len) {
-					const auto* cur = reinterpret_cast<const struct ifreq*>(buf + offset);
-					size_t step = _SIZEOF_ADDR_IFREQ(*cur);
-					if (step < sizeof(struct ifreq))
-						step = sizeof(struct ifreq);
-					if (offset + step > len)
-						break;
-					offset += step;
+		int32 bestScore = -1;
+		char bestName[IF_NAMESIZE] = {};
+		char bestIpv4[INET_ADDRSTRLEN] = {};
+		uint8_t bestKind = 0;
+		bool bestConnected = false;
 
-					struct ifreq req = {};
-					copy_str(req.ifr_name, sizeof(req.ifr_name), cur->ifr_name);
-					if (ioctl(sock, SIOCGIFFLAGS, &req, sizeof(req)) != 0)
-						continue;
-					if ((req.ifr_flags & IFF_LOOPBACK) != 0)
-						continue;
-					if ((req.ifr_flags & IFF_UP) == 0)
-						continue;
+		while (roster.GetNextInterface(&cookie, iface) == B_OK) {
+			uint32 flags = iface.Flags();
+			if ((flags & IFF_LOOPBACK) != 0)
+				continue;
 
-					struct ifreq addrReq = {};
-					copy_str(addrReq.ifr_name, sizeof(addrReq.ifr_name), cur->ifr_name);
-					if (ioctl(sock, SIOCGIFADDR, &addrReq, sizeof(addrReq)) != 0)
-						continue;
-					if (addrReq.ifr_addr.sa_family != AF_INET)
-						continue;
+			const char* ifName = iface.Name();
+			if (ifName == nullptr || ifName[0] == '\0')
+				continue;
 
-					const auto* sin = reinterpret_cast<const struct sockaddr_in*>(
-						&addrReq.ifr_addr);
-					char ip[INET_ADDRSTRLEN] = {};
-					if (inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip)) != nullptr) {
-						out->wifi_connected = 1;
-						copy_str(out->ipv4, sizeof(out->ipv4), ip);
-						const char* nm = cur->ifr_name;
-						if (std::strncmp(nm, "/dev/net/", 9) == 0)
-							nm += 9;
-						copy_str(out->wifi_label, sizeof(out->wifi_label), nm);
-						break;
+			BNetworkDevice device(ifName);
+			bool isWireless = device.IsWireless();
+			bool isEthernet = !isWireless && device.IsEthernet();
+			bool isUp = (flags & IFF_UP) != 0;
+			bool hasLink = (flags & IFF_LINK) != 0;
+
+			char ipv4Buf[INET_ADDRSTRLEN] = {};
+			bool hasIpv4 = false;
+			int32 addrIdx = iface.FindFirstAddress(AF_INET);
+			if (addrIdx >= 0) {
+				BNetworkInterfaceAddress ifAddr;
+				if (iface.GetAddressAt(addrIdx, ifAddr) == B_OK
+					&& !ifAddr.Address().IsEmpty()) {
+					BString s = ifAddr.Address().ToString(false);
+					if (s.Length() > 0 && s != "0.0.0.0") {
+						copy_str(ipv4Buf, sizeof(ipv4Buf), s.String());
+						hasIpv4 = true;
 					}
 				}
 			}
-			::close(sock);
+
+			int32 score = 0;
+			if (isUp && hasLink && hasIpv4)
+				score = 100;
+			else if (isUp && hasIpv4)
+				score = 80;
+			else if (isUp && hasLink)
+				score = 40;
+			else if (isUp)
+				score = 10;
+
+			if (isWireless)
+				score += 2;
+			else if (isEthernet)
+				score += 1;
+
+			if (score > bestScore) {
+				bestScore = score;
+				copy_str(bestName, sizeof(bestName), ifName);
+				copy_str(bestIpv4, sizeof(bestIpv4), ipv4Buf);
+				bestKind = isWireless ? 2 : (isEthernet ? 1 : 0);
+				bestConnected = isUp && (hasIpv4 || hasLink);
+			}
+		}
+
+		if (bestScore >= 0) {
+			out->network_kind = bestKind;
+			out->wifi_connected = bestConnected ? 1 : 0;
+			copy_str(out->ipv4, sizeof(out->ipv4), bestIpv4);
+			const char* nm = bestName;
+			if (std::strncmp(nm, "/dev/net/", 9) == 0)
+				nm += 9;
+			copy_str(out->wifi_label, sizeof(out->wifi_label), nm);
+
+			if (bestKind == 2) {
+				BNetworkDevice device(bestName);
+				uint32 assocCookie = 0;
+				wireless_network assocNet = {};
+				if (device.GetNextAssociatedNetwork(assocCookie, assocNet) == B_OK) {
+					if (assocNet.name[0] != '\0') {
+						char ssidBuf[33] = {};
+						std::memcpy(ssidBuf, assocNet.name, 32);
+						copy_str(out->wifi_ssid, sizeof(out->wifi_ssid), ssidBuf);
+					}
+					if (assocNet.signal_strength > 0) {
+						out->wifi_signal = std::min<uint8_t>(assocNet.signal_strength, 100);
+						out->wifi_signal_valid = 1;
+					}
+
+					// Some drivers return empty name or zero RSSI from station info;
+					// consult the cached scan table (non-blocking) by BSSID to fill.
+					if (out->wifi_ssid[0] == '\0' || out->wifi_signal_valid == 0) {
+						wireless_network* nets = nullptr;
+						uint32 netCount = 0;
+						if (device.GetNetworks(nets, netCount) == B_OK && nets != nullptr) {
+							for (uint32 j = 0; j < netCount; ++j) {
+								bool sameBssid = !assocNet.address.IsEmpty()
+									&& nets[j].address == assocNet.address;
+								bool sameSsid = out->wifi_ssid[0] != '\0'
+									&& std::strncmp(nets[j].name, out->wifi_ssid, 32) == 0;
+								if (sameBssid || sameSsid) {
+									if (out->wifi_ssid[0] == '\0' && nets[j].name[0] != '\0') {
+										char ssidBuf[33] = {};
+										std::memcpy(ssidBuf, nets[j].name, 32);
+										copy_str(out->wifi_ssid, sizeof(out->wifi_ssid), ssidBuf);
+									}
+									if (nets[j].signal_strength > 0) {
+										uint8_t sig = std::min<uint8_t>(nets[j].signal_strength, 100);
+										if (sameBssid || sig > out->wifi_signal) {
+											out->wifi_signal = sig;
+											out->wifi_signal_valid = 1;
+										}
+									}
+									if (sameBssid)
+										break;
+								}
+							}
+							delete[] nets;
+						}
+					}
+				}
+			}
 		}
 	}
 

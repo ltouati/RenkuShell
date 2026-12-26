@@ -21,6 +21,7 @@ fn main() {
             .include(format!("{}/drivers", inc_os))
             .include(format!("{}/interface", inc_os))
             .include(format!("{}/media", inc_os))
+            .include(format!("{}/net", inc_os))
             .include(format!("{}/storage", inc_os))
             .include(format!("{}/support", inc_os))
             .flag("-std=c++17")
@@ -29,6 +30,7 @@ fn main() {
             .flag("-Wextra")
             .compile("renku_shell_bridge");
         println!("cargo:rustc-link-lib=be");
+        println!("cargo:rustc-link-lib=bnetapi");
         println!("cargo:rustc-link-lib=media");
         println!("cargo:rustc-link-lib=network");
     }

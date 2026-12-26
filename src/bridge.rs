@@ -7,6 +7,8 @@ use crate::anchor::DesktopLayout;
 #[cfg(target_os = "haiku")]
 use crate::notifications::{NotificationItem, NotificationKind};
 use crate::notifications::NotificationSnapshot;
+#[cfg(target_os = "haiku")]
+use crate::status::NetworkKind;
 use crate::status::SystemStatus;
 
 #[cfg(target_os = "haiku")]
@@ -16,8 +18,12 @@ mod sys {
 
     #[repr(C)]
     pub struct RenkuShellStatusRaw {
+        pub network_kind: u8,
         pub wifi_connected: u8,
         pub wifi_label: [c_char; 64],
+        pub wifi_ssid: [c_char; 64],
+        pub wifi_signal: u8,
+        pub wifi_signal_valid: u8,
         pub ipv4: [c_char; 48],
         pub bluetooth_running: u8,
         pub brightness: f32,
@@ -45,8 +51,12 @@ mod sys {
     impl Default for RenkuShellStatusRaw {
         fn default() -> Self {
             Self {
+                network_kind: 0,
                 wifi_connected: 0,
                 wifi_label: [0; 64],
+                wifi_ssid: [0; 64],
+                wifi_signal: 0,
+                wifi_signal_valid: 0,
                 ipv4: [0; 48],
                 bluetooth_running: 0,
                 brightness: 0.75,
@@ -326,9 +336,17 @@ pub fn query_status() -> SystemStatus {
     {
         let mut raw = sys::RenkuShellStatusRaw::default();
         if unsafe { sys::renku_shell_query_status(&mut raw) == 0 } {
+            let network_kind = match raw.network_kind {
+                1 => NetworkKind::Ethernet,
+                2 => NetworkKind::Wifi,
+                _ => NetworkKind::Unknown,
+            };
             return SystemStatus {
+                network_kind,
                 wifi_connected: raw.wifi_connected != 0,
                 wifi_label: unsafe { sys::c_buf_to_string(&raw.wifi_label) },
+                wifi_ssid: unsafe { sys::c_buf_to_string(&raw.wifi_ssid) },
+                wifi_signal: (raw.wifi_signal_valid != 0).then_some(raw.wifi_signal.min(100)),
                 ipv4: unsafe { sys::c_buf_to_string(&raw.ipv4) },
                 bluetooth_running: raw.bluetooth_running != 0,
                 brightness: raw.brightness,

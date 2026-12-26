@@ -21,7 +21,9 @@ use renku_shell::i18n::Catalog;
 use renku_shell::icons::{ShellIcon, icon_image};
 use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, toggle_acquire};
 use renku_shell::media_thumb::{is_video_path, load_media_preview, parse_file_uri};
-use renku_shell::status::{SystemStatus, blend_rgb, contrast_on, ensure_white_text_accent};
+use renku_shell::status::{
+    NetworkKind, SystemStatus, blend_rgb, contrast_on, ensure_white_text_accent,
+};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -379,6 +381,46 @@ impl Render for ControlCenterView {
             panel_text
         };
 
+        let net_title = self.status.network_title(&self.catalog);
+        let net_signal_pct = self.status.wifi_signal_percent();
+        let net_icon = match self.status.network_kind {
+            NetworkKind::Ethernet => ShellIcon::Ethernet,
+            NetworkKind::Wifi => {
+                if self.status.wifi_connected && net_signal_pct.is_some() {
+                    ShellIcon::WifiSignal(self.status.wifi_signal_bars())
+                } else {
+                    ShellIcon::Wifi
+                }
+            }
+            NetworkKind::Unknown => ShellIcon::Wifi,
+        };
+
+        let mut net_title_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_baseline()
+            .justify_between()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(m.plain_font))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(panel_text))
+                    .child(SharedString::from(net_title)),
+            );
+        if let Some(sig) = net_signal_pct {
+            net_title_row = net_title_row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(m.sub_font))
+                    .text_color(rgb(muted))
+                    .child(format!("{sig}%")),
+            );
+        }
+
         let connectivity_card = div()
             .flex_1()
             .min_w(px(0.0))
@@ -418,7 +460,7 @@ impl Render for ControlCenterView {
                             .justify_center()
                             .child(
                                 img(icon_image(
-                                    ShellIcon::Wifi,
+                                    net_icon,
                                     icon_lg,
                                     wifi_icon_fg,
                                     wifi_circle_bg,
@@ -434,17 +476,7 @@ impl Render for ControlCenterView {
                             .overflow_hidden()
                             .flex()
                             .flex_col()
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(px(m.plain_font))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(panel_text))
-                                    .child(SharedString::from(
-                                        self.catalog.tr("Network").to_string(),
-                                    )),
-                            )
+                            .child(net_title_row)
                             .child(
                                 div()
                                     .overflow_hidden()

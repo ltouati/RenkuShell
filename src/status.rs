@@ -8,10 +8,23 @@
 
 use crate::i18n::Catalog;
 
+/// Real hardware type of the primary network interface (from Haiku's
+/// `BNetworkDevice::IsWireless()` / `IsEthernet()`, never guessed from path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetworkKind {
+    #[default]
+    Unknown,
+    Ethernet,
+    Wifi,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SystemStatus {
+    pub network_kind: NetworkKind,
     pub wifi_connected: bool,
     pub wifi_label: String,
+    pub wifi_ssid: String,
+    pub wifi_signal: Option<u8>,
     pub ipv4: String,
     pub bluetooth_running: bool,
     pub brightness: f32,
@@ -39,8 +52,11 @@ pub struct SystemStatus {
 impl Default for SystemStatus {
     fn default() -> Self {
         Self {
+            network_kind: NetworkKind::Unknown,
             wifi_connected: false,
             wifi_label: String::new(),
+            wifi_ssid: String::new(),
+            wifi_signal: None,
             ipv4: String::new(),
             bluetooth_running: false,
             brightness: 0.75,
@@ -110,13 +126,53 @@ impl SystemStatus {
             (None, None) => catalog.tr("Media Player").to_string(),
         }
     }
-    /// Human-friendly network subtitle that never exposes raw kernel driver
-    /// device paths like `virtio/0` or `ipro1000/0`.
+    /// Real interface title (`Wi-Fi`, `Ethernet`, or `Network` fallback).
+    pub fn network_title(&self, catalog: &Catalog) -> String {
+        match self.network_kind {
+            NetworkKind::Wifi => catalog.tr("Wi-Fi").to_string(),
+            NetworkKind::Ethernet => catalog.tr("Ethernet").to_string(),
+            NetworkKind::Unknown => catalog.tr("Network").to_string(),
+        }
+    }
+
+    /// Human-friendly network subtitle: active Wi-Fi SSID when wireless,
+    /// localized "Connected" for Ethernet, or "Offline" when disconnected.
     pub fn network_subtitle(&self, catalog: &Catalog) -> String {
         if !self.wifi_connected {
             return catalog.tr("Offline").to_string();
         }
-        human_network_label(&self.wifi_label, &self.ipv4, catalog)
+        match self.network_kind {
+            NetworkKind::Wifi => {
+                let ssid = self.wifi_ssid.trim();
+                if !ssid.is_empty() {
+                    ssid.to_string()
+                } else {
+                    catalog.tr("Connected").to_string()
+                }
+            }
+            NetworkKind::Ethernet => catalog.tr("Connected").to_string(),
+            NetworkKind::Unknown => human_network_label(&self.wifi_label, &self.ipv4, catalog),
+        }
+    }
+
+    /// Clamped Wi-Fi signal strength percentage (`0..=100`) when connected on
+    /// a wireless interface with signal telemetry available.
+    pub fn wifi_signal_percent(&self) -> Option<u8> {
+        if self.network_kind == NetworkKind::Wifi && self.wifi_connected {
+            self.wifi_signal.map(|s| s.min(100))
+        } else {
+            None
+        }
+    }
+
+    /// Discrete `0..=3` signal-strength level for the Wi-Fi icon arcs.
+    pub fn wifi_signal_bars(&self) -> u8 {
+        match self.wifi_signal_percent() {
+            Some(0) | None => 0,
+            Some(1..=33) => 1,
+            Some(34..=66) => 2,
+            Some(_) => 3,
+        }
     }
 
     /// Human-friendly audio output subtitle that hides raw device paths.
@@ -143,7 +199,12 @@ impl SystemStatus {
                 suffix
             ));
         }
-        parts.push(self.network_subtitle(catalog));
+        let net_sub = self.network_subtitle(catalog);
+        if let Some(sig) = self.wifi_signal_percent() {
+            parts.push(format!("{net_sub} ({sig}%)"));
+        } else {
+            parts.push(net_sub);
+        }
         parts.join(" · ")
     }
 
@@ -417,5 +478,64 @@ mod tests {
         st.media_album = "4K Demos".to_string();
         assert_eq!(st.media_display_name(&fr), "Cockatoo Flight");
         assert_eq!(st.media_subtitle(&fr), "Nature Lab · 4K Demos");
+    }
+
+    #[test]
+    fn reports_real_network_interface_wifi_ssid_and_signal_strength() {
+        let en = Catalog::for_locale("en_US.UTF-8");
+        let fr = Catalog::for_locale("fr_FR.UTF-8");
+
+        // Connected Wi-Fi (b43ac/0) shows Wi-Fi title, real SSID, and 80% -> 3 bars
+        let wifi = SystemStatus {
+            network_kind: NetworkKind::Wifi,
+            wifi_connected: true,
+            wifi_label: "b43ac/0".into(),
+            wifi_ssid: "WIFI_DES_TOUATI".into(),
+            wifi_signal: Some(80),
+            ipv4: "192.168.86.33".into(),
+            ..SystemStatus::default()
+        };
+        assert_eq!(wifi.network_title(&en), "Wi-Fi");
+        assert_eq!(wifi.network_subtitle(&en), "WIFI_DES_TOUATI");
+        assert_eq!(wifi.wifi_signal_percent(), Some(80));
+        assert_eq!(wifi.wifi_signal_bars(), 3);
+        assert_eq!(
+            wifi.summary_line(&en),
+            "RenkuOS · WIFI_DES_TOUATI (80%)"
+        );
+
+        // Weak and medium Wi-Fi signal bar thresholds
+        let mut weak = wifi.clone();
+        weak.wifi_signal = Some(22);
+        assert_eq!(weak.wifi_signal_bars(), 1);
+        weak.wifi_signal = Some(50);
+        assert_eq!(weak.wifi_signal_bars(), 2);
+        weak.wifi_signal = Some(130);
+        assert_eq!(weak.wifi_signal_percent(), Some(100));
+        assert_eq!(weak.wifi_signal_bars(), 3);
+
+        // Disconnected Wi-Fi still identifies real hardware as Wi-Fi + Offline
+        let wifi_off = SystemStatus {
+            network_kind: NetworkKind::Wifi,
+            wifi_connected: false,
+            ..SystemStatus::default()
+        };
+        assert_eq!(wifi_off.network_title(&fr), "Wi-Fi");
+        assert_eq!(wifi_off.network_subtitle(&fr), "Hors ligne");
+        assert_eq!(wifi_off.wifi_signal_percent(), None);
+        assert_eq!(wifi_off.wifi_signal_bars(), 0);
+
+        // Connected wired Ethernet shows Ethernet title + Connected subtitle
+        let eth = SystemStatus {
+            network_kind: NetworkKind::Ethernet,
+            wifi_connected: true,
+            wifi_label: "virtio/0".into(),
+            ipv4: "10.0.2.15".into(),
+            ..SystemStatus::default()
+        };
+        assert_eq!(eth.network_title(&en), "Ethernet");
+        assert_eq!(eth.network_subtitle(&en), "Connected");
+        assert_eq!(eth.network_subtitle(&fr), "Connecté");
+        assert_eq!(eth.wifi_signal_percent(), None);
     }
 }
