@@ -32,6 +32,8 @@ mod sys {
         pub battery_percent: u8,
         pub battery_charging: u8,
         pub media_player_running: u8,
+        pub media_playing: u8,
+        pub media_title: [c_char; 96],
         pub dnd_enabled: u8,
         pub dark_mode: u8,
     }
@@ -55,6 +57,8 @@ mod sys {
                 battery_percent: 0,
                 battery_charging: 0,
                 media_player_running: 0,
+                media_playing: 0,
+                media_title: [0; 96],
                 dnd_enabled: 0,
                 dark_mode: 0,
             }
@@ -325,6 +329,8 @@ pub fn query_status() -> SystemStatus {
                 battery_percent: raw.battery_percent,
                 battery_charging: raw.battery_charging != 0,
                 media_player_running: raw.media_player_running != 0,
+                media_playing: raw.media_playing != 0,
+                media_title: unsafe { sys::c_buf_to_string(&raw.media_title) },
                 dnd_enabled: raw.dnd_enabled != 0,
                 dark_mode: raw.dark_mode != 0,
             };
@@ -333,14 +339,22 @@ pub fn query_status() -> SystemStatus {
     SystemStatus::default()
 }
 
-pub fn media_control(next_track: bool) -> bool {
+/// Action sent to Haiku's `MediaPlayer` via its official `MainWin` scripting API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaAction {
+    TogglePlayPause = 0,
+    NextTrack = 1,
+    PrevTrack = 2,
+}
+
+pub fn media_control(action: MediaAction) -> bool {
     #[cfg(target_os = "haiku")]
     {
-        unsafe { sys::renku_shell_media_control(i32::from(next_track)) == 0 }
+        unsafe { sys::renku_shell_media_control(action as i32) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
     {
-        let _ = next_track;
+        let _ = action;
         false
     }
 }

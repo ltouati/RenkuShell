@@ -26,6 +26,8 @@ pub struct SystemStatus {
     pub battery_percent: u8,
     pub battery_charging: bool,
     pub media_player_running: bool,
+    pub media_playing: bool,
+    pub media_title: String,
     pub dnd_enabled: bool,
     pub dark_mode: bool,
 }
@@ -49,6 +51,8 @@ impl Default for SystemStatus {
             battery_percent: 100,
             battery_charging: false,
             media_player_running: false,
+            media_playing: false,
+            media_title: String::new(),
             dnd_enabled: false,
             dark_mode: false,
         }
@@ -56,6 +60,19 @@ impl Default for SystemStatus {
 }
 
 impl SystemStatus {
+    /// Friendly subtitle for the Now Playing card (live track title when
+    /// loaded, otherwise localized "Media Player").
+    pub fn media_subtitle(&self, catalog: &Catalog) -> String {
+        let trimmed = self.media_title.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("MediaPlayer")
+            || trimmed.eq_ignore_ascii_case("Media Player")
+        {
+            catalog.tr("Media Player").to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
     /// Human-friendly network subtitle that never exposes raw kernel driver
     /// device paths like `virtio/0` or `ipro1000/0`.
     pub fn network_subtitle(&self, catalog: &Catalog) -> String {
@@ -343,5 +360,16 @@ mod tests {
         );
         // Already-strong RenkuOS steel blue (#336698) is preserved untouched
         assert_eq!(ensure_white_text_accent(0x336698), 0x336698);
+    }
+
+    #[test]
+    fn media_subtitle_shows_live_track_or_falls_back_cleanly() {
+        let fr = Catalog::for_locale("fr_FR.UTF-8");
+        let mut st = SystemStatus::default();
+        assert_eq!(st.media_subtitle(&fr), "Lecteur multimédia");
+        st.media_title = "MediaPlayer".to_string();
+        assert_eq!(st.media_subtitle(&fr), "Lecteur multimédia");
+        st.media_title = "32_audio_pcm.wav".to_string();
+        assert_eq!(st.media_subtitle(&fr), "32_audio_pcm.wav");
     }
 }

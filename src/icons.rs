@@ -23,6 +23,9 @@ pub enum ShellIcon {
     Speaker,
     SpeakerMuted,
     PlayPause,
+    Play,
+    Pause,
+    PrevTrack,
     NextTrack,
     Bell,
 }
@@ -63,6 +66,9 @@ pub fn draw_icon_canvas(icon: ShellIcon, size_px: u32, fg: u32, bg: u32) -> AaCa
         ShellIcon::Speaker => draw_speaker(&mut c, s, fg, false),
         ShellIcon::SpeakerMuted => draw_speaker(&mut c, s, fg, true),
         ShellIcon::PlayPause => draw_play_pause(&mut c, s, fg),
+        ShellIcon::Play => draw_play(&mut c, s, fg),
+        ShellIcon::Pause => draw_pause(&mut c, s, fg),
+        ShellIcon::PrevTrack => draw_prev_track(&mut c, s, fg),
         ShellIcon::NextTrack => draw_next_track(&mut c, s, fg),
         ShellIcon::Bell => draw_bell(&mut c, s, fg),
     }
@@ -266,6 +272,34 @@ fn draw_play_pause(c: &mut AaCanvas, s: f32, fg: u32) {
     c.stroke_line(s * 0.84, s * 0.25, s * 0.84, s * 0.75, stroke, fg);
 }
 
+fn draw_play(c: &mut AaCanvas, s: f32, fg: u32) {
+    c.fill_triangle(
+        (s * 0.24, s * 0.18),
+        (s * 0.82, s * 0.50),
+        (s * 0.24, s * 0.82),
+        fg,
+    );
+}
+
+fn draw_pause(c: &mut AaCanvas, s: f32, fg: u32) {
+    let stroke = (s * 0.18).max(2.2);
+    c.stroke_line(s * 0.34, s * 0.22, s * 0.34, s * 0.78, stroke, fg);
+    c.stroke_line(s * 0.66, s * 0.22, s * 0.66, s * 0.78, stroke, fg);
+}
+
+fn draw_prev_track(c: &mut AaCanvas, s: f32, fg: u32) {
+    // Vertical bar on left
+    let stroke = (s * 0.13).max(1.7);
+    c.stroke_line(s * 0.22, s * 0.24, s * 0.22, s * 0.76, stroke, fg);
+    // Left-pointing triangle
+    c.fill_triangle(
+        (s * 0.82, s * 0.22),
+        (s * 0.36, s * 0.50),
+        (s * 0.82, s * 0.78),
+        fg,
+    );
+}
+
 fn draw_next_track(c: &mut AaCanvas, s: f32, fg: u32) {
     // Forward triangle
     c.fill_triangle(
@@ -334,6 +368,9 @@ mod tests {
             ShellIcon::Speaker,
             ShellIcon::SpeakerMuted,
             ShellIcon::PlayPause,
+            ShellIcon::Play,
+            ShellIcon::Pause,
+            ShellIcon::PrevTrack,
             ShellIcon::NextTrack,
             ShellIcon::Bell,
         ];

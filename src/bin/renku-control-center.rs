@@ -9,8 +9,7 @@
 use gpui::{
     App, AppContext, Application, Bounds, Context, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowKind, WindowOptions, div, img,
-    point, px, rgb, size,
+    Styled, Window, WindowBounds, WindowKind, WindowOptions, div, img, point, px, rgb, size,
 };
 use renku_kit::{
     B_DARKEN_2_TINT, ControlState, HaikuTheme, SliderState, renku_smooth_slider, tint_color,
@@ -179,6 +178,17 @@ impl ControlCenterView {
         cx.quit();
     }
 
+    fn trigger_media(&mut self, action: bridge::MediaAction, cx: &mut Context<Self>) {
+        let ok = bridge::media_control(action);
+        if ok {
+            let refreshed = bridge::query_status();
+            self.status.media_player_running = refreshed.media_player_running;
+            self.status.media_playing = refreshed.media_playing;
+            self.status.media_title = refreshed.media_title;
+        }
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" {
             cx.quit();
@@ -302,9 +312,13 @@ impl Render for ControlCenterView {
                     .flex_row()
                     .items_center()
                     .gap(px(gap_sm))
-                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                        this.open_app("/boot/system/preferences/Network", cx);
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.open_app("/boot/system/preferences/Network", cx);
+                        }),
+                    )
                     .child(
                         div()
                             .w(px(circle_lg))
@@ -362,9 +376,13 @@ impl Render for ControlCenterView {
                     .flex_row()
                     .items_center()
                     .gap(px(gap_sm))
-                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                        this.open_app("/boot/system/preferences/Bluetooth", cx);
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.open_app("/boot/system/preferences/Bluetooth", cx);
+                        }),
+                    )
                     .child(
                         div()
                             .w(px(circle_lg))
@@ -437,7 +455,13 @@ impl Render for ControlCenterView {
             .flex_row()
             .items_center()
             .gap(px(gap_sm))
-            .on_click(cx.listener(|this, _ev, _win, cx| this.toggle_dnd(cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    this.toggle_dnd(cx);
+                }),
+            )
             .child(
                 div()
                     .w(px(circle_sm))
@@ -505,7 +529,13 @@ impl Render for ControlCenterView {
                     .justify_center()
                     .items_center()
                     .gap(px(4.0))
-                    .on_click(cx.listener(|this, _ev, _win, cx| this.toggle_dark_mode(cx)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.toggle_dark_mode(cx);
+                        }),
+                    )
                     .child(
                         img(icon_image(ShellIcon::DarkMode, icon_md, dark_fg, dark_tile_bg))
                             .w(px(icon_md as f32))
@@ -541,7 +571,13 @@ impl Render for ControlCenterView {
                     .justify_center()
                     .items_center()
                     .gap(px(4.0))
-                    .on_click(cx.listener(|this, _ev, _win, cx| this.toggle_night_shift(cx)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.toggle_night_shift(cx);
+                        }),
+                    )
                     .child(
                         img(icon_image(ShellIcon::Sun, icon_md, ns_fg, ns_tile_bg))
                             .w(px(icon_md as f32))
@@ -729,58 +765,126 @@ impl Render for ControlCenterView {
                             .border_color(rgb(card_border))
                             .text_size(px((m.sub_font - 0.5).max(10.0)))
                             .text_color(rgb(panel_text))
-                            .on_click(cx.listener(|this, _ev, _win, cx| this.toggle_mute(cx)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_mute(cx);
+                                }),
+                            )
                             .child(format!("{}%", self.status.volume_percent())),
                     ),
             )
             .child(volume_slider);
 
-        // Row 4: Media Player
-        let mut media_actions = div().flex().flex_row().items_center().gap(px(6.0));
+        // Row 4: Media Player (Prev, Play/Pause, Next via official MainWin scripting)
+        let btn_hover = if is_dark { 0x525252 } else { 0xd8d8d8 };
+        let media_btn_w = (30.0 * font_scale).round();
+        let media_btn_h = (26.0 * font_scale).round();
+        let media_icon_sz = (14.0 * font_scale).round() as u32;
+        let play_pause_icon = if self.status.media_playing {
+            ShellIcon::Pause
+        } else {
+            ShellIcon::Play
+        };
+
+        let mut media_actions = div().flex().flex_row().items_center().gap(px(6.0)).flex_shrink_0();
         if self.status.media_player_running {
             media_actions = media_actions
                 .child(
                     div()
-                        .id("cc-media-playpause")
+                        .id("cc-media-prev")
                         .cursor_pointer()
-                        .w(px(28.0))
-                        .h(px(24.0))
+                        .w(px(media_btn_w))
+                        .h(px(media_btn_h))
                         .rounded(px(3.0))
                         .bg(rgb(btn_bg))
+                        .hover(|s| s.bg(rgb(btn_hover)))
                         .border_1()
                         .border_color(rgb(card_border))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .on_click(cx.listener(|_this, _ev, _win, _cx| {
-                            let _ = bridge::media_control(false);
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.trigger_media(bridge::MediaAction::PrevTrack, cx);
+                            }),
+                        )
                         .child(
-                            img(icon_image(ShellIcon::PlayPause, 14, panel_text, btn_bg))
-                                .w(px(14.0))
-                                .h(px(14.0)),
+                            img(icon_image(
+                                ShellIcon::PrevTrack,
+                                media_icon_sz,
+                                panel_text,
+                                btn_bg,
+                            ))
+                            .w(px(media_icon_sz as f32))
+                            .h(px(media_icon_sz as f32)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("cc-media-playpause")
+                        .cursor_pointer()
+                        .w(px(media_btn_w))
+                        .h(px(media_btn_h))
+                        .rounded(px(3.0))
+                        .bg(rgb(btn_bg))
+                        .hover(|s| s.bg(rgb(btn_hover)))
+                        .border_1()
+                        .border_color(rgb(card_border))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.trigger_media(bridge::MediaAction::TogglePlayPause, cx);
+                            }),
+                        )
+                        .child(
+                            img(icon_image(
+                                play_pause_icon,
+                                media_icon_sz,
+                                panel_text,
+                                btn_bg,
+                            ))
+                            .w(px(media_icon_sz as f32))
+                            .h(px(media_icon_sz as f32)),
                         ),
                 )
                 .child(
                     div()
                         .id("cc-media-next")
                         .cursor_pointer()
-                        .w(px(28.0))
-                        .h(px(24.0))
+                        .w(px(media_btn_w))
+                        .h(px(media_btn_h))
                         .rounded(px(3.0))
                         .bg(rgb(btn_bg))
+                        .hover(|s| s.bg(rgb(btn_hover)))
                         .border_1()
                         .border_color(rgb(card_border))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .on_click(cx.listener(|_this, _ev, _win, _cx| {
-                            let _ = bridge::media_control(true);
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.trigger_media(bridge::MediaAction::NextTrack, cx);
+                            }),
+                        )
                         .child(
-                            img(icon_image(ShellIcon::NextTrack, 14, panel_text, btn_bg))
-                                .w(px(14.0))
-                                .h(px(14.0)),
+                            img(icon_image(
+                                ShellIcon::NextTrack,
+                                media_icon_sz,
+                                panel_text,
+                                btn_bg,
+                            ))
+                            .w(px(media_icon_sz as f32))
+                            .h(px(media_icon_sz as f32)),
                         ),
                 );
         } else {
@@ -792,17 +896,23 @@ impl Render for ControlCenterView {
                     .py(px(4.0))
                     .rounded(px(3.0))
                     .bg(rgb(btn_bg))
+                    .hover(|s| s.bg(rgb(btn_hover)))
                     .border_1()
                     .border_color(rgb(card_border))
                     .text_size(px(m.sub_font))
                     .text_color(rgb(panel_text))
-                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                        this.open_app("/boot/system/apps/MediaPlayer", cx);
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.open_app("/boot/system/apps/MediaPlayer", cx);
+                        }),
+                    )
                     .child(SharedString::from(self.catalog.tr("Open").to_string())),
             );
         }
 
+        let media_subtitle = self.status.media_subtitle(&self.catalog);
         let media_card = div()
             .w_full()
             .p(px(card_pad))
@@ -818,11 +928,14 @@ impl Render for ControlCenterView {
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.0))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
                     .child(
                         div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_size(px(m.plain_font))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(rgb(panel_text))
@@ -832,11 +945,11 @@ impl Render for ControlCenterView {
                     )
                     .child(
                         div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_size(px(m.sub_font))
                             .text_color(rgb(muted))
-                            .child(SharedString::from(
-                                self.catalog.tr("Media Player").to_string(),
-                            )),
+                            .child(media_subtitle),
                     ),
             )
             .child(media_actions);
@@ -882,9 +995,13 @@ impl Render for ControlCenterView {
                     .border_color(rgb(card_border))
                     .text_size(px(m.sub_font))
                     .text_color(rgb(panel_text))
-                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                        this.open_app("/boot/system/preferences/Appearance", cx);
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.open_app("/boot/system/preferences/Appearance", cx);
+                        }),
+                    )
                     .child(SharedString::from(
                         self.catalog.tr("Appearance").to_string(),
                     )),

@@ -169,6 +169,44 @@ struct MixerControls {
 	}
 };
 
+static bool
+find_media_player_window(BMessenger& player, int32* outIndex, bool* outPlaying,
+	char* outTitle, size_t titleCap)
+{
+	if (!player.IsValid())
+		return false;
+
+	// Probe up to 8 MediaPlayer windows to locate the active MainWin (skipping
+	// Playlist / Info / Settings windows which do not expose IsPlaying).
+	for (int32 i = 0; i < 8; ++i) {
+		BMessage req(B_GET_PROPERTY);
+		req.AddSpecifier("IsPlaying");
+		req.AddSpecifier("Window", i);
+		BMessage reply;
+		bool playing = false;
+		if (player.SendMessage(&req, &reply, kIpcTimeout, kIpcTimeout) == B_OK
+			&& reply.FindBool("result", &playing) == B_OK) {
+			if (outIndex != nullptr)
+				*outIndex = i;
+			if (outPlaying != nullptr)
+				*outPlaying = playing;
+			if (outTitle != nullptr && titleCap > 0) {
+				BMessage tReq(B_GET_PROPERTY);
+				tReq.AddSpecifier("Title");
+				tReq.AddSpecifier("Window", i);
+				BMessage tReply;
+				const char* title = nullptr;
+				if (player.SendMessage(&tReq, &tReply, kIpcTimeout, kIpcTimeout) == B_OK
+					&& tReply.FindString("result", &title) == B_OK) {
+					copy_str(outTitle, titleCap, title);
+				}
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
 } // namespace
 
 extern "C" {
@@ -190,6 +228,8 @@ struct RenkuShellStatusRaw {
 	uint8_t  battery_percent;
 	uint8_t  battery_charging;
 	uint8_t  media_player_running;
+	uint8_t  media_playing;
+	char     media_title[96];
 	uint8_t  dnd_enabled;
 	uint8_t  dark_mode;
 };
@@ -599,10 +639,18 @@ renku_shell_query_status(RenkuShellStatusRaw* out)
 		}
 	}
 
-	// 8. Bluetooth & MediaPlayer running status
+	// 8. Bluetooth & MediaPlayer running status + live playback/title state
 	if (be_roster != nullptr) {
 		out->bluetooth_running = be_roster->IsRunning(kBluetoothServerSig) ? 1 : 0;
 		out->media_player_running = be_roster->IsRunning(kMediaPlayerSig) ? 1 : 0;
+		if (out->media_player_running != 0) {
+			BMessenger player(kMediaPlayerSig);
+			bool playing = false;
+			if (find_media_player_window(player, nullptr, &playing,
+					out->media_title, sizeof(out->media_title))) {
+				out->media_playing = playing ? 1 : 0;
+			}
+		}
 	}
 
 	return 0;
@@ -611,13 +659,25 @@ renku_shell_query_status(RenkuShellStatusRaw* out)
 int32_t
 renku_shell_media_control(int32_t action)
 {
-	// action: 0 = play/pause, 1 = next track
+	// action: 0 = TogglePlaying, 1 = Next, 2 = Prev
 	BMessenger player(kMediaPlayerSig);
-	if (!player.IsValid())
+	int32 windowIdx = 0;
+	if (!find_media_player_window(player, &windowIdx, nullptr, nullptr, 0))
 		return -1;
-	uint32 what = (action == 1) ? 'next' : 'plpa';
-	BMessage msg(what);
-	return (player.SendMessage(&msg) == B_OK) ? 0 : -2;
+
+	const char* prop = (action == 1) ? "Next"
+		: (action == 2) ? "Prev"
+		: "TogglePlaying";
+	BMessage msg(B_EXECUTE_PROPERTY);
+	msg.AddSpecifier(prop);
+	msg.AddSpecifier("Window", windowIdx);
+	BMessage reply;
+	if (player.SendMessage(&msg, &reply, kIpcTimeout, kIpcTimeout) != B_OK)
+		return -2;
+	int32 err = B_OK;
+	if (reply.FindInt32("error", &err) == B_OK && err != B_OK)
+		return -3;
+	return 0;
 }
 
 int32_t
