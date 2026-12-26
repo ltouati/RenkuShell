@@ -44,6 +44,17 @@ mod sys {
         pub battery_present: u8,
         pub battery_percent: u8,
         pub battery_charging: u8,
+        pub battery_capacity: u32,
+        pub battery_full_charge: u32,
+        pub battery_design_capacity: u32,
+        pub battery_rate: u32,
+        pub battery_voltage_mv: u32,
+        pub battery_power_unit: u32,
+        pub keep_awake: u8,
+        pub appearance_mode: u8,
+        pub display_width: u32,
+        pub display_height: u32,
+        pub display_refresh_hz: u32,
         pub media_player_running: u8,
         pub media_playing: u8,
         pub media_title: [c_char; 96],
@@ -79,6 +90,17 @@ mod sys {
                 battery_present: 0,
                 battery_percent: 0,
                 battery_charging: 0,
+                battery_capacity: 0,
+                battery_full_charge: 0,
+                battery_design_capacity: 0,
+                battery_rate: 0,
+                battery_voltage_mv: 0,
+                battery_power_unit: 0,
+                keep_awake: 0,
+                appearance_mode: 0,
+                display_width: 0,
+                display_height: 0,
+                display_refresh_hz: 0,
                 media_player_running: 0,
                 media_playing: 0,
                 media_title: [0; 96],
@@ -152,6 +174,9 @@ mod sys {
         ) -> i32;
         pub fn renku_shell_set_brightness(value: f32) -> i32;
         pub fn renku_shell_set_night_shift(enabled: u8, kelvin: u32) -> i32;
+        pub fn renku_shell_set_appearance_mode(mode: u8) -> i32;
+        pub fn renku_shell_set_accent_color(rgb: u32) -> i32;
+        pub fn renku_shell_set_keep_awake(enabled: u8) -> i32;
         pub fn renku_shell_set_volume(normalized: f32, muted: u8) -> i32;
         pub fn renku_shell_query_status(out: *mut RenkuShellStatusRaw) -> i32;
         pub fn renku_shell_media_control(action: i32) -> i32;
@@ -379,6 +404,42 @@ pub fn set_night_shift(enabled: bool, kelvin: u32) -> bool {
     }
 }
 
+pub fn set_appearance_mode(mode: u8) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_set_appearance_mode(mode) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = mode;
+        false
+    }
+}
+
+pub fn set_accent_color(rgb: u32) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_set_accent_color(rgb) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = rgb;
+        false
+    }
+}
+
+pub fn set_keep_awake(enabled: bool) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_set_keep_awake(u8::from(enabled)) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = enabled;
+        false
+    }
+}
+
 pub fn set_volume(normalized: f32, muted: bool) -> bool {
     #[cfg(target_os = "haiku")]
     {
@@ -421,6 +482,17 @@ pub fn query_status() -> SystemStatus {
                 battery_present: raw.battery_present != 0,
                 battery_percent: raw.battery_percent,
                 battery_charging: raw.battery_charging != 0,
+                battery_capacity: raw.battery_capacity,
+                battery_full_charge: raw.battery_full_charge,
+                battery_design_capacity: raw.battery_design_capacity,
+                battery_rate: raw.battery_rate,
+                battery_voltage_mv: raw.battery_voltage_mv,
+                battery_power_unit: raw.battery_power_unit,
+                keep_awake: raw.keep_awake != 0,
+                appearance_mode: raw.appearance_mode,
+                display_width: raw.display_width,
+                display_height: raw.display_height,
+                display_refresh_hz: raw.display_refresh_hz,
                 media_player_running: raw.media_player_running != 0,
                 media_playing: raw.media_playing != 0,
                 media_title: unsafe { sys::c_buf_to_string(&raw.media_title) },

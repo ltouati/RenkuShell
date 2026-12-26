@@ -17,6 +17,8 @@
 #include <Directory.h>
 #include <Drivers.h>
 #include <Entry.h>
+#include <File.h>
+#include <FindDirectory.h>
 #include <InterfaceDefs.h>
 #include <MediaAddOn.h>
 #include <MediaDefs.h>
@@ -488,6 +490,17 @@ struct RenkuShellStatusRaw {
 	uint8_t  battery_present;
 	uint8_t  battery_percent;
 	uint8_t  battery_charging;
+	uint32_t battery_capacity;
+	uint32_t battery_full_charge;
+	uint32_t battery_design_capacity;
+	uint32_t battery_rate;
+	uint32_t battery_voltage_mv;
+	uint32_t battery_power_unit;
+	uint8_t  keep_awake;
+	uint8_t  appearance_mode;
+	uint32_t display_width;
+	uint32_t display_height;
+	uint32_t display_refresh_hz;
 	uint8_t  media_player_running;
 	uint8_t  media_playing;
 	char     media_title[96];
@@ -699,6 +712,113 @@ renku_shell_set_night_shift(uint8_t enabled, uint32_t kelvin)
 }
 
 int32_t
+renku_shell_set_appearance_mode(uint8_t mode)
+{
+	typedef status_t (*SetModeFn)(int32);
+	static SetModeFn fn = reinterpret_cast<SetModeFn>(
+		dlsym(RTLD_DEFAULT, "_Z22set_ui_appearance_mode15appearance_mode"));
+	if (fn == nullptr)
+		return -1;
+	return (fn(static_cast<int32>(mode)) == B_OK) ? 0 : -2;
+}
+
+int32_t
+renku_shell_set_accent_color(uint32_t rgb)
+{
+	typedef status_t (*SetAccentFn)(rgb_color);
+	static SetAccentFn fn = reinterpret_cast<SetAccentFn>(
+		dlsym(RTLD_DEFAULT, "_Z19set_ui_accent_color9rgb_color"));
+	if (fn == nullptr)
+		return -1;
+	rgb_color c;
+	c.red = static_cast<uint8>((rgb >> 16) & 0xff);
+	c.green = static_cast<uint8>((rgb >> 8) & 0xff);
+	c.blue = static_cast<uint8>(rgb & 0xff);
+	c.alpha = 255;
+	return (fn(c) == B_OK) ? 0 : -2;
+}
+
+static bool
+keep_awake_sidecar_path(BPath& outPath)
+{
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &outPath) != B_OK)
+		return false;
+	outPath.Append("RenkuShell");
+	create_directory(outPath.Path(), 0700);
+	outPath.Append("keep_awake_flags");
+	return true;
+}
+
+static bool
+screensaver_settings_path(BPath& outPath)
+{
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &outPath) != B_OK)
+		return false;
+	outPath.Append("ScreenSaver_settings");
+	return true;
+}
+
+int32_t
+renku_shell_set_keep_awake(uint8_t enabled)
+{
+	BPath ssPath;
+	BPath sidecar;
+	if (!screensaver_settings_path(ssPath) || !keep_awake_sidecar_path(sidecar))
+		return -1;
+
+	BMessage ssMsg;
+	{
+		BFile f(ssPath.Path(), B_READ_ONLY);
+		if (f.InitCheck() == B_OK)
+			ssMsg.Unflatten(&f);
+	}
+
+	int32 curFlags = 0x0f;
+	ssMsg.FindInt32("timeflags", &curFlags);
+
+	if (enabled != 0) {
+		if (access(sidecar.Path(), F_OK) != 0) {
+			int fd = open(sidecar.Path(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+			if (fd >= 0) {
+				char buf[32];
+				int n = snprintf(buf, sizeof(buf), "%d\n", static_cast<int>(curFlags));
+				if (n > 0)
+					(void)write(fd, buf, static_cast<size_t>(n));
+				close(fd);
+			}
+		}
+		if (ssMsg.ReplaceInt32("timeflags", 0) != B_OK)
+			ssMsg.AddInt32("timeflags", 0);
+	} else {
+		int32 savedFlags = 0x0f;
+		FILE* sf = fopen(sidecar.Path(), "r");
+		if (sf != nullptr) {
+			int v = 0x0f;
+			if (fscanf(sf, "%d", &v) == 1)
+				savedFlags = static_cast<int32>(v);
+			fclose(sf);
+		}
+		unlink(sidecar.Path());
+		if (ssMsg.ReplaceInt32("timeflags", savedFlags) != B_OK)
+			ssMsg.AddInt32("timeflags", savedFlags);
+	}
+
+	BString tmp(ssPath.Path());
+	tmp << ".renku_tmp";
+	BFile out(tmp.String(), B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
+	if (out.InitCheck() != B_OK)
+		return -2;
+	if (ssMsg.Flatten(&out) != B_OK) {
+		out.Unset();
+		unlink(tmp.String());
+		return -3;
+	}
+	out.Sync();
+	out.Unset();
+	return (rename(tmp.String(), ssPath.Path()) == 0) ? 0 : -4;
+}
+
+int32_t
 renku_shell_set_volume(float normalized, uint8_t muted)
 {
 	if (!std::isfinite(normalized) || normalized < 0.0f)
@@ -748,28 +868,56 @@ renku_shell_query_status(RenkuShellStatusRaw* out)
 		out->dark_mode = (fg.Brightness() > bg.Brightness()) ? 1 : 0;
 	}
 
-	// 2. Display brightness
+	// 2. Display brightness & active display mode
 	{
 		BScreen screen(B_MAIN_SCREEN_ID);
-		float b = 0.75f;
-		if (screen.IsValid() && screen.GetBrightness(&b) == B_OK) {
-			out->brightness = b;
-			out->brightness_supported = 1;
+		if (screen.IsValid()) {
+			float b = 0.75f;
+			if (screen.GetBrightness(&b) == B_OK) {
+				out->brightness = b;
+				out->brightness_supported = 1;
+			}
+			display_mode mode;
+			if (screen.GetMode(&mode) == B_OK) {
+				out->display_width = mode.timing.h_display;
+				out->display_height = mode.timing.v_display;
+				uint64_t denom = static_cast<uint64_t>(mode.timing.h_total)
+					* static_cast<uint64_t>(mode.timing.v_total);
+				if (denom > 0) {
+					out->display_refresh_hz = static_cast<uint32_t>(
+						(static_cast<uint64_t>(mode.timing.pixel_clock) * 1000ULL + denom / 2)
+						/ denom);
+				}
+			}
 		}
 	}
 
-	// 3. Night Shift (dlsym for forward/backward compatibility)
+	// 3. Night Shift & Appearance mode (dlsym for forward/backward compatibility)
 	{
 		typedef bool (*GetNsEnabledFn)(void);
 		typedef uint32 (*GetNsKelvinFn)(void);
+		typedef int32 (*GetAppModeFn)(void);
 		static GetNsEnabledFn getEn = reinterpret_cast<GetNsEnabledFn>(
 			dlsym(RTLD_DEFAULT, "_Z22ui_night_shift_enabledv"));
 		static GetNsKelvinFn getK = reinterpret_cast<GetNsKelvinFn>(
 			dlsym(RTLD_DEFAULT, "_Z21ui_night_shift_kelvinv"));
+		static GetAppModeFn getMode = reinterpret_cast<GetAppModeFn>(
+			dlsym(RTLD_DEFAULT, "_Z18ui_appearance_modev"));
 		if (getEn != nullptr)
 			out->night_shift_enabled = getEn() ? 1 : 0;
 		if (getK != nullptr)
 			out->night_shift_kelvin = getK();
+		if (getMode != nullptr) {
+			int32 m = getMode();
+			out->appearance_mode = (m >= 0 && m <= 2) ? static_cast<uint8_t>(m) : 0;
+		}
+	}
+
+	// Keep Awake state
+	{
+		BPath sidecar;
+		if (keep_awake_sidecar_path(sidecar) && access(sidecar.Path(), F_OK) == 0)
+			out->keep_awake = 1;
 	}
 
 	// 4. DND state from notification_server
@@ -970,6 +1118,12 @@ renku_shell_query_status(RenkuShellStatusRaw* out)
 						out->battery_present = 1;
 						out->battery_percent = static_cast<uint8_t>(pct);
 						out->battery_charging = (info.state & kBatteryCharging) != 0 ? 1 : 0;
+						out->battery_capacity = info.capacity;
+						out->battery_full_charge = ext.last_full_charge;
+						out->battery_design_capacity = ext.design_capacity;
+						out->battery_rate = info.current_rate;
+						out->battery_voltage_mv = info.voltage;
+						out->battery_power_unit = ext.power_unit;
 					}
 					close(fd);
 				}

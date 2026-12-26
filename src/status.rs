@@ -39,6 +39,17 @@ pub struct SystemStatus {
     pub battery_present: bool,
     pub battery_percent: u8,
     pub battery_charging: bool,
+    pub battery_capacity: u32,
+    pub battery_full_charge: u32,
+    pub battery_design_capacity: u32,
+    pub battery_rate: u32,
+    pub battery_voltage_mv: u32,
+    pub battery_power_unit: u32,
+    pub keep_awake: bool,
+    pub appearance_mode: u8, // 0 = Light, 1 = Dark, 2 = Auto
+    pub display_width: u32,
+    pub display_height: u32,
+    pub display_refresh_hz: u32,
     pub media_player_running: bool,
     pub media_playing: bool,
     pub media_title: String,
@@ -73,6 +84,17 @@ impl Default for SystemStatus {
             battery_present: false,
             battery_percent: 100,
             battery_charging: false,
+            battery_capacity: 0,
+            battery_full_charge: 0,
+            battery_design_capacity: 0,
+            battery_rate: 0,
+            battery_voltage_mv: 0,
+            battery_power_unit: 0,
+            keep_awake: false,
+            appearance_mode: 0,
+            display_width: 0,
+            display_height: 0,
+            display_refresh_hz: 0,
             media_player_running: false,
             media_playing: false,
             media_title: String::new(),
@@ -352,6 +374,113 @@ pub fn human_audio_label(raw_device: &str, catalog: &Catalog) -> String {
     trimmed.to_string()
 }
 
+/// The 5 official RenkuOS WCAG 2.1 AA accent presets (matches `AppearanceTheme.h`).
+pub const RENKU_ACCENT_PRESETS: [(&str, u32); 5] = [
+    ("Renku Blue", 0x336698),
+    ("Amber", 0x9a5b00),
+    ("Forest", 0x2d6e42),
+    ("Graphite", 0x525c66),
+    ("Plum", 0x734691),
+];
+
+/// Converts Night Shift color temperature (`2000K..=6500K`) to a normalized
+/// `[0.0..=1.0]` slider value where `0.0` is coolest (`6500K`) and `1.0` is
+/// warmest (`2000K`).
+pub fn kelvin_to_slider(kelvin: u32) -> f32 {
+    let k = kelvin.clamp(2000, 6500);
+    ((6500 - k) as f32 / 4500.0).clamp(0.0, 1.0)
+}
+
+/// Converts a normalized `[0.0..=1.0]` warmth slider value into a `2000K..=6500K`
+/// color temperature rounded to the nearest 50K.
+pub fn slider_to_kelvin(value: f32) -> u32 {
+    let v = if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let raw = 6500.0 - v * 4500.0;
+    let stepped = ((raw / 50.0).round() as u32) * 50;
+    stepped.clamp(2000, 6500)
+}
+
+/// Computes battery health percentage (`last_full_charge / design_capacity`).
+pub fn battery_health_percent(full_charge: u32, design_capacity: u32) -> Option<u8> {
+    if full_charge == 0
+        || design_capacity == 0
+        || full_charge == u32::MAX
+        || design_capacity == u32::MAX
+    {
+        return None;
+    }
+    let pct = ((full_charge as u64) * 100 + (design_capacity as u64) / 2)
+        / (design_capacity as u64);
+    Some(pct.min(100) as u8)
+}
+
+/// Computes live power draw / charge rate in Watts from ACPI battery telemetry.
+pub fn battery_power_watts(rate: u32, voltage_mv: u32, power_unit: u32) -> Option<f32> {
+    if rate == 0 || rate == u32::MAX {
+        return None;
+    }
+    let watts = if power_unit == 0 {
+        (rate as f32) / 1000.0
+    } else {
+        if voltage_mv == 0 || voltage_mv == u32::MAX {
+            return None;
+        }
+        ((rate as f64) * (voltage_mv as f64) / 1_000_000.0) as f32
+    };
+    if watts.is_finite() && watts > 0.05 && watts < 250.0 {
+        Some(watts)
+    } else {
+        None
+    }
+}
+
+/// Estimates remaining battery time in minutes (to empty when discharging, to
+/// full when charging), capped cleanly at 24h.
+pub fn battery_time_remaining_mins(
+    capacity: u32,
+    full_charge: u32,
+    rate: u32,
+    charging: bool,
+) -> Option<u32> {
+    if rate == 0
+        || rate == u32::MAX
+        || capacity == u32::MAX
+        || full_charge == 0
+        || full_charge == u32::MAX
+    {
+        return None;
+    }
+    let rem_cap = if charging {
+        full_charge.saturating_sub(capacity)
+    } else {
+        capacity
+    };
+    if rem_cap == 0 {
+        return Some(0);
+    }
+    let mins = ((rem_cap as u64) * 60) / (rate as u64);
+    if mins > 24 * 60 {
+        None
+    } else {
+        Some(mins as u32)
+    }
+}
+
+/// Formats a minute count cleanly as `"45m"` or `"3h 42m"`.
+pub fn format_duration_hm(mins: u32) -> String {
+    let h = mins / 60;
+    let m = mins % 60;
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
 /// Formats a microsecond media duration/position into `M:SS` or `H:MM:SS`.
 pub fn format_media_time(us: i64) -> String {
     let total_secs = (us.max(0) / 1_000_000) as u64;
@@ -578,5 +707,36 @@ mod tests {
         assert!((media_progress_fraction(50_000_000, 200_000_000).unwrap() - 0.25).abs() < 1e-4);
         assert_eq!(media_progress_fraction(-10, 100), Some(0.0));
         assert_eq!(media_progress_fraction(500, 100), Some(1.0));
+    }
+
+    #[test]
+    fn maps_night_shift_kelvin_and_acpi_battery_telemetry_cleanly() {
+        assert!((kelvin_to_slider(6500) - 0.0).abs() < 1e-4);
+        assert!((kelvin_to_slider(2000) - 1.0).abs() < 1e-4);
+        assert_eq!(slider_to_kelvin(0.0), 6500);
+        assert_eq!(slider_to_kelvin(1.0), 2000);
+        assert_eq!(slider_to_kelvin(kelvin_to_slider(3800)), 3800);
+
+        assert_eq!(battery_health_percent(4800, 5000), Some(96));
+        assert_eq!(battery_health_percent(5200, 5000), Some(100));
+        assert_eq!(battery_health_percent(0, 5000), None);
+        assert_eq!(battery_health_percent(0xffff_ffff, 5000), None);
+
+        // power_unit == 0 -> mW
+        let w_mw = battery_power_watts(12_500, 11_400, 0).unwrap();
+        assert!((w_mw - 12.5).abs() < 0.05);
+        // power_unit == 1 -> mA * mV / 1e6
+        let w_ma = battery_power_watts(1_000, 12_000, 1).unwrap();
+        assert!((w_ma - 12.0).abs() < 0.05);
+        assert_eq!(battery_power_watts(0, 12_000, 1), None);
+
+        // Discharging: 4000 / 2000 = 2h = 120m; Charging: (5000-4000) / 2000 = 30m
+        assert_eq!(battery_time_remaining_mins(4000, 5000, 2000, false), Some(120));
+        assert_eq!(battery_time_remaining_mins(4000, 5000, 2000, true), Some(30));
+        assert_eq!(battery_time_remaining_mins(4000, 5000, 0, false), None);
+
+        assert_eq!(format_duration_hm(45), "45m");
+        assert_eq!(format_duration_hm(120), "2h 00m");
+        assert_eq!(format_duration_hm(222), "3h 42m");
     }
 }

@@ -31,8 +31,10 @@ use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, togg
 use renku_shell::media_thumb::{is_video_path, load_media_preview, parse_file_uri};
 use renku_shell::plugins::{self, ControlWidget, ControlWidgetKind};
 use renku_shell::status::{
-    NetworkKind, SystemStatus, blend_rgb, contrast_on, ensure_white_text_accent, format_media_time,
-    media_progress_fraction,
+    NetworkKind, RENKU_ACCENT_PRESETS, SystemStatus, battery_health_percent, battery_power_watts,
+    battery_time_remaining_mins, blend_rgb, contrast_on, ensure_white_text_accent,
+    format_duration_hm, format_media_time, kelvin_to_slider, media_progress_fraction,
+    slider_to_kelvin,
 };
 use std::collections::HashMap;
 use std::process::Command;
@@ -98,6 +100,8 @@ enum ActivePane {
     Wifi,
     Bluetooth,
     Sound,
+    Display,
+    Battery,
 }
 
 #[derive(Clone, Copy)]
@@ -144,8 +148,10 @@ struct ControlCenterView {
     custom_widgets: Vec<ControlWidget>,
     widget_sliders: HashMap<String, SliderState>,
     brightness_slider: SliderState,
+    kelvin_slider: SliderState,
     volume_slider: SliderState,
     last_sent_brightness: f32,
+    last_sent_kelvin: u32,
     last_sent_volume: f32,
     media_thumb: Option<Arc<RenderImage>>,
     media_thumb_uri: String,
@@ -182,6 +188,7 @@ impl ControlCenterView {
         let mut status = bridge::query_status();
         status.dark_mode = theme.is_dark();
         let initial_brightness = status.brightness.clamp(0.05, 1.0);
+        let initial_kelvin = status.night_shift_kelvin.clamp(2000, 6500);
         let initial_volume = if status.muted {
             0.0
         } else {
@@ -200,6 +207,7 @@ impl ControlCenterView {
             if this.dismiss_on_blur
                 && !win.is_window_active()
                 && !this.brightness_slider.is_dragging()
+                && !this.kelvin_slider.is_dragging()
                 && !this.volume_slider.is_dragging()
                 && !any_widget_drag
                 && this.opened_at.elapsed() > Duration::from_millis(350)
@@ -241,8 +249,10 @@ impl ControlCenterView {
             custom_widgets: initial_widgets,
             widget_sliders,
             brightness_slider: SliderState::with_limits(initial_brightness, 0.05, 1.0),
+            kelvin_slider: SliderState::new(kelvin_to_slider(initial_kelvin)),
             volume_slider: SliderState::new(initial_volume),
             last_sent_brightness: initial_brightness,
+            last_sent_kelvin: initial_kelvin,
             last_sent_volume: initial_volume,
             media_thumb: None,
             media_thumb_uri: String::new(),
@@ -264,6 +274,7 @@ impl ControlCenterView {
                 }
             }
             ActivePane::Sound => view.load_audio_outputs(cx),
+            ActivePane::Display | ActivePane::Battery => {}
             ActivePane::Main => {
                 if view.status.bluetooth_running {
                     view.load_bluetooth_devices(false, cx);
@@ -323,6 +334,71 @@ impl ControlCenterView {
     fn open_sound_pane(&mut self, cx: &mut Context<Self>) {
         self.active_pane = ActivePane::Sound;
         self.load_audio_outputs(cx);
+        cx.notify();
+    }
+
+    fn open_display_pane(&mut self, cx: &mut Context<Self>) {
+        self.active_pane = ActivePane::Display;
+        let refreshed = bridge::query_status();
+        self.status.night_shift_enabled = refreshed.night_shift_enabled;
+        self.status.night_shift_kelvin = refreshed.night_shift_kelvin.clamp(2000, 6500);
+        self.status.appearance_mode = refreshed.appearance_mode;
+        self.status.display_width = refreshed.display_width;
+        self.status.display_height = refreshed.display_height;
+        self.status.display_refresh_hz = refreshed.display_refresh_hz;
+        self.kelvin_slider
+            .set_value(kelvin_to_slider(self.status.night_shift_kelvin));
+        cx.notify();
+    }
+
+    fn open_battery_pane(&mut self, cx: &mut Context<Self>) {
+        self.active_pane = ActivePane::Battery;
+        let refreshed = bridge::query_status();
+        self.status.battery_present = refreshed.battery_present;
+        self.status.battery_percent = refreshed.battery_percent;
+        self.status.battery_charging = refreshed.battery_charging;
+        self.status.battery_capacity = refreshed.battery_capacity;
+        self.status.battery_full_charge = refreshed.battery_full_charge;
+        self.status.battery_design_capacity = refreshed.battery_design_capacity;
+        self.status.battery_rate = refreshed.battery_rate;
+        self.status.battery_voltage_mv = refreshed.battery_voltage_mv;
+        self.status.battery_power_unit = refreshed.battery_power_unit;
+        self.status.keep_awake = refreshed.keep_awake;
+        cx.notify();
+    }
+
+    fn apply_appearance_mode(&mut self, mode: u8, cx: &mut Context<Self>) {
+        let _ = bridge::set_appearance_mode(mode);
+        self.status.appearance_mode = mode;
+        self.theme = HaikuTheme::from_system();
+        self.status.dark_mode = self.theme.is_dark();
+        cx.notify();
+    }
+
+    fn apply_accent_color(&mut self, rgb_val: u32, cx: &mut Context<Self>) {
+        let _ = bridge::set_accent_color(rgb_val);
+        self.theme = HaikuTheme::from_system();
+        cx.notify();
+    }
+
+    fn apply_kelvin_slider(&mut self, value: f32, force_ipc: bool, cx: &mut Context<Self>) {
+        let clamped = value.clamp(0.0, 1.0);
+        let kelvin = slider_to_kelvin(clamped);
+        self.kelvin_slider.set_value(clamped);
+        self.status.night_shift_kelvin = kelvin;
+        self.status.night_shift_enabled = true;
+        if force_ipc || kelvin != self.last_sent_kelvin {
+            self.last_sent_kelvin = kelvin;
+            let _ = bridge::set_night_shift(true, kelvin);
+        }
+        cx.notify();
+    }
+
+    fn toggle_keep_awake(&mut self, cx: &mut Context<Self>) {
+        let next = !self.status.keep_awake;
+        if bridge::set_keep_awake(next) {
+            self.status.keep_awake = next;
+        }
         cx.notify();
     }
 
@@ -2253,6 +2329,675 @@ impl ControlCenterView {
             .into_any_element()
     }
 
+    fn render_display_pane(&self, st: PaneStyle, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let chevron_sz = (14.0 * st.font_scale).round() as u32;
+        let back_sz = (24.0 * st.font_scale).round();
+        let (track_left, track_width) = slider_track_metrics(self.popover_width, st.font_scale);
+        let night_amber = 0xb86b00;
+
+        let header = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(st.gap_sm))
+            .child(
+                div()
+                    .id("cc-disp-back")
+                    .cursor_pointer()
+                    .w(px(back_sz))
+                    .h(px(back_sz))
+                    .rounded(px(4.0))
+                    .bg(rgb(st.btn_bg))
+                    .hover(|s| s.bg(rgb(st.btn_hover)))
+                    .border_1()
+                    .border_color(rgb(st.card_border))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.go_back_main(cx);
+                        }),
+                    )
+                    .child(
+                        img(icon_image(
+                            ShellIcon::ChevronLeft,
+                            chevron_sz,
+                            st.panel_text,
+                            st.btn_bg,
+                        ))
+                        .w(px(chevron_sz as f32))
+                        .h(px(chevron_sz as f32)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(st.plain_font + 1.0))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(st.panel_text))
+                    .child(SharedString::from(
+                        self.catalog.tr("Display & Appearance").to_string(),
+                    )),
+            );
+
+        let modes: [(u8, &str); 3] = [(0, "Light"), (1, "Dark"), (2, "Auto")];
+        let mut mode_row = div().w_full().flex().flex_row().gap(px(6.0));
+        for (mode_id, label) in modes {
+            let active = self.status.appearance_mode == mode_id;
+            mode_row = mode_row.child(
+                div()
+                    .id(("cc-app-mode", mode_id as usize))
+                    .cursor_pointer()
+                    .flex_1()
+                    .py(px(6.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(if active { st.accent } else { st.btn_bg }))
+                    .border_1()
+                    .border_color(rgb(if active { st.accent } else { st.card_border }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(st.sub_font))
+                    .font_weight(if active {
+                        gpui::FontWeight::BOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(rgb(if active { st.on_accent } else { st.panel_text }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.apply_appearance_mode(mode_id, cx);
+                        }),
+                    )
+                    .child(SharedString::from(self.catalog.tr(label).to_string())),
+            );
+        }
+
+        let swatch_sz = (24.0 * st.font_scale).round();
+        let cur_accent = self.theme.control_highlight;
+        let mut swatch_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0));
+        for (idx, (_name, preset_rgb)) in RENKU_ACCENT_PRESETS.iter().enumerate() {
+            let rgb_val = *preset_rgb;
+            let selected = cur_accent == rgb_val;
+            swatch_row = swatch_row.child(
+                div()
+                    .id(("cc-accent-swatch", idx))
+                    .cursor_pointer()
+                    .w(px(swatch_sz + 4.0))
+                    .h(px(swatch_sz + 4.0))
+                    .rounded(px((swatch_sz + 4.0) * 0.5))
+                    .border_2()
+                    .border_color(rgb(if selected { st.panel_text } else { st.card_bg }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.apply_accent_color(rgb_val, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(swatch_sz - 2.0))
+                            .h(px(swatch_sz - 2.0))
+                            .rounded(px((swatch_sz - 2.0) * 0.5))
+                            .bg(rgb(rgb_val)),
+                    ),
+            );
+        }
+
+        let appearance_card = div()
+            .w_full()
+            .p(px(st.card_pad))
+            .rounded(px(4.0))
+            .bg(rgb(st.card_bg))
+            .border_1()
+            .border_color(rgb(st.card_border))
+            .flex()
+            .flex_col()
+            .gap(px(st.gap_sm))
+            .child(
+                div()
+                    .text_size(px(st.sub_font))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(st.panel_text))
+                    .child(SharedString::from(
+                        self.catalog.tr("Appearance").to_string(),
+                    )),
+            )
+            .child(mode_row)
+            .child(
+                div()
+                    .pt(px(2.0))
+                    .text_size(px((st.sub_font - 0.5).max(10.0)))
+                    .text_color(rgb(st.muted))
+                    .child(SharedString::from(
+                        self.catalog.tr("Accent Color").to_string(),
+                    )),
+            )
+            .child(swatch_row);
+
+        let ns_on = self.status.night_shift_enabled;
+        let kelvin = self.status.night_shift_kelvin.clamp(2000, 6500);
+        let kelvin_slider_el = renku_smooth_slider(
+            &self.theme,
+            &self.kelvin_slider,
+            track_width,
+            night_amber,
+            ControlState::NORMAL,
+            cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
+                cx.stop_propagation();
+                let next = this.kelvin_slider.begin_drag(
+                    f32::from(ev.position.x),
+                    track_left,
+                    track_width,
+                    SLIDER_THUMB_DIAMETER,
+                );
+                this.apply_kelvin_slider(next, true, cx);
+            }),
+        );
+
+        let night_shift_card = div()
+            .w_full()
+            .p(px(st.card_pad))
+            .rounded(px(4.0))
+            .bg(rgb(st.card_bg))
+            .border_1()
+            .border_color(rgb(if ns_on { night_amber } else { st.card_border }))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(st.sub_font))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(st.panel_text))
+                                    .child(SharedString::from(
+                                        self.catalog.tr("Night Shift").to_string(),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px((st.sub_font - 0.5).max(10.0)))
+                                    .text_color(rgb(st.muted))
+                                    .child(format!("{kelvin}K")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("cc-disp-ns-toggle")
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(if ns_on { night_amber } else { st.btn_bg }))
+                            .border_1()
+                            .border_color(rgb(if ns_on { night_amber } else { st.card_border }))
+                            .text_size(px(st.sub_font))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(if ns_on { 0xffffff } else { st.panel_text }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_night_shift(cx);
+                                }),
+                            )
+                            .child(SharedString::from(
+                                if ns_on {
+                                    self.catalog.tr("On")
+                                } else {
+                                    self.catalog.tr("Off")
+                                }
+                                .to_string(),
+                            )),
+                    ),
+            )
+            .child(kelvin_slider_el)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px((st.sub_font - 1.5).max(9.5)))
+                            .text_color(rgb(st.muted))
+                            .child(SharedString::from(self.catalog.tr("Cooler").to_string())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px((st.sub_font - 1.5).max(9.5)))
+                            .text_color(rgb(st.muted))
+                            .child(SharedString::from(self.catalog.tr("Warmer").to_string())),
+                    ),
+            );
+
+        let disp_meta = if self.status.display_width > 0 && self.status.display_height > 0 {
+            if self.status.display_refresh_hz > 0 {
+                format!(
+                    "{} × {} · {} Hz",
+                    self.status.display_width,
+                    self.status.display_height,
+                    self.status.display_refresh_hz
+                )
+            } else {
+                format!(
+                    "{} × {}",
+                    self.status.display_width, self.status.display_height
+                )
+            }
+        } else {
+            String::new()
+        };
+
+        let footer = div()
+            .w_full()
+            .pt(px(2.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px((st.sub_font - 0.5).max(10.0)))
+                    .text_color(rgb(st.muted))
+                    .child(SharedString::from(disp_meta)),
+            )
+            .child(
+                div()
+                    .id("cc-disp-settings")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(st.btn_bg))
+                    .hover(|s| s.bg(rgb(st.btn_hover)))
+                    .border_1()
+                    .border_color(rgb(st.card_border))
+                    .text_size(px(st.sub_font))
+                    .text_color(rgb(st.panel_text))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.open_app("/boot/system/preferences/Screen", cx);
+                        }),
+                    )
+                    .child(SharedString::from(
+                        self.catalog.tr("Display Settings").to_string(),
+                    )),
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(st.gap_md))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(st.gap_md))
+                    .child(header)
+                    .child(appearance_card)
+                    .child(night_shift_card),
+            )
+            .child(footer)
+            .into_any_element()
+    }
+
+    fn render_battery_pane(&self, st: PaneStyle, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let chevron_sz = (14.0 * st.font_scale).round() as u32;
+        let back_sz = (24.0 * st.font_scale).round();
+        let is_dark = self.theme.is_dark();
+        let pct = self.status.battery_percent.min(100);
+        let bat_h = (22.0 * st.font_scale).round() as u32;
+        let (bat_w, bat_h) = battery_icon_dims(bat_h);
+        let bat_fill = battery_fill_color(pct, self.status.battery_charging, st.panel_text, is_dark);
+
+        let header = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(st.gap_sm))
+            .child(
+                div()
+                    .id("cc-bat-back")
+                    .cursor_pointer()
+                    .w(px(back_sz))
+                    .h(px(back_sz))
+                    .rounded(px(4.0))
+                    .bg(rgb(st.btn_bg))
+                    .hover(|s| s.bg(rgb(st.btn_hover)))
+                    .border_1()
+                    .border_color(rgb(st.card_border))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.go_back_main(cx);
+                        }),
+                    )
+                    .child(
+                        img(icon_image(
+                            ShellIcon::ChevronLeft,
+                            chevron_sz,
+                            st.panel_text,
+                            st.btn_bg,
+                        ))
+                        .w(px(chevron_sz as f32))
+                        .h(px(chevron_sz as f32)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(st.plain_font + 1.0))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(st.panel_text))
+                    .child(SharedString::from(
+                        self.catalog.tr("Battery & Power").to_string(),
+                    )),
+            );
+
+        let state_text = if self.status.battery_charging {
+            if let Some(mins) = battery_time_remaining_mins(
+                self.status.battery_capacity,
+                self.status.battery_full_charge,
+                self.status.battery_rate,
+                true,
+            ) && mins > 0
+            {
+                format!(
+                    "{} · {} {}",
+                    self.catalog.tr("Charging"),
+                    format_duration_hm(mins),
+                    self.catalog.tr("until full")
+                )
+            } else {
+                self.catalog.tr("Charging").to_string()
+            }
+        } else if let Some(mins) = battery_time_remaining_mins(
+            self.status.battery_capacity,
+            self.status.battery_full_charge,
+            self.status.battery_rate,
+            false,
+        ) && mins > 0
+        {
+            format!(
+                "{} {}",
+                format_duration_hm(mins),
+                self.catalog.tr("remaining")
+            )
+        } else {
+            self.catalog.tr("On Battery").to_string()
+        };
+
+        let health = battery_health_percent(
+            self.status.battery_full_charge,
+            self.status.battery_design_capacity,
+        );
+        let watts = battery_power_watts(
+            self.status.battery_rate,
+            self.status.battery_voltage_mv,
+            self.status.battery_power_unit,
+        );
+
+        let mut metric_rows = div().w_full().flex().flex_col().gap(px(5.0));
+        let add_metric = |parent: gpui::Div, label: String, val: String| {
+            parent.child(
+                div()
+                    .w_full()
+                    .pt(px(5.0))
+                    .border_t_1()
+                    .border_color(rgb(st.card_border))
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(st.sub_font))
+                            .text_color(rgb(st.muted))
+                            .child(SharedString::from(label)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(st.sub_font))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(st.panel_text))
+                            .child(SharedString::from(val)),
+                    ),
+            )
+        };
+        if let Some(w) = watts {
+            let lbl = if self.status.battery_charging {
+                self.catalog.tr("Charge Power")
+            } else {
+                self.catalog.tr("Power Draw")
+            };
+            metric_rows = add_metric(metric_rows, lbl.to_string(), format!("{w:.1} W"));
+        }
+        if let Some(h) = health {
+            metric_rows = add_metric(
+                metric_rows,
+                self.catalog.tr("Battery Health").to_string(),
+                format!("{h}%"),
+            );
+        }
+        if self.status.battery_voltage_mv > 0 && self.status.battery_voltage_mv != u32::MAX {
+            metric_rows = add_metric(
+                metric_rows,
+                self.catalog.tr("Voltage").to_string(),
+                format!("{:.2} V", (self.status.battery_voltage_mv as f32) / 1000.0),
+            );
+        }
+
+        let summary_card = div()
+            .w_full()
+            .p(px(st.card_pad))
+            .rounded(px(4.0))
+            .bg(rgb(st.card_bg))
+            .border_1()
+            .border_color(rgb(st.card_border))
+            .flex()
+            .flex_col()
+            .gap(px(st.gap_sm))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(st.gap_md))
+                    .child(
+                        img(battery_icon_image(
+                            pct,
+                            self.status.battery_charging,
+                            bat_h,
+                            st.panel_text,
+                            bat_fill,
+                            st.card_bg,
+                        ))
+                        .w(px(bat_w as f32))
+                        .h(px(bat_h as f32)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(st.plain_font + 3.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(st.panel_text))
+                                    .child(format!("{pct}%")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(st.sub_font))
+                                    .text_color(rgb(st.muted))
+                                    .child(SharedString::from(state_text)),
+                            ),
+                    ),
+            )
+            .child(metric_rows);
+
+        let keep_on = self.status.keep_awake;
+        let keep_awake_card = div()
+            .id("cc-keep-awake-toggle")
+            .cursor_pointer()
+            .w_full()
+            .p(px(st.card_pad))
+            .rounded(px(4.0))
+            .bg(rgb(st.card_bg))
+            .border_1()
+            .border_color(rgb(if keep_on { st.accent } else { st.card_border }))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(st.gap_sm))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    this.toggle_keep_awake(cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(st.plain_font))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(st.panel_text))
+                            .child(SharedString::from(
+                                self.catalog.tr("Keep Awake").to_string(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px((st.sub_font - 0.5).max(10.0)))
+                            .text_color(rgb(st.muted))
+                            .child(SharedString::from(
+                                self.catalog
+                                    .tr("Prevent screen blanking and sleep")
+                                    .to_string(),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(if keep_on { st.accent } else { st.btn_bg }))
+                    .border_1()
+                    .border_color(rgb(if keep_on { st.accent } else { st.card_border }))
+                    .text_size(px(st.sub_font))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(if keep_on { st.on_accent } else { st.panel_text }))
+                    .child(SharedString::from(
+                        if keep_on {
+                            self.catalog.tr("On")
+                        } else {
+                            self.catalog.tr("Off")
+                        }
+                        .to_string(),
+                    )),
+            );
+
+        let footer = div()
+            .w_full()
+            .pt(px(2.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .child(
+                div()
+                    .id("cc-power-settings")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(st.btn_bg))
+                    .hover(|s| s.bg(rgb(st.btn_hover)))
+                    .border_1()
+                    .border_color(rgb(st.card_border))
+                    .text_size(px(st.sub_font))
+                    .text_color(rgb(st.panel_text))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.open_app("/boot/system/preferences/ScreenSaver", cx);
+                        }),
+                    )
+                    .child(SharedString::from(
+                        self.catalog.tr("Power Settings").to_string(),
+                    )),
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(st.gap_md))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(st.gap_md))
+                    .child(header)
+                    .child(summary_card)
+                    .child(keep_awake_card),
+            )
+            .child(footer)
+            .into_any_element()
+    }
+
     fn trigger_custom_widget(
         &mut self,
         widget_id: String,
@@ -2302,6 +3047,10 @@ impl ControlCenterView {
             self.apply_brightness(next, false, cx);
             return;
         }
+        if let Some(next) = self.kelvin_slider.drag_to(x) {
+            self.apply_kelvin_slider(next, false, cx);
+            return;
+        }
         if let Some(next) = self.volume_slider.drag_to(x) {
             self.apply_volume(next, false, cx);
             return;
@@ -2332,6 +3081,11 @@ impl ControlCenterView {
             self.brightness_slider.end_drag();
             let v = self.brightness_slider.value;
             self.apply_brightness(v, true, cx);
+        }
+        if self.kelvin_slider.is_dragging() {
+            self.kelvin_slider.end_drag();
+            let v = self.kelvin_slider.value;
+            self.apply_kelvin_slider(v, true, cx);
         }
         if self.volume_slider.is_dragging() {
             self.volume_slider.end_drag();
@@ -2410,6 +3164,8 @@ impl Render for ControlCenterView {
                 ActivePane::Wifi => self.render_wifi_pane(pane_style, cx),
                 ActivePane::Bluetooth => self.render_bluetooth_pane(pane_style, cx),
                 ActivePane::Sound => self.render_sound_pane(pane_style, cx),
+                ActivePane::Display => self.render_display_pane(pane_style, cx),
+                ActivePane::Battery => self.render_battery_pane(pane_style, cx),
                 ActivePane::Main => unreachable!(),
             };
             return div()
@@ -2420,6 +3176,8 @@ impl Render for ControlCenterView {
                 .border_1()
                 .border_color(rgb(outer_border))
                 .on_key_down(cx.listener(Self::on_key_down))
+                .on_mouse_move(cx.listener(Self::on_mouse_move))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                 .child(
                     div()
                         .size_full()
@@ -2917,11 +3675,22 @@ impl Render for ControlCenterView {
             .gap(px(6.0))
             .child(
                 div()
+                    .id("cc-display-header")
+                    .cursor_pointer()
+                    .rounded(px(3.0))
+                    .hover(|s| s.bg(rgb(row_hover)))
                     .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.open_display_pane(cx);
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -2945,9 +3714,35 @@ impl Render for ControlCenterView {
                     )
                     .child(
                         div()
-                            .text_size(px(m.sub_font))
-                            .text_color(rgb(muted))
-                            .child(format!("{}%", self.status.brightness_percent())),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(m.sub_font))
+                                    .text_color(rgb(muted))
+                                    .child(format!("{}%", self.status.brightness_percent())),
+                            )
+                            .child(
+                                div()
+                                    .w(px(chevron_btn_sz))
+                                    .h(px(chevron_btn_sz))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        img(icon_image(
+                                            ShellIcon::ChevronRight,
+                                            chevron_sz,
+                                            muted,
+                                            card_bg,
+                                        ))
+                                        .w(px(chevron_sz as f32))
+                                        .h(px(chevron_sz as f32)),
+                                    ),
+                            ),
                     ),
             )
             .child(brightness_slider);
@@ -3476,10 +4271,22 @@ impl Render for ControlCenterView {
             };
             div()
                 .id("cc-battery-status")
+                .cursor_pointer()
+                .px(px(4.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .hover(|s| s.bg(rgb(row_hover)))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px((6.0 * font_scale).round()))
+                .gap(px((5.0 * font_scale).round()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _win, cx| {
+                        cx.stop_propagation();
+                        this.open_battery_pane(cx);
+                    }),
+                )
                 .child(
                     img(battery_icon_image(
                         pct,
@@ -3497,6 +4304,16 @@ impl Render for ControlCenterView {
                         .text_size(px(m.sub_font))
                         .text_color(rgb(pct_color))
                         .child(format!("{pct}%")),
+                )
+                .child(
+                    img(icon_image(
+                        ShellIcon::ChevronRight,
+                        (10.0 * font_scale).round() as u32,
+                        muted,
+                        panel_bg,
+                    ))
+                    .w(px((10.0 * font_scale).round()))
+                    .h(px((10.0 * font_scale).round())),
                 )
                 .into_any_element()
         } else {
@@ -3887,6 +4704,10 @@ fn main() {
         ActivePane::Bluetooth
     } else if args.iter().any(|a| a == "--pane=sound") {
         ActivePane::Sound
+    } else if args.iter().any(|a| a == "--pane=display") {
+        ActivePane::Display
+    } else if args.iter().any(|a| a == "--pane=battery") {
+        ActivePane::Battery
     } else {
         ActivePane::Main
     };
