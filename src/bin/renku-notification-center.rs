@@ -22,6 +22,7 @@ use renku_shell::i18n::Catalog;
 use renku_shell::icons::{ShellIcon, icon_image};
 use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, toggle_acquire};
 use renku_shell::layout::{DndPreset, compute_dnd_until, format_dnd_remaining};
+use renku_shell::live_sync::{self, DragGuards, SystemEvents};
 use renku_shell::notifications::{
     NotificationFilter, NotificationItem, NotificationKind, NotificationSnapshot,
     build_visible_cards, filter_notifications, format_relative_time, notification_app_key,
@@ -65,7 +66,7 @@ struct NotificationCenterView {
 
 impl Drop for NotificationCenterView {
     fn drop(&mut self) {
-        bridge::notif_observer_stop();
+        bridge::system_watcher_stop();
     }
 }
 
@@ -159,19 +160,41 @@ impl NotificationCenterView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        // Start zero-IPC-polling live observer so incoming notifications appear
-        // instantaneously while the drawer is open.
-        bridge::notif_observer_start();
-        let start_gen = bridge::notif_observer_generation();
+        // Subscribe to unified native RenkuOS push events (notifications, DND,
+        // ACPI AC adapter, network, audio, app lifecycle, SDK Today widgets)
+        // plus gentle active-open reconciliation for battery/Wi-Fi/clock/Today.
+        bridge::system_watcher_start();
         cx.spawn(async move |weak, cx| {
-            let mut last_gen = start_gen;
+            let mut last_status_sync = Instant::now();
+            let mut last_widget_sync = Instant::now();
+            let init_dt = bridge::current_local_datetime();
+            let mut last_hm = (init_dt.hour, init_dt.minute, init_dt.day);
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(250))
+                    .timer(Duration::from_millis(150))
                     .await;
-                let cur = bridge::notif_observer_generation();
-                if cur != last_gen {
-                    last_gen = cur;
+                if weak.upgrade().is_none() {
+                    break;
+                }
+
+                let mut events = bridge::system_watcher_take_events();
+                let cur_dt = bridge::current_local_datetime();
+                let cur_hm = (cur_dt.hour, cur_dt.minute, cur_dt.day);
+                let clock_changed = cur_hm != last_hm;
+                if clock_changed {
+                    last_hm = cur_hm;
+                }
+
+                if last_status_sync.elapsed() >= Duration::from_secs(2) {
+                    events.0 |= SystemEvents::PERIODIC.0;
+                }
+                if events.is_empty() && !clock_changed {
+                    continue;
+                }
+
+                if events.intersects(SystemEvents::NOTIFICATIONS) {
+                    last_status_sync = Instant::now();
+                    last_widget_sync = Instant::now();
                     let alive = weak
                         .update(cx, |this, cx| {
                             this.reload(cx);
@@ -180,7 +203,57 @@ impl NotificationCenterView {
                     if !alive {
                         break;
                     }
-                } else if weak.upgrade().is_none() {
+                    continue;
+                }
+
+                let refresh_widgets =
+                    live_sync::should_refresh_widgets(events, last_widget_sync.elapsed());
+                last_status_sync = Instant::now();
+                if refresh_widgets {
+                    last_widget_sync = Instant::now();
+                }
+
+                let bg = cx.background_executor().spawn(async move {
+                    let status = bridge::query_status();
+                    let today = if refresh_widgets {
+                        Some(plugins::load_today_widgets())
+                    } else {
+                        None
+                    };
+                    (status, today)
+                });
+                let (mut incoming_status, incoming_today) = bg.await;
+
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        incoming_status.dark_mode = this.theme.is_dark();
+                        let diff = live_sync::reconcile_status(
+                            &mut this.status,
+                            incoming_status,
+                            &DragGuards::default(),
+                        );
+                        let mut widgets_changed = false;
+                        if let Some(next_today) = incoming_today {
+                            widgets_changed = live_sync::reconcile_widgets(
+                                &mut this.today_widgets,
+                                next_today,
+                                &HashSet::new(),
+                            );
+                        }
+                        if events.intersects(SystemEvents::WIDGETS) {
+                            let updated_custom =
+                                plugins::customize_notifications(&this.snapshot.entries);
+                            if updated_custom != this.customized {
+                                this.customized = updated_custom;
+                                widgets_changed = true;
+                            }
+                        }
+                        if diff.changed || widgets_changed || clock_changed {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
                     break;
                 }
             }

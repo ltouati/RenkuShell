@@ -31,6 +31,7 @@ use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, togg
 use renku_shell::layout::{
     ControlCenterLayout, DndPreset, compute_dnd_until, format_dnd_remaining,
 };
+use renku_shell::live_sync::{self, DragGuards, SystemEvents};
 use renku_shell::media_thumb::{is_video_path, load_media_preview, parse_file_uri};
 use renku_shell::plugins::{self, ControlWidget, ControlWidgetKind};
 use renku_shell::status::{
@@ -39,8 +40,7 @@ use renku_shell::status::{
     ensure_white_text_accent, format_duration_hm, format_media_time, kelvin_to_slider,
     media_progress_fraction, slider_to_kelvin,
 };
-use std::collections::HashMap;
-use std::process::Command;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -170,6 +170,12 @@ struct ControlCenterView {
     popover_width: f32,
 }
 
+impl Drop for ControlCenterView {
+    fn drop(&mut self) {
+        bridge::system_watcher_stop();
+    }
+}
+
 struct ControlCenterConfig {
     dismiss_on_blur: bool,
     popover_width: f32,
@@ -204,6 +210,15 @@ impl ControlCenterView {
         cx.observe_window_appearance(window, |this, _win, cx| {
             this.theme = HaikuTheme::from_system();
             this.status.dark_mode = this.theme.is_dark();
+            let refreshed = bridge::query_status();
+            this.status.appearance_mode = refreshed.appearance_mode;
+            this.status.night_shift_enabled = refreshed.night_shift_enabled;
+            this.status.night_shift_kelvin = refreshed.night_shift_kelvin.clamp(2000, 6500);
+            if !this.kelvin_slider.is_dragging() {
+                this.kelvin_slider
+                    .set_value(kelvin_to_slider(this.status.night_shift_kelvin));
+                this.last_sent_kelvin = this.status.night_shift_kelvin;
+            }
             cx.notify();
         })
         .detach();
@@ -276,6 +291,7 @@ impl ControlCenterView {
         };
         view.refresh_media_thumbnail(cx);
         view.ensure_equalizer_animation(cx);
+        view.start_live_system_sync(cx);
         match initial_pane {
             ActivePane::Wifi => view.load_wifi_networks(false, cx),
             ActivePane::Bluetooth => {
@@ -292,6 +308,159 @@ impl ControlCenterView {
             }
         }
         view
+    }
+
+    /// Subscribes to native RenkuOS hardware/server push notifications
+    /// (ACPI AC adapter plug/unplug, network/WLAN, audio mixer/outputs,
+    /// notification/DND, app lifecycle, filesystem/widget changes) plus a
+    /// gentle active-open reconciliation tick so every tile, slider, sub-pane,
+    /// and SDK widget stays live automatically while the popover is visible.
+    fn start_live_system_sync(&mut self, cx: &mut Context<Self>) {
+        bridge::system_watcher_start();
+        cx.spawn(async move |weak, cx| {
+            let mut last_status_sync = Instant::now();
+            let mut last_widget_sync = Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                if weak.upgrade().is_none() {
+                    break;
+                }
+
+                let mut events = bridge::system_watcher_take_events();
+                if last_status_sync.elapsed() >= Duration::from_millis(1500) {
+                    events.0 |= SystemEvents::PERIODIC.0;
+                }
+                if events.is_empty() {
+                    continue;
+                }
+
+                let refresh_widgets =
+                    live_sync::should_refresh_widgets(events, last_widget_sync.elapsed());
+                last_status_sync = Instant::now();
+                if refresh_widgets {
+                    last_widget_sync = Instant::now();
+                }
+
+                let bg = cx.background_executor().spawn(async move {
+                    let status = bridge::query_status();
+                    let widgets = if refresh_widgets {
+                        Some(plugins::load_control_center_widgets())
+                    } else {
+                        None
+                    };
+                    (status, widgets)
+                });
+                let (mut incoming, incoming_widgets) = bg.await;
+
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        let dragging_widget_ids: HashSet<String> = this
+                            .widget_sliders
+                            .iter()
+                            .filter(|(_, sl)| sl.is_dragging())
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        let guards = DragGuards {
+                            brightness: this.brightness_slider.is_dragging(),
+                            kelvin: this.kelvin_slider.is_dragging(),
+                            volume: this.volume_slider.is_dragging(),
+                            widget_ids: dragging_widget_ids,
+                        };
+                        incoming.dark_mode = this.theme.is_dark();
+
+                        let diff = live_sync::reconcile_status(&mut this.status, incoming, &guards);
+                        if let Some(b) = diff.sync_brightness_slider {
+                            this.brightness_slider.set_value(b);
+                            this.last_sent_brightness = b;
+                        }
+                        if let Some(k) = diff.sync_kelvin_slider {
+                            this.kelvin_slider.set_value(k);
+                            this.last_sent_kelvin = this.status.night_shift_kelvin;
+                        }
+                        if let Some(v) = diff.sync_volume_slider {
+                            this.volume_slider.set_value(v);
+                            this.last_sent_volume = v;
+                        }
+                        if diff.media_uri_changed {
+                            this.refresh_media_thumbnail(cx);
+                        }
+                        if diff.media_playing_changed {
+                            this.media_synced_at = Instant::now();
+                            this.ensure_equalizer_animation(cx);
+                        }
+
+                        if events.intersects(SystemEvents::AUDIO)
+                            && this.active_pane == ActivePane::Sound
+                        {
+                            this.load_audio_outputs(cx);
+                        }
+                        if events.intersects(SystemEvents::NETWORK)
+                            && this.active_pane == ActivePane::Wifi
+                            && !this.wifi_scanning
+                            && this.wifi_password_ssid.is_none()
+                        {
+                            this.load_wifi_networks(false, cx);
+                        }
+                        if events.intersects(SystemEvents::APPS)
+                            && this.active_pane == ActivePane::Bluetooth
+                            && !this.bt_scanning
+                        {
+                            if this.status.bluetooth_running {
+                                this.load_bluetooth_devices(false, cx);
+                            } else {
+                                this.bt_devices.clear();
+                            }
+                        }
+
+                        let mut widgets_changed = false;
+                        if let Some(next_widgets) = incoming_widgets {
+                            widgets_changed = live_sync::reconcile_widgets(
+                                &mut this.custom_widgets,
+                                next_widgets,
+                                &guards.widget_ids,
+                            );
+                            if widgets_changed {
+                                let live_ids: HashSet<String> = this
+                                    .custom_widgets
+                                    .iter()
+                                    .map(|w| w.id.clone())
+                                    .collect();
+                                this.widget_sliders
+                                    .retain(|id, _| live_ids.contains(id));
+                                for w in &this.custom_widgets {
+                                    if w.kind == ControlWidgetKind::Slider {
+                                        let entry = this
+                                            .widget_sliders
+                                            .entry(w.id.clone())
+                                            .or_insert_with(|| {
+                                                SliderState::new(w.value.unwrap_or(0.5))
+                                            });
+                                        if !entry.is_dragging()
+                                            && let Some(val) = w.value
+                                        {
+                                            entry.set_value(val);
+                                        }
+                                    }
+                                }
+                                let ids_vec: Vec<String> =
+                                    this.custom_widgets.iter().map(|w| w.id.clone()).collect();
+                                this.layout.reconcile_with(&ids_vec);
+                            }
+                        }
+
+                        if diff.changed || widgets_changed {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn ensure_scan_animation(&mut self, cx: &mut Context<Self>) {
@@ -818,7 +987,7 @@ impl ControlCenterView {
     }
 
     fn open_app(&self, path: &str, cx: &mut Context<Self>) {
-        let _ = Command::new("/bin/open").arg(path).spawn();
+        let _ = bridge::launch_path(path);
         cx.quit();
     }
 
@@ -865,9 +1034,7 @@ impl ControlCenterView {
     fn raise_media_player(&self, cx: &mut Context<Self>) {
         if self.status.media_player_running {
             if !bridge::activate_media_player() {
-                let _ = Command::new("/bin/open")
-                    .arg("/boot/system/apps/MediaPlayer")
-                    .spawn();
+                let _ = bridge::launch_path("/boot/system/apps/MediaPlayer");
             }
             cx.quit();
         } else {

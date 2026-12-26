@@ -74,6 +74,7 @@ Built in Rust with **GPUI (`gpui.rs`)** via [`ltouati/renku-gpui`](https://githu
 | `src/devices.rs` | Wi-Fi mesh SSID deduplication, Bluetooth device classification, audio output sorting, and scan progress curve |
 | `src/equalizer.rs` | Pure 6-bar rounded-pill animated equalizer geometry for active media playback |
 | `src/layout.rs` | Timed Do Not Disturb deadline computation and Control Center `layout.json` section ordering/visibility |
+| `src/live_sync.rs` | Deterministic live-update reconciliation engine, active-drag slider guards, and SDK widget refresh scheduling |
 | `src/notifications.rs` | Grouping, `+N more` collapse/expand state, `All`/`Unread`/`Important` filtering, app-key & launch resolution, relative timestamps |
 | `src/today.rs` | Pure Howard Hinnant civil-date 7-day Today calendar & clock model with locale-aware week start |
 | `src/plugins.rs` | Timeout-bounded, permission-checked SDK host for Control Center widgets, Today widgets, JSON rules & notification customizers |

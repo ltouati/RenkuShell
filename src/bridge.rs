@@ -190,6 +190,9 @@ mod sys {
             dim: u32,
             out_bgra: *mut u8,
         ) -> i32;
+        pub fn renku_shell_watcher_start() -> i32;
+        pub fn renku_shell_watcher_take_events() -> u32;
+        pub fn renku_shell_watcher_stop() -> i32;
         pub fn renku_shell_notif_observer_start() -> i32;
         pub fn renku_shell_notif_observer_generation() -> u64;
         pub fn renku_shell_notif_observer_stop() -> i32;
@@ -200,6 +203,18 @@ mod sys {
             key_code: u32,
             required_mods: u32,
             forbidden_mods: u32,
+        ) -> i32;
+        pub fn renku_shell_launch_path(path: *const c_char) -> i32;
+        pub fn renku_shell_copy_text(text: *const c_char) -> i32;
+        pub fn renku_shell_run_plugin_nofork(
+            argv: *const *const c_char,
+            argc: i32,
+            stdin_data: *const u8,
+            stdin_len: u32,
+            timeout_ms: u32,
+            out_buf: *mut u8,
+            out_cap: u32,
+            out_len: *mut u32,
         ) -> i32;
         pub fn renku_shell_dismiss_notification(id: i64) -> i32;
         pub fn renku_shell_dismiss_group(group: *const c_char) -> i32;
@@ -496,6 +511,37 @@ pub fn load_app_icon_bgra(sig: &str, dim: u32) -> Option<Vec<u8>> {
     None
 }
 
+pub fn system_watcher_start() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_watcher_start() == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
+}
+
+pub fn system_watcher_take_events() -> crate::live_sync::SystemEvents {
+    #[cfg(target_os = "haiku")]
+    {
+        crate::live_sync::SystemEvents(unsafe { sys::renku_shell_watcher_take_events() })
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        crate::live_sync::SystemEvents::NONE
+    }
+}
+
+pub fn system_watcher_stop() {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe {
+            let _ = sys::renku_shell_watcher_stop();
+        }
+    }
+}
+
 pub fn notif_observer_start() -> bool {
     #[cfg(target_os = "haiku")]
     {
@@ -566,6 +612,93 @@ pub fn install_global_shortcut(
             forbidden_mods,
         );
         false
+    }
+}
+
+/// Launches an application or file path natively via `BRoster::Launch`
+/// without `fork()` (safe alongside active Reverse Venus Vulkan contexts).
+pub fn launch_path(path: &str) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        let Some(c) = sys::to_cstring(path) else {
+            return false;
+        };
+        unsafe { sys::renku_shell_launch_path(c.as_ptr()) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Copies UTF-8 text natively via `be_clipboard` without `fork()`.
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        let Some(c) = sys::to_cstring(text) else {
+            return false;
+        };
+        unsafe { sys::renku_shell_copy_text(c.as_ptr()) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = text;
+        false
+    }
+}
+
+/// Fork-free bounded subprocess execution using Haiku's native `load_image()`.
+pub fn run_plugin_bounded_nofork(
+    path: &std::path::Path,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout_ms: u32,
+    max_stdout_bytes: usize,
+) -> Option<String> {
+    #[cfg(target_os = "haiku")]
+    {
+        let path_str = path.to_str()?;
+        let mut c_args = Vec::with_capacity(args.len() + 1);
+        c_args.push(sys::to_cstring(path_str)?);
+        for a in args {
+            c_args.push(sys::to_cstring(a)?);
+        }
+        let mut ptrs: Vec<*const std::os::raw::c_char> =
+            c_args.iter().map(|c| c.as_ptr()).collect();
+        let argc = ptrs.len() as i32;
+        ptrs.push(std::ptr::null());
+
+        let (stdin_ptr, stdin_len) = match stdin_bytes {
+            Some(b) if !b.is_empty() => (b.as_ptr(), b.len().min(u32::MAX as usize) as u32),
+            _ => (std::ptr::null(), 0),
+        };
+        let cap = max_stdout_bytes.clamp(1, 256 * 1024);
+        let mut out_buf = vec![0u8; cap];
+        let mut out_len: u32 = 0;
+
+        let rc = unsafe {
+            sys::renku_shell_run_plugin_nofork(
+                ptrs.as_ptr(),
+                argc,
+                stdin_ptr,
+                stdin_len,
+                timeout_ms,
+                out_buf.as_mut_ptr(),
+                cap as u32,
+                &mut out_len,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        out_buf.truncate((out_len as usize).min(cap));
+        String::from_utf8(out_buf).ok()
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (path, args, stdin_bytes, timeout_ms, max_stdout_bytes);
+        None
     }
 }
 

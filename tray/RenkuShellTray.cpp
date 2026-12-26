@@ -15,6 +15,7 @@
 #include <Bitmap.h>
 #include <Deskbar.h>
 #include <Directory.h>
+#include <Drivers.h>
 #include <Entry.h>
 #include <Font.h>
 #include <IconUtils.h>
@@ -45,32 +46,42 @@
 
 #include "RenkuShellIcons.h"
 
-// Minimal ACPI battery ioctl struct matching Haiku's acpi_battery driver
-#define RENKU_TRAY_ACPI_MAGIC 'B'
-#define RENKU_TRAY_GET_BAT_INFO (RENKU_TRAY_ACPI_MAGIC + 1)
-#define RENKU_TRAY_GET_EXT_INFO (RENKU_TRAY_ACPI_MAGIC + 2)
+// ACPI battery ioctls matching headers/private/device/power_managment.h
+enum {
+	kTrayIoctlIdentifyDevice = B_DEVICE_OP_CODES_END + 20001,
+	kTrayIoctlGetBatteryInfo,
+	kTrayIoctlGetExtendedBatteryInfo,
+};
 
 struct renku_tray_acpi_bat_info {
-	int state;
-	int current_rate;
-	int capacity;
-	int voltage;
+	uint32 state;
+	uint32 current_rate;
+	uint32 capacity;
+	uint32 voltage;
 };
 
 struct renku_tray_acpi_ext_info {
-	int power_unit;
-	int design_capacity;
-	int last_full_charge;
-	int technology;
-	int design_voltage;
-	int design_capacity_warning;
-	int design_capacity_low;
-	int capacity_granularity_1;
-	int capacity_granularity_2;
+	uint32 power_unit;
+	uint32 design_capacity;
+	uint32 last_full_charge;
+	uint32 technology;
+	uint32 design_voltage;
+	uint32 design_capacity_warning;
+	uint32 design_capacity_low;
+	uint32 capacity_granularity_1;
+	uint32 capacity_granularity_2;
 	char model_number[32];
 	char serial_number[32];
 	char type[32];
 	char oem_info[32];
+	uint16 revision;
+	uint32 cycles;
+	uint32 accuracy;
+	uint32 max_sampling_time;
+	uint32 min_sampling_time;
+	uint32 max_average_interval;
+	uint32 min_average_interval;
+	uint32 swapping_capability;
 };
 
 static const char* kTrayViewName = "RenkuShellTray";
@@ -410,6 +421,35 @@ private:
 		}
 	}
 
+	static bool _ReadAcOnline(bool* outOnline)
+	{
+		DIR* dir = opendir("/dev/power/acpi_ac");
+		if (dir == NULL)
+			return false;
+		bool ok = false;
+		struct dirent* ent = NULL;
+		while ((ent = readdir(dir)) != NULL) {
+			if (ent->d_name[0] == '.')
+				continue;
+			BString path("/dev/power/acpi_ac/");
+			path << ent->d_name;
+			int fd = open(path.String(), O_RDONLY);
+			if (fd >= 0) {
+				uint8 byte = 0;
+				if (read(fd, &byte, 1) == 1) {
+					if (outOnline != NULL)
+						*outOnline = (byte != 0);
+					ok = true;
+				}
+				close(fd);
+			}
+			if (ok)
+				break;
+		}
+		closedir(dir);
+		return ok;
+	}
+
 	static bool _ReadBatterySummary(BString& out)
 	{
 		DIR* dir = opendir("/dev/power/acpi_battery");
@@ -429,16 +469,21 @@ private:
 			renku_tray_acpi_ext_info ext;
 			memset(&info, 0, sizeof(info));
 			memset(&ext, 0, sizeof(ext));
-			if (ioctl(fd, RENKU_TRAY_GET_BAT_INFO, &info, sizeof(info)) == 0
-				&& ioctl(fd, RENKU_TRAY_GET_EXT_INFO, &ext, sizeof(ext)) == 0) {
-				int full = ext.last_full_charge > 0 ? ext.last_full_charge
+			if (ioctl(fd, kTrayIoctlGetBatteryInfo, &info, sizeof(info)) == 0
+				&& ioctl(fd, kTrayIoctlGetExtendedBatteryInfo, &ext, sizeof(ext)) == 0) {
+				uint32 full = ext.last_full_charge > 0 ? ext.last_full_charge
 					: ext.design_capacity;
-				if (full > 0 && info.capacity >= 0) {
-					int pct = (info.capacity * 100) / full;
-					if (pct > 100)
-						pct = 100;
-					out.SetToFormat("Battery %d%%%s", pct,
-						((info.state & 2) != 0) ? " (Charging)" : "");
+				if (full > 0 && full != 0xffffffffU && info.capacity != 0xffffffffU) {
+					uint64 pct = (static_cast<uint64>(info.capacity) * 100ULL)
+						/ static_cast<uint64>(full);
+					if (pct > 100ULL)
+						pct = 100ULL;
+					bool acOnline = false;
+					bool charging = _ReadAcOnline(&acOnline)
+						? (acOnline && (info.state & 0x01) == 0)
+						: ((info.state & 0x02) != 0);
+					out.SetToFormat("Battery %u%%%s", static_cast<unsigned>(pct),
+						charging ? " (Charging)" : "");
 					found = true;
 				}
 			}

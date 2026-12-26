@@ -14,6 +14,7 @@
 
 #include <Application.h>
 #include <Bitmap.h>
+#include <Clipboard.h>
 #include <Deskbar.h>
 #include <Directory.h>
 #include <Drivers.h>
@@ -34,8 +35,10 @@
 #include <NetworkAddress.h>
 #include <NetworkDevice.h>
 #include <NetworkInterface.h>
+#include <NetworkNotifications.h>
 #include <NetworkRoster.h>
 #include <NodeInfo.h>
+#include <NodeMonitor.h>
 #include <Notification.h>
 #include <OS.h>
 #include <ParameterWeb.h>
@@ -57,13 +60,19 @@
 #include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <image.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+extern char** environ;
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -100,7 +109,31 @@ enum {
 	kIoctlGetExtendedBatteryInfo,
 };
 
+static const uint32 kBatteryDischarging = 0x01;
 static const uint32 kBatteryCharging = 0x02;
+
+static bool
+read_acpi_ac_online(bool* outOnline)
+{
+	BDirectory dir("/dev/power/acpi_ac");
+	BEntry entry;
+	if (dir.InitCheck() != B_OK || dir.GetNextEntry(&entry) != B_OK)
+		return false;
+	BPath path;
+	if (entry.GetPath(&path) != B_OK)
+		return false;
+	int fd = open(path.Path(), O_RDONLY);
+	if (fd < 0)
+		return false;
+	uint8_t statusByte = 0;
+	ssize_t n = read(fd, &statusByte, 1);
+	close(fd);
+	if (n != 1)
+		return false;
+	if (outOnline != nullptr)
+		*outOnline = (statusByte != 0);
+	return true;
+}
 
 struct AcpiBatteryInfo {
 	uint32 state;
@@ -736,77 +769,294 @@ renku_shell_load_app_icon_bgra(const char* sig, uint32_t dim, uint8_t* out_bgra)
 
 namespace {
 
-static std::mutex gNotifObsMutex;
-static std::atomic<uint64_t> gNotifObsGen{0};
+static const uint32_t kEvPower = 1u << 0;
+static const uint32_t kEvNetwork = 1u << 1;
+static const uint32_t kEvAudio = 1u << 2;
+static const uint32_t kEvApps = 1u << 3;
+static const uint32_t kEvNotifications = 1u << 4;
+static const uint32_t kEvWidgets = 1u << 5;
 
-class ShellNotifObserverLooper : public BLooper {
+static std::mutex gWatcherMutex;
+static std::atomic<uint64_t> gNotifObsGen{0};
+static std::atomic<uint32_t> gWatcherEvents{0};
+
+class ShellSystemWatcherLooper : public BLooper {
 public:
-	ShellNotifObserverLooper()
+	ShellSystemWatcherLooper()
 		:
-		BLooper("renku_notif_observer")
+		BLooper("renku_system_watcher")
 	{
 	}
 
 	void MessageReceived(BMessage* msg) override
 	{
-		if (msg != nullptr && msg->what == kNotifStateChanged) {
-			gNotifObsGen.fetch_add(1, std::memory_order_relaxed);
+		if (msg == nullptr) {
+			BLooper::MessageReceived(msg);
 			return;
 		}
-		BLooper::MessageReceived(msg);
+		switch (msg->what) {
+			case kNotifStateChanged:
+				gNotifObsGen.fetch_add(1, std::memory_order_release);
+				gWatcherEvents.fetch_or(kEvNotifications, std::memory_order_release);
+				return;
+			case B_NETWORK_MONITOR:
+				gWatcherEvents.fetch_or(kEvNetwork, std::memory_order_release);
+				return;
+			case B_MEDIA_NEW_PARAMETER_VALUE:
+			case B_MEDIA_WEB_CHANGED:
+			case B_MEDIA_DEFAULT_CHANGED:
+			case B_MEDIA_NODE_CREATED:
+			case B_MEDIA_NODE_DELETED:
+			case B_MEDIA_SERVER_STARTED:
+			case B_MEDIA_SERVER_QUIT:
+				gWatcherEvents.fetch_or(kEvAudio, std::memory_order_release);
+				return;
+			case B_SOME_APP_LAUNCHED:
+			case B_SOME_APP_QUIT:
+				gWatcherEvents.fetch_or(kEvApps, std::memory_order_release);
+				return;
+			case B_NODE_MONITOR:
+				gWatcherEvents.fetch_or(kEvWidgets | kEvPower, std::memory_order_release);
+				return;
+			default:
+				BLooper::MessageReceived(msg);
+				return;
+		}
 	}
 };
 
-static ShellNotifObserverLooper* gNotifObsLooper = nullptr;
+static ShellSystemWatcherLooper* gWatcherLooper = nullptr;
+static int gWatcherRefCount = 0;
+static thread_id gAcWatchThread = -1;
+static int gAcStopPipe[2] = { -1, -1 };
+
+static int32
+ac_watch_thread_fn(void* data)
+{
+	int stopReadFd = static_cast<int>(reinterpret_cast<intptr_t>(data));
+	int acFd = -1;
+	{
+		BDirectory dir("/dev/power/acpi_ac");
+		BEntry entry;
+		BPath path;
+		if (dir.InitCheck() == B_OK && dir.GetNextEntry(&entry) == B_OK
+			&& entry.GetPath(&path) == B_OK) {
+			acFd = open(path.Path(), O_RDONLY);
+		}
+	}
+	if (acFd < 0)
+		return 0;
+
+	// Drain any initial pending state so poll() sleeps at 0% CPU until the
+	// next real ACPI AC adapter plug/unplug interrupt.
+	uint8_t initial = 0;
+	(void)read(acFd, &initial, 1);
+
+	for (;;) {
+		struct pollfd fds[2];
+		fds[0].fd = acFd;
+		fds[0].events = POLLIN;
+		fds[0].revents = 0;
+		fds[1].fd = stopReadFd;
+		fds[1].events = POLLIN;
+		fds[1].revents = 0;
+
+		int rc = poll(fds, 2, -1);
+		if (rc < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if ((fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0)
+			break;
+		if ((fds[0].revents & POLLIN) != 0) {
+			uint8_t statusByte = 0;
+			(void)read(acFd, &statusByte, 1);
+			gWatcherEvents.fetch_or(kEvPower, std::memory_order_release);
+		}
+		if ((fds[0].revents & (POLLHUP | POLLERR)) != 0)
+			break;
+	}
+
+	close(acFd);
+	return 0;
+}
+
+static void
+watch_path_if_exists(const char* path, uint32 flags, const BMessenger& target)
+{
+	if (path == nullptr)
+		return;
+	BEntry entry(path, true);
+	node_ref nref;
+	if (entry.InitCheck() == B_OK && entry.Exists()
+		&& entry.GetNodeRef(&nref) == B_OK) {
+		watch_node(&nref, flags, target);
+	}
+}
 
 } // namespace
 
 int32_t
-renku_shell_notif_observer_start(void)
+renku_shell_watcher_start(void)
 {
-	std::lock_guard<std::mutex> guard(gNotifObsMutex);
-	if (gNotifObsLooper != nullptr)
+	std::lock_guard<std::mutex> guard(gWatcherMutex);
+	if (gWatcherLooper != nullptr) {
+		gWatcherRefCount++;
 		return 0;
-	auto* looper = new (std::nothrow) ShellNotifObserverLooper();
+	}
+
+	auto* looper = new (std::nothrow) ShellSystemWatcherLooper();
 	if (looper == nullptr)
 		return -1;
 	if (looper->Run() < 0) {
 		delete looper;
 		return -2;
 	}
-	BMessenger server(kNotificationServerSig);
-	if (server.IsValid()) {
+
+	BMessenger target(nullptr, looper);
+
+	// 1. notification_server push subscription (notifications + DND changes)
+	BMessenger notifServer(kNotificationServerSig);
+	if (notifServer.IsValid()) {
 		BMessage sub(kNotifSubscribe);
-		sub.AddMessenger("target", BMessenger(nullptr, looper));
+		sub.AddMessenger("target", target);
 		BMessage reply;
-		server.SendMessage(&sub, &reply, kIpcTimeout, kIpcTimeout);
+		notifServer.SendMessage(&sub, &reply, kIpcTimeout, kIpcTimeout);
 	}
-	gNotifObsLooper = looper;
+
+	// 2. Network interface / link / WLAN push subscription
+	start_watching_network(
+		B_WATCH_NETWORK_INTERFACE_CHANGES
+			| B_WATCH_NETWORK_LINK_CHANGES
+			| B_WATCH_NETWORK_WLAN_CHANGES,
+		target);
+
+	// 3. Media roster audio volume / mute / output device push subscription
+	status_t mediaErr = B_ERROR;
+	BMediaRoster* roster = BMediaRoster::Roster(&mediaErr);
+	if (roster != nullptr && mediaErr == B_OK) {
+		// Global 1-arg StartWatching subscribes to B_MEDIA_WILDCARD (node
+		// creation/deletion, default output changes, server start/quit).
+		roster->StartWatching(target);
+		// Parameter/web changes must be subscribed per node on the system mixer.
+		media_node mixer;
+		if (roster->GetAudioMixer(&mixer) == B_OK) {
+			roster->StartWatching(target, mixer, B_MEDIA_NEW_PARAMETER_VALUE);
+			roster->StartWatching(target, mixer, B_MEDIA_WEB_CHANGED);
+			roster->ReleaseNode(mixer);
+		}
+	}
+
+	// 4. BRoster application launch / quit (bluetooth_server, MediaPlayer)
+	if (be_roster != nullptr)
+		be_roster->StartWatching(target, B_REQUEST_LAUNCHED | B_REQUEST_QUIT);
+
+	// 5. Filesystem watches for ScreenSaver_settings & SDK widget/rule folders
+	watch_path_if_exists("/boot/home/config/settings", B_WATCH_DIRECTORY, target);
+	watch_path_if_exists("/boot/home/config/settings/ScreenSaver_settings",
+		B_WATCH_STAT | B_WATCH_NAME, target);
+	watch_path_if_exists("/boot/home/config/non-packaged/add-ons/RenkuShell/ControlCenter",
+		B_WATCH_DIRECTORY, target);
+	watch_path_if_exists("/boot/home/config/non-packaged/add-ons/RenkuShell/Today",
+		B_WATCH_DIRECTORY, target);
+	watch_path_if_exists("/boot/home/config/non-packaged/add-ons/RenkuShell/Notifications",
+		B_WATCH_DIRECTORY, target);
+	watch_path_if_exists("/boot/home/config/settings/RenkuShell/notifications.d",
+		B_WATCH_DIRECTORY, target);
+
+	// 6. Instant ACPI AC adapter interrupt watcher via poll() + stop pipe
+	if (pipe(gAcStopPipe) == 0) {
+		thread_id tid = spawn_thread(ac_watch_thread_fn, "renku_ac_watch",
+			B_LOW_PRIORITY,
+			reinterpret_cast<void*>(static_cast<intptr_t>(gAcStopPipe[0])));
+		if (tid >= 0) {
+			gAcWatchThread = tid;
+			resume_thread(tid);
+		} else {
+			close(gAcStopPipe[0]);
+			close(gAcStopPipe[1]);
+			gAcStopPipe[0] = -1;
+			gAcStopPipe[1] = -1;
+		}
+	}
+
+	gWatcherLooper = looper;
+	gWatcherRefCount = 1;
 	return 0;
+}
+
+uint32_t
+renku_shell_watcher_take_events(void)
+{
+	return gWatcherEvents.exchange(0, std::memory_order_acq_rel);
+}
+
+int32_t
+renku_shell_watcher_stop(void)
+{
+	std::lock_guard<std::mutex> guard(gWatcherMutex);
+	if (gWatcherLooper == nullptr)
+		return 0;
+	if (--gWatcherRefCount > 0)
+		return 0;
+
+	if (gAcWatchThread >= 0) {
+		if (gAcStopPipe[1] >= 0) {
+			uint8_t wake = 1;
+			(void)write(gAcStopPipe[1], &wake, 1);
+		}
+		status_t exitCode = B_OK;
+		wait_for_thread(gAcWatchThread, &exitCode);
+		gAcWatchThread = -1;
+	}
+	if (gAcStopPipe[0] >= 0) {
+		close(gAcStopPipe[0]);
+		gAcStopPipe[0] = -1;
+	}
+	if (gAcStopPipe[1] >= 0) {
+		close(gAcStopPipe[1]);
+		gAcStopPipe[1] = -1;
+	}
+
+	BMessenger target(nullptr, gWatcherLooper);
+	BMessenger notifServer(kNotificationServerSig);
+	if (notifServer.IsValid()) {
+		BMessage unsub(kNotifUnsubscribe);
+		unsub.AddMessenger("target", target);
+		notifServer.SendMessage(&unsub);
+	}
+	stop_watching_network(target);
+	BMediaRoster* roster = BMediaRoster::CurrentRoster();
+	if (roster != nullptr)
+		roster->StopWatching(target);
+	if (be_roster != nullptr)
+		be_roster->StopWatching(target);
+	stop_watching(target);
+
+	if (gWatcherLooper->Lock())
+		gWatcherLooper->Quit();
+	gWatcherLooper = nullptr;
+	gWatcherEvents.store(0, std::memory_order_relaxed);
+	return 0;
+}
+
+int32_t
+renku_shell_notif_observer_start(void)
+{
+	return renku_shell_watcher_start();
 }
 
 uint64_t
 renku_shell_notif_observer_generation(void)
 {
-	return gNotifObsGen.load(std::memory_order_relaxed);
+	return gNotifObsGen.load(std::memory_order_acquire);
 }
 
 int32_t
 renku_shell_notif_observer_stop(void)
 {
-	std::lock_guard<std::mutex> guard(gNotifObsMutex);
-	if (gNotifObsLooper == nullptr)
-		return 0;
-	BMessenger server(kNotificationServerSig);
-	if (server.IsValid()) {
-		BMessage unsub(kNotifUnsubscribe);
-		unsub.AddMessenger("target", BMessenger(nullptr, gNotifObsLooper));
-		server.SendMessage(&unsub);
-	}
-	if (gNotifObsLooper->Lock())
-		gNotifObsLooper->Quit();
-	gNotifObsLooper = nullptr;
-	return 0;
+	return renku_shell_watcher_stop();
 }
 
 int32_t
@@ -1329,7 +1579,13 @@ renku_shell_query_status(RenkuShellStatusRaw* out)
 							pct = 100ULL;
 						out->battery_present = 1;
 						out->battery_percent = static_cast<uint8_t>(pct);
-						out->battery_charging = (info.state & kBatteryCharging) != 0 ? 1 : 0;
+						bool acOnline = false;
+						if (read_acpi_ac_online(&acOnline)) {
+							out->battery_charging = (acOnline
+								&& (info.state & kBatteryDischarging) == 0) ? 1 : 0;
+						} else {
+							out->battery_charging = (info.state & kBatteryCharging) != 0 ? 1 : 0;
+						}
 						out->battery_capacity = info.capacity;
 						out->battery_full_charge = ext.last_full_charge;
 						out->battery_design_capacity = ext.design_capacity;
@@ -1972,6 +2228,279 @@ renku_shell_install_shortcut(const char* settings_path, const char* command,
 		unlink(tmpPath.String());
 		return -4;
 	}
+	return 0;
+}
+
+int32_t
+renku_shell_launch_path(const char* path)
+{
+	if (path == nullptr || path[0] == '\0' || be_roster == nullptr)
+		return -1;
+	entry_ref ref;
+	if (get_ref_for_path(path, &ref) != B_OK)
+		return -2;
+	status_t st = be_roster->Launch(&ref);
+	return (st == B_OK || st == B_ALREADY_RUNNING) ? 0 : -3;
+}
+
+int32_t
+renku_shell_copy_text(const char* text)
+{
+	if (text == nullptr || be_clipboard == nullptr)
+		return -1;
+	if (!be_clipboard->Lock())
+		return -2;
+	be_clipboard->Clear();
+	BMessage* clip = be_clipboard->Data();
+	status_t st = B_ERROR;
+	if (clip != nullptr) {
+		st = clip->AddData("text/plain", B_MIME_TYPE, text, std::strlen(text));
+		if (st == B_OK)
+			st = be_clipboard->Commit();
+	}
+	be_clipboard->Unlock();
+	return (st == B_OK) ? 0 : -3;
+}
+
+} // extern "C"
+
+namespace {
+
+static std::mutex gLoadImageMutex;
+
+struct StdinFeederArg {
+	int fd;
+	std::vector<uint8_t> data;
+};
+
+static int32
+stdin_feeder_thread_fn(void* raw)
+{
+	auto* arg = static_cast<StdinFeederArg*>(raw);
+	if (arg != nullptr) {
+		const uint8_t* ptr = arg->data.data();
+		size_t left = arg->data.size();
+		while (left > 0) {
+			ssize_t n = write(arg->fd, ptr, left);
+			if (n <= 0)
+				break;
+			ptr += static_cast<size_t>(n);
+			left -= static_cast<size_t>(n);
+		}
+		close(arg->fd);
+		delete arg;
+	}
+	return 0;
+}
+
+static void
+set_cloexec(int fd)
+{
+	if (fd >= 0) {
+		int flags = fcntl(fd, F_GETFD, 0);
+		if (flags >= 0)
+			fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+	}
+}
+
+} // namespace
+
+extern "C" {
+
+// Fork-free bounded subprocess runner using Haiku's native load_image().
+// Never calls fork(), so active Reverse Venus Vulkan shared ringbuffers in the
+// parent GPUI process are never marked copy-on-write.
+int32_t
+renku_shell_run_plugin_nofork(const char* const* argv, int32_t argc,
+	const uint8_t* stdin_data, uint32_t stdin_len, uint32_t timeout_ms,
+	uint8_t* out_buf, uint32_t out_cap, uint32_t* out_len)
+{
+	if (argv == nullptr || argc < 1 || argv[0] == nullptr
+		|| out_buf == nullptr || out_cap == 0 || out_len == nullptr) {
+		return -1;
+	}
+	*out_len = 0;
+
+	int outPipe[2] = { -1, -1 };
+	if (pipe(outPipe) != 0)
+		return -2;
+	set_cloexec(outPipe[0]);
+	set_cloexec(outPipe[1]);
+
+	int inPipe[2] = { -1, -1 };
+	bool hasStdin = (stdin_data != nullptr && stdin_len > 0);
+	if (hasStdin) {
+		if (pipe(inPipe) != 0) {
+			close(outPipe[0]);
+			close(outPipe[1]);
+			return -3;
+		}
+		set_cloexec(inPipe[0]);
+		set_cloexec(inPipe[1]);
+	}
+
+	int devNull = open("/dev/null", O_RDWR);
+	set_cloexec(devNull);
+
+	thread_id childTid = -1;
+	{
+		std::lock_guard<std::mutex> guard(gLoadImageMutex);
+		int savedIn = dup(STDIN_FILENO);
+		int savedOut = dup(STDOUT_FILENO);
+		int savedErr = dup(STDERR_FILENO);
+		set_cloexec(savedIn);
+		set_cloexec(savedOut);
+		set_cloexec(savedErr);
+
+		if (hasStdin)
+			dup2(inPipe[0], STDIN_FILENO);
+		else if (devNull >= 0)
+			dup2(devNull, STDIN_FILENO);
+
+		dup2(outPipe[1], STDOUT_FILENO);
+		if (devNull >= 0)
+			dup2(devNull, STDERR_FILENO);
+
+		// load_image() parses both ELF binaries and #! scripts without fork().
+		childTid = load_image(argc, const_cast<const char**>(argv),
+			const_cast<const char**>(environ));
+
+		if (savedIn >= 0) {
+			dup2(savedIn, STDIN_FILENO);
+			close(savedIn);
+		}
+		if (savedOut >= 0) {
+			dup2(savedOut, STDOUT_FILENO);
+			close(savedOut);
+		}
+		if (savedErr >= 0) {
+			dup2(savedErr, STDERR_FILENO);
+			close(savedErr);
+		}
+	}
+
+	if (devNull >= 0)
+		close(devNull);
+	close(outPipe[1]);
+	if (inPipe[0] >= 0)
+		close(inPipe[0]);
+
+	if (childTid < 0) {
+		close(outPipe[0]);
+		if (inPipe[1] >= 0)
+			close(inPipe[1]);
+		return -4;
+	}
+
+	// Start child thread
+	if (resume_thread(childTid) != B_OK) {
+		kill_team(childTid);
+		close(outPipe[0]);
+		if (inPipe[1] >= 0)
+			close(inPipe[1]);
+		return -5;
+	}
+
+	// Stream stdin asynchronously so large payloads never deadlock on pipe full
+	thread_id feederTid = -1;
+	if (hasStdin && inPipe[1] >= 0) {
+		auto* arg = new (std::nothrow) StdinFeederArg();
+		if (arg != nullptr) {
+			arg->fd = inPipe[1];
+			arg->data.assign(stdin_data, stdin_data + stdin_len);
+			feederTid = spawn_thread(stdin_feeder_thread_fn, "renku_plugin_in",
+				B_LOW_PRIORITY, arg);
+			if (feederTid >= 0) {
+				resume_thread(feederTid);
+				inPipe[1] = -1; // owned by feeder
+			} else {
+				delete arg;
+			}
+		}
+		if (inPipe[1] >= 0) {
+			close(inPipe[1]);
+			inPipe[1] = -1;
+		}
+	}
+
+	// Non-blocking bounded stdout read with hard deadline
+	int flags = fcntl(outPipe[0], F_GETFL, 0);
+	if (flags >= 0)
+		fcntl(outPipe[0], F_SETFL, flags | O_NONBLOCK);
+
+	const bigtime_t deadline = system_time()
+		+ static_cast<bigtime_t>(timeout_ms) * 1000LL;
+	uint32_t totalRead = 0;
+	bool eof = false;
+
+	while (!eof) {
+		bigtime_t now = system_time();
+		if (now >= deadline)
+			break;
+		int waitMs = static_cast<int>((deadline - now + 999LL) / 1000LL);
+		if (waitMs > 50)
+			waitMs = 50;
+
+		struct pollfd pfd;
+		pfd.fd = outPipe[0];
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		int prc = poll(&pfd, 1, waitMs);
+		if (prc > 0 && (pfd.revents & (POLLIN | POLLHUP)) != 0) {
+			for (;;) {
+				uint8_t sink[512];
+				uint8_t* dst = (totalRead < out_cap) ? (out_buf + totalRead) : sink;
+				size_t avail = (totalRead < out_cap)
+					? static_cast<size_t>(out_cap - totalRead)
+					: sizeof(sink);
+				ssize_t n = read(outPipe[0], dst, avail);
+				if (n > 0) {
+					if (totalRead < out_cap)
+						totalRead += static_cast<uint32_t>(n);
+				} else if (n == 0) {
+					eof = true;
+					break;
+				} else {
+					if (errno == EAGAIN || errno == EWOULDBLOCK)
+						break;
+					eof = true;
+					break;
+				}
+			}
+		} else if (prc > 0 && (pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+			eof = true;
+		}
+	}
+	close(outPipe[0]);
+
+	// Reap child respecting remaining deadline; kill_team on timeout
+	int status = 0;
+	bool exitedOk = false;
+	for (;;) {
+		pid_t w = waitpid(static_cast<pid_t>(childTid), &status, WNOHANG);
+		if (w == static_cast<pid_t>(childTid)) {
+			exitedOk = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+			break;
+		}
+		if (w < 0)
+			break;
+		if (system_time() >= deadline) {
+			kill_team(childTid);
+			waitpid(static_cast<pid_t>(childTid), &status, 0);
+			exitedOk = false;
+			break;
+		}
+		snooze(8000);
+	}
+
+	if (feederTid >= 0) {
+		status_t dummy = B_OK;
+		wait_for_thread(feederTid, &dummy);
+	}
+
+	if (!exitedOk)
+		return -6;
+	*out_len = totalRead;
 	return 0;
 }
 

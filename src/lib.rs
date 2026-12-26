@@ -12,6 +12,7 @@ pub mod i18n;
 pub mod icons;
 pub mod instance;
 pub mod layout;
+pub mod live_sync;
 pub mod media_thumb;
 pub mod notifications;
 pub mod plugins;

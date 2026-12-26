@@ -21,12 +21,20 @@ use crate::icons::ShellIcon;
 use crate::notifications::{NotificationItem, NotificationKind};
 use std::collections::HashMap;
 use std::fs;
+#[cfg(not(target_os = "haiku"))]
 use std::io::{Read, Write};
+#[cfg(target_os = "haiku")]
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "haiku"))]
 use std::process::{Command, Stdio};
+#[cfg(not(target_os = "haiku"))]
 use std::thread;
+#[cfg(not(target_os = "haiku"))]
 use std::time::{Duration, Instant};
+#[cfg(target_os = "haiku")]
+use std::time::Duration;
 
 pub const CONTROL_CENTER_WIDGET_DIRS: &[&str] = &[
     "/boot/home/config/non-packaged/add-ons/RenkuShell/ControlCenter",
@@ -869,12 +877,10 @@ pub fn invoke_notification_action(action: &ResolvedNotificationAction, notif_id:
     let mut should_dismiss = action.dismiss_after;
     match &action.target {
         NotificationActionTarget::OpenApp(path) => {
-            let _ = Command::new("/bin/open").arg(path).spawn();
+            let _ = crate::bridge::launch_path(path);
         }
         NotificationActionTarget::CopyText(text) => {
-            let _ = Command::new("/bin/clipboard")
-                .args(["-c", text.as_str()])
-                .spawn();
+            let _ = crate::bridge::copy_text_to_clipboard(text);
         }
         NotificationActionTarget::PluginCallback {
             plugin_path,
@@ -911,56 +917,71 @@ fn run_plugin_bounded(
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
 ) -> Option<String> {
-    let mut cmd = Command::new(path);
-    cmd.args(args)
-        .stdin(if stdin_bytes.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    let mut child = cmd.spawn().ok()?;
-    if let (Some(bytes), Some(mut stdin)) = (stdin_bytes, child.stdin.take()) {
-        let payload = bytes.to_vec();
-        thread::spawn(move || {
-            let _ = stdin.write_all(&payload);
-        });
+    #[cfg(target_os = "haiku")]
+    {
+        let timeout_ms = timeout.as_millis().clamp(50, 30_000) as u32;
+        return crate::bridge::run_plugin_bounded_nofork(
+            path,
+            args,
+            stdin_bytes,
+            timeout_ms,
+            MAX_STDOUT_BYTES as usize,
+        );
     }
 
-    let stdout_pipe = child.stdout.take()?;
-    let reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.take(MAX_STDOUT_BYTES).read_to_end(&mut buf);
-        buf
-    });
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let mut cmd = Command::new(path);
+        cmd.args(args)
+            .stdin(if stdin_bytes.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
 
-    let deadline = Instant::now() + timeout;
-    let exited_ok = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
+        let mut child = cmd.spawn().ok()?;
+        if let (Some(bytes), Some(mut stdin)) = (stdin_bytes, child.stdin.take()) {
+            let payload = bytes.to_vec();
+            thread::spawn(move || {
+                let _ = stdin.write_all(&payload);
+            });
+        }
+
+        let stdout_pipe = child.stdout.take()?;
+        let reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.take(MAX_STDOUT_BYTES).read_to_end(&mut buf);
+            buf
+        });
+
+        let deadline = Instant::now() + timeout;
+        let exited_ok = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break false;
+                    }
+                    thread::sleep(Duration::from_millis(8));
+                }
+                Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
                     break false;
                 }
-                thread::sleep(Duration::from_millis(8));
             }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break false;
-            }
-        }
-    };
+        };
 
-    if !exited_ok {
-        return None;
+        if !exited_ok {
+            return None;
+        }
+        let bytes = reader.join().ok()?;
+        String::from_utf8(bytes).ok()
     }
-    let bytes = reader.join().ok()?;
-    String::from_utf8(bytes).ok()
 }
 
 #[cfg(test)]
