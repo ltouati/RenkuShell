@@ -15,6 +15,77 @@ pub struct WifiNetwork {
     pub signal: u8,
     pub encrypted: bool,
     pub connected: bool,
+    pub auth_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioOutputDevice {
+    pub addon: i32,
+    pub flavor_id: i32,
+    pub name: String,
+    pub active: bool,
+}
+
+/// Smooth ease-out `[0.06..=0.94]` scanning progress curve for Wi-Fi /
+/// Bluetooth sub-pane scan progress bars.
+pub fn scan_progress_fraction(elapsed_secs: f32, expected_secs: f32) -> f32 {
+    let t = if elapsed_secs.is_finite() {
+        elapsed_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let dur = if expected_secs.is_finite() && expected_secs > 0.25 {
+        expected_secs
+    } else {
+        3.0
+    };
+    let eased = 1.0 - (-t / (dur * 0.45)).exp();
+    (0.06 + 0.88 * eased).clamp(0.06, 0.94)
+}
+
+/// Deduplicates and sorts Haiku audio output devices: active first, drops
+/// `"Null Audio"` when at least one real output exists, then alphabetical.
+pub fn sort_audio_outputs(raw: Vec<AudioOutputDevice>) -> Vec<AudioOutputDevice> {
+    let mut merged: Vec<AudioOutputDevice> = Vec::new();
+    for mut dev in raw {
+        let name = dev.name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        dev.name = name;
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|d| (d.addon == dev.addon && d.flavor_id == dev.flavor_id) || d.name == dev.name)
+        {
+            existing.active |= dev.active;
+        } else {
+            merged.push(dev);
+        }
+    }
+    let has_real = merged
+        .iter()
+        .any(|d| !d.name.eq_ignore_ascii_case("null audio"));
+    if has_real {
+        merged.retain(|d| !d.name.eq_ignore_ascii_case("null audio"));
+    }
+    merged.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    merged
+}
+
+/// Maps Haiku `B_NETWORK_AUTHENTICATION_*` constants to short human labels.
+pub fn wifi_auth_mode_label(mode: u32) -> &'static str {
+    match mode {
+        0 => "Open",
+        1 => "WEP",
+        2 => "WPA",
+        3 => "WPA2",
+        4 => "EAP",
+        _ => "Secured",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -64,6 +135,9 @@ pub fn merge_and_sort_wifi_networks(raw: Vec<WifiNetwork>) -> Vec<WifiNetwork> {
             if net.signal > existing.signal {
                 existing.signal = net.signal;
                 existing.bssid = net.bssid;
+                if !net.auth_label.is_empty() {
+                    existing.auth_label = net.auth_label;
+                }
             }
         } else {
             merged.push(net);
@@ -148,6 +222,7 @@ mod tests {
                 signal: 50,
                 encrypted: true,
                 connected: false,
+                auth_label: "WPA2".into(),
             },
             WifiNetwork {
                 ssid: "WIFI_DES_TOUATI".into(),
@@ -155,6 +230,7 @@ mod tests {
                 signal: 22,
                 encrypted: true,
                 connected: false,
+                auth_label: "WPA2".into(),
             },
             WifiNetwork {
                 ssid: "iot-network".into(),
@@ -162,6 +238,7 @@ mod tests {
                 signal: 90,
                 encrypted: true,
                 connected: false,
+                auth_label: "WPA2".into(),
             },
             WifiNetwork {
                 ssid: "WIFI_DES_TOUATI".into(),
@@ -169,6 +246,7 @@ mod tests {
                 signal: 80,
                 encrypted: true,
                 connected: true,
+                auth_label: "WPA2".into(),
             },
             WifiNetwork {
                 ssid: "GuestNet".into(),
@@ -176,6 +254,7 @@ mod tests {
                 signal: 60,
                 encrypted: false,
                 connected: false,
+                auth_label: "Open".into(),
             },
         ];
 
@@ -237,5 +316,66 @@ mod tests {
         assert_eq!(wifi_signal_bars_for(80), 3);
         assert_eq!(wifi_signal_bars_for(92), 4);
         assert_eq!(wifi_signal_bars_for(100), 4);
+    }
+
+    #[test]
+    fn scan_progress_curve_advances_smoothly_and_stays_bounded() {
+        let p0 = scan_progress_fraction(0.0, 5.0);
+        let p1 = scan_progress_fraction(1.5, 5.0);
+        let p2 = scan_progress_fraction(4.5, 5.0);
+        let p_long = scan_progress_fraction(30.0, 5.0);
+        assert!(p0 >= 0.05 && p0 < p1 && p1 < p2 && p2 <= 0.94);
+        assert!((0.85..=0.94).contains(&p_long));
+        assert!((0.0..=1.0).contains(&scan_progress_fraction(f32::NAN, 5.0)));
+        assert!((0.0..=1.0).contains(&scan_progress_fraction(-2.0, 0.0)));
+    }
+
+    #[test]
+    fn sorts_audio_outputs_active_first_and_hides_null_when_real_devices_exist() {
+        let outputs = sort_audio_outputs(vec![
+            AudioOutputDevice {
+                addon: 1,
+                flavor_id: 0,
+                name: "Null Audio".into(),
+                active: false,
+            },
+            AudioOutputDevice {
+                addon: 2,
+                flavor_id: 1,
+                name: "USB DAC".into(),
+                active: false,
+            },
+            AudioOutputDevice {
+                addon: 2,
+                flavor_id: 0,
+                name: "HD Audio".into(),
+                active: true,
+            },
+            AudioOutputDevice {
+                addon: 2,
+                flavor_id: 0,
+                name: "HD Audio".into(),
+                active: false,
+            },
+        ]);
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[0].name, "HD Audio");
+        assert!(outputs[0].active);
+        assert_eq!(outputs[1].name, "USB DAC");
+
+        // Falls back to Null Audio when no hardware output exists
+        let only_null = sort_audio_outputs(vec![AudioOutputDevice {
+            addon: 1,
+            flavor_id: 0,
+            name: "Null Audio".into(),
+            active: true,
+        }]);
+        assert_eq!(only_null.len(), 1);
+        assert_eq!(only_null[0].name, "Null Audio");
+
+        assert_eq!(wifi_auth_mode_label(0), "Open");
+        assert_eq!(wifi_auth_mode_label(1), "WEP");
+        assert_eq!(wifi_auth_mode_label(2), "WPA");
+        assert_eq!(wifi_auth_mode_label(3), "WPA2");
     }
 }

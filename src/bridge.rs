@@ -5,10 +5,11 @@
 
 use crate::anchor::DesktopLayout;
 use crate::devices::{
-    BluetoothDeviceInfo, WifiNetwork, merge_and_sort_wifi_networks, sort_bluetooth_devices,
+    AudioOutputDevice, BluetoothDeviceInfo, WifiNetwork, merge_and_sort_wifi_networks,
+    sort_audio_outputs, sort_bluetooth_devices,
 };
 #[cfg(target_os = "haiku")]
-use crate::devices::BtConnState;
+use crate::devices::{BtConnState, wifi_auth_mode_label};
 #[cfg(target_os = "haiku")]
 use crate::notifications::{NotificationItem, NotificationKind};
 use crate::notifications::NotificationSnapshot;
@@ -29,6 +30,7 @@ mod sys {
         pub wifi_ssid: [c_char; 64],
         pub wifi_signal: u8,
         pub wifi_signal_valid: u8,
+        pub wifi_mac: [c_char; 24],
         pub ipv4: [c_char; 48],
         pub bluetooth_running: u8,
         pub brightness: f32,
@@ -49,6 +51,7 @@ mod sys {
         pub media_album: [c_char; 96],
         pub media_uri: [c_char; 512],
         pub media_position_us: i64,
+        pub media_duration_us: i64,
         pub dnd_enabled: u8,
         pub dark_mode: u8,
     }
@@ -62,6 +65,7 @@ mod sys {
                 wifi_ssid: [0; 64],
                 wifi_signal: 0,
                 wifi_signal_valid: 0,
+                wifi_mac: [0; 24],
                 ipv4: [0; 48],
                 bluetooth_running: 0,
                 brightness: 0.75,
@@ -82,6 +86,7 @@ mod sys {
                 media_album: [0; 96],
                 media_uri: [0; 512],
                 media_position_us: 0,
+                media_duration_us: 0,
                 dnd_enabled: 0,
                 dark_mode: 0,
             }
@@ -108,6 +113,15 @@ mod sys {
         signal: u8,
         encrypted: u8,
         connected: u8,
+        auth_mode: u32,
+        user_data: *mut c_void,
+    );
+
+    pub type RenkuAudioOutputCallback = unsafe extern "C" fn(
+        addon: i32,
+        flavor_id: i32,
+        name: *const c_char,
+        active: u8,
         user_data: *mut c_void,
     );
 
@@ -141,6 +155,13 @@ mod sys {
         pub fn renku_shell_set_volume(normalized: f32, muted: u8) -> i32;
         pub fn renku_shell_query_status(out: *mut RenkuShellStatusRaw) -> i32;
         pub fn renku_shell_media_control(action: i32) -> i32;
+        pub fn renku_shell_media_seek(position_us: i64) -> i32;
+        pub fn renku_shell_activate_media_player() -> i32;
+        pub fn renku_shell_list_audio_outputs(
+            cb: Option<RenkuAudioOutputCallback>,
+            user_data: *mut c_void,
+        ) -> i32;
+        pub fn renku_shell_set_audio_output(addon: i32, flavor_id: i32) -> i32;
         pub fn renku_shell_decode_media_thumbnail(
             path: *const c_char,
             position_us: i64,
@@ -154,7 +175,10 @@ mod sys {
             cb: Option<RenkuWifiCallback>,
             user_data: *mut c_void,
         ) -> i32;
-        pub fn renku_shell_join_wifi_network(ssid: *const c_char) -> i32;
+        pub fn renku_shell_join_wifi_network(
+            ssid: *const c_char,
+            password: *const c_char,
+        ) -> i32;
         pub fn renku_shell_leave_wifi_network(ssid: *const c_char) -> i32;
         pub fn renku_shell_set_bluetooth_enabled(enabled: u8) -> i32;
         pub fn renku_shell_list_bluetooth_devices(
@@ -383,6 +407,7 @@ pub fn query_status() -> SystemStatus {
                 wifi_label: unsafe { sys::c_buf_to_string(&raw.wifi_label) },
                 wifi_ssid: unsafe { sys::c_buf_to_string(&raw.wifi_ssid) },
                 wifi_signal: (raw.wifi_signal_valid != 0).then_some(raw.wifi_signal.min(100)),
+                wifi_mac: unsafe { sys::c_buf_to_string(&raw.wifi_mac) },
                 ipv4: unsafe { sys::c_buf_to_string(&raw.ipv4) },
                 bluetooth_running: raw.bluetooth_running != 0,
                 brightness: raw.brightness,
@@ -403,6 +428,7 @@ pub fn query_status() -> SystemStatus {
                 media_album: unsafe { sys::c_buf_to_string(&raw.media_album) },
                 media_uri: unsafe { sys::c_buf_to_string(&raw.media_uri) },
                 media_position_us: raw.media_position_us,
+                media_duration_us: raw.media_duration_us,
                 dnd_enabled: raw.dnd_enabled != 0,
                 dark_mode: raw.dark_mode != 0,
             };
@@ -458,6 +484,79 @@ pub fn media_control(action: MediaAction) -> bool {
     }
 }
 
+pub fn media_seek(position_us: i64) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_media_seek(position_us.max(0)) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = position_us;
+        false
+    }
+}
+
+pub fn activate_media_player() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_activate_media_player() == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
+}
+
+pub fn list_audio_outputs() -> Vec<AudioOutputDevice> {
+    #[cfg(target_os = "haiku")]
+    {
+        use std::os::raw::{c_char, c_void};
+
+        let mut raw = Vec::new();
+        unsafe extern "C" fn collect_audio(
+            addon: i32,
+            flavor_id: i32,
+            name: *const c_char,
+            active: u8,
+            user_data: *mut c_void,
+        ) {
+            if user_data.is_null() {
+                return;
+            }
+            let out = unsafe { &mut *(user_data as *mut Vec<AudioOutputDevice>) };
+            out.push(AudioOutputDevice {
+                addon,
+                flavor_id,
+                name: unsafe { sys::c_ptr_to_string(name) },
+                active: active != 0,
+            });
+        }
+        unsafe {
+            sys::renku_shell_list_audio_outputs(
+                Some(collect_audio),
+                (&mut raw as *mut Vec<AudioOutputDevice>).cast::<c_void>(),
+            );
+        }
+        sort_audio_outputs(raw)
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        sort_audio_outputs(Vec::new())
+    }
+}
+
+pub fn set_audio_output(addon: i32, flavor_id: i32) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_set_audio_output(addon, flavor_id) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (addon, flavor_id);
+        false
+    }
+}
+
 /// Lists deduplicated, signal-sorted Wi-Fi networks on the primary wireless
 /// interface (`do_scan = true` runs an active scan first).
 pub fn list_wifi_networks(do_scan: bool) -> Vec<WifiNetwork> {
@@ -472,6 +571,7 @@ pub fn list_wifi_networks(do_scan: bool) -> Vec<WifiNetwork> {
             signal: u8,
             encrypted: u8,
             connected: u8,
+            auth_mode: u32,
             user_data: *mut c_void,
         ) {
             if user_data.is_null() {
@@ -484,6 +584,7 @@ pub fn list_wifi_networks(do_scan: bool) -> Vec<WifiNetwork> {
                 signal,
                 encrypted: encrypted != 0,
                 connected: connected != 0,
+                auth_label: wifi_auth_mode_label(auth_mode).to_string(),
             });
         }
 
@@ -503,17 +604,19 @@ pub fn list_wifi_networks(do_scan: bool) -> Vec<WifiNetwork> {
     }
 }
 
-pub fn join_wifi_network(ssid: &str) -> bool {
+pub fn join_wifi_network(ssid: &str, password: Option<&str>) -> bool {
     #[cfg(target_os = "haiku")]
     {
         let Some(cs) = sys::to_cstring(ssid) else {
             return false;
         };
-        unsafe { sys::renku_shell_join_wifi_network(cs.as_ptr()) == 0 }
+        let cpw = password.filter(|p| !p.is_empty()).and_then(sys::to_cstring);
+        let pw_ptr = cpw.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        unsafe { sys::renku_shell_join_wifi_network(cs.as_ptr(), pw_ptr) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
     {
-        let _ = ssid;
+        let _ = (ssid, password);
         false
     }
 }

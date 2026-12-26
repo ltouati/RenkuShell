@@ -7,9 +7,10 @@
 #![forbid(unsafe_code)]
 
 use gpui::{
-    App, AppContext, Application, Bounds, Context, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement,
-    Styled, Window, WindowBounds, WindowKind, WindowOptions, div, img, point, px, rgb, size,
+    App, AppContext, Application, Bounds, Context, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, ScrollDelta, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowKind, WindowOptions, div, img,
+    point, px, rgb, size,
 };
 use renku_kit::{
     B_DARKEN_2_TINT, HaikuTheme, ScrollBarState, renku_vertical_scrollbar, tint_color,
@@ -42,6 +43,7 @@ struct NotificationCenterView {
     status: SystemStatus,
     expanded_groups: HashSet<String>,
     scrollbar: ScrollBarState,
+    focus_handle: FocusHandle,
     opened_at: Instant,
     drawer_height: f32,
     dismiss_on_blur: bool,
@@ -124,6 +126,9 @@ impl NotificationCenterView {
         })
         .detach();
 
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
         Self {
             theme,
             catalog,
@@ -132,6 +137,7 @@ impl NotificationCenterView {
             status,
             expanded_groups: HashSet::new(),
             scrollbar: ScrollBarState::new(),
+            focus_handle,
             opened_at: Instant::now(),
             drawer_height,
             dismiss_on_blur,
@@ -200,7 +206,10 @@ impl NotificationCenterView {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
-            "escape" => cx.quit(),
+            "escape" => {
+                dismiss_if_running(&pid_file_for("control-center"));
+                cx.quit();
+            }
             "up" => {
                 self.scrollbar.scroll_by(-1);
                 cx.notify();
@@ -659,6 +668,7 @@ impl Render for NotificationCenterView {
 
         div()
             .id("renku-notification-center-root")
+            .track_focus(&self.focus_handle)
             .size_full()
             .bg(rgb(panel_bg))
             .border_1()

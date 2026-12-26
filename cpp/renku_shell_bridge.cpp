@@ -18,6 +18,7 @@
 #include <Drivers.h>
 #include <Entry.h>
 #include <InterfaceDefs.h>
+#include <MediaAddOn.h>
 #include <MediaDefs.h>
 #include <MediaFile.h>
 #include <MediaFormats.h>
@@ -197,6 +198,7 @@ struct MediaTrackInfo {
 	char    album[96] = {};
 	char    uri[512] = {};
 	int64_t position_us = 0;
+	int64_t duration_us = 0;
 };
 
 static bool
@@ -341,6 +343,17 @@ find_media_player_window(BMessenger& player, int32* outIndex,
 			&& pReply.FindInt64("result", &pos) == B_OK && pos > 0) {
 			outInfo->position_us = pos;
 		}
+
+		BMessage dReq(B_GET_PROPERTY);
+		dReq.AddSpecifier("Duration");
+		dReq.AddSpecifier("CurrentTrack");
+		dReq.AddSpecifier("Window", bestIdx);
+		BMessage dReply;
+		int64 dur = 0;
+		if (player.SendMessage(&dReq, &dReply, kIpcTimeout, kIpcTimeout) == B_OK
+			&& dReply.FindInt64("result", &dur) == B_OK && dur > 0) {
+			outInfo->duration_us = dur;
+		}
 	}
 	return true;
 }
@@ -461,6 +474,7 @@ struct RenkuShellStatusRaw {
 	char     wifi_ssid[64];
 	uint8_t  wifi_signal;
 	uint8_t  wifi_signal_valid;
+	char     wifi_mac[24];
 	char     ipv4[48];
 	uint8_t  bluetooth_running;
 	float    brightness;
@@ -481,6 +495,7 @@ struct RenkuShellStatusRaw {
 	char     media_album[96];
 	char     media_uri[512];
 	int64_t  media_position_us;
+	int64_t  media_duration_us;
 	uint8_t  dnd_enabled;
 	uint8_t  dark_mode;
 };
@@ -880,6 +895,9 @@ renku_shell_query_status(RenkuShellStatusRaw* out)
 
 			if (bestKind == 2) {
 				BNetworkDevice device(bestName);
+				BNetworkAddress hwAddr;
+				if (device.GetHardwareAddress(hwAddr) == B_OK && !hwAddr.IsEmpty())
+					copy_str(out->wifi_mac, sizeof(out->wifi_mac), hwAddr.ToString(false).String());
 				uint32 assocCookie = 0;
 				wireless_network assocNet = {};
 				if (device.GetNextAssociatedNetwork(assocCookie, assocNet) == B_OK) {
@@ -973,6 +991,7 @@ renku_shell_query_status(RenkuShellStatusRaw* out)
 				copy_str(out->media_album, sizeof(out->media_album), info.album);
 				copy_str(out->media_uri, sizeof(out->media_uri), info.uri);
 				out->media_position_us = info.position_us;
+				out->media_duration_us = info.duration_us;
 			}
 		}
 	}
@@ -1002,6 +1021,121 @@ renku_shell_media_control(int32_t action)
 	if (reply.FindInt32("error", &err) == B_OK && err != B_OK)
 		return -3;
 	return 0;
+}
+
+int32_t
+renku_shell_media_seek(int64_t position_us)
+{
+	if (position_us < 0)
+		position_us = 0;
+	BMessenger player(kMediaPlayerSig);
+	int32 windowIdx = 0;
+	if (!find_media_player_window(player, &windowIdx, nullptr))
+		return -1;
+
+	BMessage msg(B_SET_PROPERTY);
+	msg.AddSpecifier("Position");
+	msg.AddSpecifier("Window", windowIdx);
+	msg.AddInt64("data", position_us);
+	BMessage reply;
+	if (player.SendMessage(&msg, &reply, kIpcTimeout, kIpcTimeout) != B_OK)
+		return -2;
+	int32 err = B_OK;
+	if (reply.FindInt32("error", &err) == B_OK && err != B_OK)
+		return -3;
+	return 0;
+}
+
+int32_t
+renku_shell_activate_media_player(void)
+{
+	if (be_roster == nullptr)
+		return -1;
+	team_id team = be_roster->TeamFor(kMediaPlayerSig);
+	if (team < 0)
+		return -2;
+	return (be_roster->ActivateApp(team) == B_OK) ? 0 : -3;
+}
+
+typedef void (*RenkuAudioOutputCallback)(
+	int32_t addon,
+	int32_t flavor_id,
+	const char* name,
+	uint8_t active,
+	void* user_data);
+
+int32_t
+renku_shell_list_audio_outputs(RenkuAudioOutputCallback cb, void* user_data)
+{
+	status_t err = B_OK;
+	BMediaRoster* roster = BMediaRoster::Roster(&err);
+	if (roster == nullptr || err != B_OK)
+		return -1;
+
+	dormant_node_info activeDormant = {};
+	bool hasActiveDormant = false;
+	char activeName[B_MEDIA_NAME_LENGTH] = {};
+	media_node outNode;
+	if (roster->GetAudioOutput(&outNode) == B_OK) {
+		if (roster->GetDormantNodeFor(outNode, &activeDormant) == B_OK)
+			hasActiveDormant = true;
+		live_node_info liveInfo;
+		if (roster->GetLiveNodeInfo(outNode, &liveInfo) == B_OK)
+			copy_str(activeName, sizeof(activeName), liveInfo.name);
+		roster->ReleaseNode(outNode);
+	}
+
+	media_format fmt;
+	fmt.Clear();
+	fmt.type = B_MEDIA_RAW_AUDIO;
+	dormant_node_info nodes[32];
+	int32 count = 32;
+	if (roster->GetDormantNodes(nodes, &count, &fmt, nullptr, nullptr,
+			B_BUFFER_CONSUMER | B_PHYSICAL_OUTPUT) != B_OK) {
+		return -2;
+	}
+
+	if (cb != nullptr) {
+		for (int32 i = 0; i < count; ++i) {
+			bool isActive = false;
+			if (hasActiveDormant) {
+				isActive = (nodes[i].addon == activeDormant.addon
+					&& nodes[i].flavor_id == activeDormant.flavor_id);
+			}
+			if (!isActive && activeName[0] != '\0'
+				&& std::strcmp(nodes[i].name, activeName) == 0) {
+				isActive = true;
+			}
+			cb(nodes[i].addon, nodes[i].flavor_id, nodes[i].name,
+				isActive ? 1 : 0, user_data);
+		}
+	}
+	return 0;
+}
+
+int32_t
+renku_shell_set_audio_output(int32_t addon, int32_t flavor_id)
+{
+	status_t err = B_OK;
+	BMediaRoster* roster = BMediaRoster::Roster(&err);
+	if (roster == nullptr || err != B_OK)
+		return -1;
+
+	media_format fmt;
+	fmt.Clear();
+	fmt.type = B_MEDIA_RAW_AUDIO;
+	dormant_node_info nodes[32];
+	int32 count = 32;
+	if (roster->GetDormantNodes(nodes, &count, &fmt, nullptr, nullptr,
+			B_BUFFER_CONSUMER | B_PHYSICAL_OUTPUT) != B_OK) {
+		return -2;
+	}
+
+	for (int32 i = 0; i < count; ++i) {
+		if (nodes[i].addon == addon && nodes[i].flavor_id == flavor_id)
+			return (roster->SetAudioOutput(nodes[i]) == B_OK) ? 0 : -3;
+	}
+	return -4;
 }
 
 int32_t
@@ -1182,6 +1316,7 @@ typedef void (*RenkuWifiCallback)(
 	uint8_t signal,
 	uint8_t encrypted,
 	uint8_t connected,
+	uint32_t auth_mode,
 	void* user_data);
 
 int32_t
@@ -1226,7 +1361,8 @@ renku_shell_list_wifi_networks(uint8_t do_scan, RenkuWifiCallback cb,
 			uint8_t enc = ((nets[i].flags & B_NETWORK_IS_ENCRYPTED) != 0
 				|| nets[i].authentication_mode != B_NETWORK_AUTHENTICATION_NONE)
 				? 1 : 0;
-			cb(ssidBuf, bssid.String(), sig, enc, isConn ? 1 : 0, user_data);
+			cb(ssidBuf, bssid.String(), sig, enc, isConn ? 1 : 0,
+				nets[i].authentication_mode, user_data);
 		}
 	}
 
@@ -1235,7 +1371,7 @@ renku_shell_list_wifi_networks(uint8_t do_scan, RenkuWifiCallback cb,
 }
 
 int32_t
-renku_shell_join_wifi_network(const char* ssid)
+renku_shell_join_wifi_network(const char* ssid, const char* password)
 {
 	if (ssid == nullptr || ssid[0] == '\0')
 		return -1;
@@ -1243,7 +1379,8 @@ renku_shell_join_wifi_network(const char* ssid)
 	if (!find_primary_wireless_device(devName, sizeof(devName)))
 		return -2;
 	BNetworkDevice device(devName);
-	return (device.JoinNetwork(ssid) == B_OK) ? 0 : -3;
+	const char* pw = (password != nullptr && password[0] != '\0') ? password : nullptr;
+	return (device.JoinNetwork(ssid, pw) == B_OK) ? 0 : -3;
 }
 
 int32_t

@@ -25,6 +25,7 @@ pub struct SystemStatus {
     pub wifi_label: String,
     pub wifi_ssid: String,
     pub wifi_signal: Option<u8>,
+    pub wifi_mac: String,
     pub ipv4: String,
     pub bluetooth_running: bool,
     pub brightness: f32,
@@ -45,6 +46,7 @@ pub struct SystemStatus {
     pub media_album: String,
     pub media_uri: String,
     pub media_position_us: i64,
+    pub media_duration_us: i64,
     pub dnd_enabled: bool,
     pub dark_mode: bool,
 }
@@ -57,6 +59,7 @@ impl Default for SystemStatus {
             wifi_label: String::new(),
             wifi_ssid: String::new(),
             wifi_signal: None,
+            wifi_mac: String::new(),
             ipv4: String::new(),
             bluetooth_running: false,
             brightness: 0.75,
@@ -77,6 +80,7 @@ impl Default for SystemStatus {
             media_album: String::new(),
             media_uri: String::new(),
             media_position_us: 0,
+            media_duration_us: 0,
             dnd_enabled: false,
             dark_mode: false,
         }
@@ -348,6 +352,29 @@ pub fn human_audio_label(raw_device: &str, catalog: &Catalog) -> String {
     trimmed.to_string()
 }
 
+/// Formats a microsecond media duration/position into `M:SS` or `H:MM:SS`.
+pub fn format_media_time(us: i64) -> String {
+    let total_secs = (us.max(0) / 1_000_000) as u64;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins}:{secs:02}")
+    }
+}
+
+/// Computes normalized `[0.0..=1.0]` media playback progress, or `None` when
+/// total duration is unavailable (`<= 0`).
+pub fn media_progress_fraction(position_us: i64, duration_us: i64) -> Option<f32> {
+    if duration_us <= 0 {
+        return None;
+    }
+    let frac = (position_us.max(0) as f64 / duration_us as f64).clamp(0.0, 1.0);
+    Some(frac as f32)
+}
+
 pub fn current_unix_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -536,5 +563,20 @@ mod tests {
         assert_eq!(eth.network_subtitle(&en), "Connected");
         assert_eq!(eth.network_subtitle(&fr), "Connecté");
         assert_eq!(eth.wifi_signal_percent(), None);
+    }
+
+    #[test]
+    fn formats_media_timestamps_and_clamps_playback_progress() {
+        assert_eq!(format_media_time(-500), "0:00");
+        assert_eq!(format_media_time(0), "0:00");
+        assert_eq!(format_media_time(5_000_000), "0:05");
+        assert_eq!(format_media_time(84_000_000), "1:24");
+        assert_eq!(format_media_time(3_735_000_000), "1:02:15");
+
+        assert_eq!(media_progress_fraction(10_000, 0), None);
+        assert_eq!(media_progress_fraction(10_000, -1), None);
+        assert!((media_progress_fraction(50_000_000, 200_000_000).unwrap() - 0.25).abs() < 1e-4);
+        assert_eq!(media_progress_fraction(-10, 100), Some(0.0));
+        assert_eq!(media_progress_fraction(500, 100), Some(1.0));
     }
 }
