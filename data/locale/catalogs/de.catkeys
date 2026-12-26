@@ -41,6 +41,13 @@ Wednesday	Shell		Mittwoch
 Thursday	Shell		Donnerstag
 Friday	Shell		Freitag
 Saturday	Shell		Samstag
+Su	Shell		So
+Mo	Shell		Mo
+Tu	Shell		Di
+We	Shell		Mi
+Th	Shell		Do
+Fr	Shell		Fr
+Sa	Shell		Sa
 January	Shell		Januar
 February	Shell		Februar
 March	Shell		März
@@ -70,3 +77,59 @@ Audio	Shell		Audio
 Input Device	Shell		Eingabegerät
 Bluetooth Device	Shell		Bluetooth-Gerät
 Back	Shell		Zurück
+Join	Shell		Verbinden mit
+Password (blank uses saved)	Shell		Passwort (leer = gespeichert)
+Show	Shell		Anzeigen
+Hide	Shell		Ausblenden
+Cancel	Shell		Abbrechen
+Connect	Shell		Verbinden
+Could not connect — check password	Shell		Verbindung fehlgeschlagen — Passwort prüfen
+Sound Output	Shell		Tonausgabe
+Sound Settings	Shell		Toneinstellungen
+Refresh	Shell		Aktualisieren
+No Audio Outputs Found	Shell		Keine Tonausgänge gefunden
+Display & Appearance	Shell		Bildschirm & Design
+Display Settings	Shell		Bildschirmeinstellungen
+Light	Shell		Hell
+Dark	Shell		Dunkel
+Auto	Shell		Auto
+Accent Color	Shell		Akzentfarbe
+Warmer	Shell		Wärmer
+Cooler	Shell		Kühler
+Battery & Power	Shell		Akku & Energie
+Battery Health	Shell		Akkuzustand
+Charge Power	Shell		Ladeleistung
+Power Draw	Shell		Leistungsaufnahme
+Voltage	Shell		Spannung
+On Battery	Shell		Akkubetrieb
+Keep Awake	Shell		Wach bleiben
+Prevent screen blanking and sleep	Shell		Bildschirmschoner und Ruhezustand verhindern
+Power Settings	Shell		Energieeinstellungen
+until full	Shell		bis voll
+remaining	Shell		verbleibend
+left	Shell		übrig
+For 1 Hour	Shell		Für 1 Stunde
+Silence popups and sounds for 60 minutes	Shell		Mitteilungen 60 Minuten lang stummschalten
+Until Evening	Shell		Bis heute Abend
+Silence notifications until 19:00	Shell		Mitteilungen bis 19:00 Uhr stummschalten
+Until Turned Off	Shell		Bis zum Ausschalten
+Stay silenced until you switch it back off	Shell		Stummgeschaltet bis zur manuellen Deaktivierung
+Turn Off	Shell		Ausschalten
+Allow notifications and sounds immediately	Shell		Mitteilungen sofort wieder zulassen
+1h	Shell		1 Std.
+Until 19:00	Shell		Bis 19:00
+Customize	Shell		Anpassen
+Customize Controls	Shell		Steuerelemente anpassen
+Connectivity & Toggles	Shell		Verbindungen & Schalter
+Shown	Shell		Sichtbar
+Hidden	Shell		Ausgeblendet
+Reset	Shell		Zurücksetzen
+All	Shell		Alle
+Unread	Shell		Ungelesen
+Important	Shell		Wichtig
+Mute	Shell		Stumm
+Unmute	Shell		Aktivieren
+Dismiss Group	Shell		Gruppe löschen
+Today	Shell		Heute
+Notification History Unavailable	Shell		Mitteilungsverlauf nicht verfügbar
+Update notification_server or reboot to enable persistent history.	Shell		Aktualisieren Sie notification_server oder starten Sie neu.

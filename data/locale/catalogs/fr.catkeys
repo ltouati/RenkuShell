@@ -41,6 +41,13 @@ Wednesday	Shell		Mercredi
 Thursday	Shell		Jeudi
 Friday	Shell		Vendredi
 Saturday	Shell		Samedi
+Su	Shell		Di
+Mo	Shell		Lu
+Tu	Shell		Ma
+We	Shell		Me
+Th	Shell		Je
+Fr	Shell		Ve
+Sa	Shell		Sa
 January	Shell		janvier
 February	Shell		février
 March	Shell		mars
@@ -70,3 +77,59 @@ Audio	Shell		Audio
 Input Device	Shell		Périphérique d'entrée
 Bluetooth Device	Shell		Appareil Bluetooth
 Back	Shell		Retour
+Join	Shell		Rejoindre
+Password (blank uses saved)	Shell		Mot de passe (vide = enregistré)
+Show	Shell		Afficher
+Hide	Shell		Masquer
+Cancel	Shell		Annuler
+Connect	Shell		Connecter
+Could not connect — check password	Shell		Connexion impossible — vérifiez le mot de passe
+Sound Output	Shell		Sortie audio
+Sound Settings	Shell		Réglages audio
+Refresh	Shell		Actualiser
+No Audio Outputs Found	Shell		Aucune sortie audio trouvée
+Display & Appearance	Shell		Écran et apparence
+Display Settings	Shell		Réglages d'affichage
+Light	Shell		Clair
+Dark	Shell		Sombre
+Auto	Shell		Auto
+Accent Color	Shell		Couleur d'accentuation
+Warmer	Shell		Plus chaud
+Cooler	Shell		Plus froid
+Battery & Power	Shell		Batterie et alimentation
+Battery Health	Shell		État de la batterie
+Charge Power	Shell		Puissance de charge
+Power Draw	Shell		Consommation
+Voltage	Shell		Tension
+On Battery	Shell		Sur batterie
+Keep Awake	Shell		Rester éveillé
+Prevent screen blanking and sleep	Shell		Empêcher la mise en veille de l'écran
+Power Settings	Shell		Réglages d'alimentation
+until full	Shell		avant charge complète
+remaining	Shell		restant
+left	Shell		restant
+For 1 Hour	Shell		Pendant 1 heure
+Silence popups and sounds for 60 minutes	Shell		Couper les notifications pendant 60 minutes
+Until Evening	Shell		Jusqu'à ce soir
+Silence notifications until 19:00	Shell		Couper les notifications jusqu'à 19 h 00
+Until Turned Off	Shell		Jusqu'à désactivation
+Stay silenced until you switch it back off	Shell		Rester silencieux jusqu'à désactivation manuelle
+Turn Off	Shell		Désactiver
+Allow notifications and sounds immediately	Shell		Autoriser les notifications immédiatement
+1h	Shell		1 h
+Until 19:00	Shell		Jusqu'à 19 h
+Customize	Shell		Personnaliser
+Customize Controls	Shell		Personnaliser les contrôles
+Connectivity & Toggles	Shell		Connectivité et boutons
+Shown	Shell		Affiché
+Hidden	Shell		Masqué
+Reset	Shell		Réinitialiser
+All	Shell		Tout
+Unread	Shell		Non lues
+Important	Shell		Importantes
+Mute	Shell		Silencieux
+Unmute	Shell		Réactiver
+Dismiss Group	Shell		Effacer le groupe
+Today	Shell		Aujourd'hui
+Notification History Unavailable	Shell		Historique des notifications indisponible
+Update notification_server or reboot to enable persistent history.	Shell		Mettez à jour notification_server ou redémarrez pour activer l'historique.

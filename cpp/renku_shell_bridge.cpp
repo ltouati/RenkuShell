@@ -923,7 +923,12 @@ renku_shell_set_appearance_mode(uint8_t mode)
 		dlsym(RTLD_DEFAULT, "_Z22set_ui_appearance_mode15appearance_mode"));
 	if (fn == nullptr)
 		return -1;
-	return (fn(static_cast<int32>(mode)) == B_OK) ? 0 : -2;
+	BApplication* tempApp = nullptr;
+	if (be_app == nullptr)
+		tempApp = new (std::nothrow) BApplication("application/x-vnd.RenkuOS-Shell-CLI");
+	status_t st = fn(static_cast<int32>(mode));
+	delete tempApp;
+	return (st == B_OK) ? 0 : -2;
 }
 
 int32_t
@@ -1896,6 +1901,78 @@ renku_shell_bluetooth_connect(const char* address, uint8_t connect)
 	status_t st = (connect != 0) ? match->Connect() : match->Disconnect(false);
 	delete match;
 	return (st == B_OK) ? 0 : -4;
+}
+
+int32_t
+renku_shell_install_shortcut(const char* settings_path, const char* command,
+	const char* match_substr, uint32_t key_code, uint32_t required_mods,
+	uint32_t forbidden_mods)
+{
+	if (settings_path == nullptr || command == nullptr || command[0] == '\0'
+		|| match_substr == nullptr || match_substr[0] == '\0') {
+		return -1;
+	}
+
+	BMessage existing;
+	{
+		BFile readFile(settings_path, B_READ_ONLY);
+		if (readFile.InitCheck() == B_OK)
+			existing.Unflatten(&readFile);
+	}
+
+	BMessage updated;
+	int32 idx = 0;
+	BMessage spec;
+	while (existing.FindMessage("spec", idx++, &spec) == B_OK) {
+		const char* cmd = nullptr;
+		if (spec.FindString("command", &cmd) == B_OK && cmd != nullptr
+			&& std::strstr(cmd, match_substr) != nullptr) {
+			continue;
+		}
+		updated.AddMessage("spec", &spec);
+	}
+
+	BMessage newSpec;
+	newSpec.AddString("class", "ShortcutsSpec");
+	newSpec.AddString("command", command);
+	newSpec.AddInt32("key", static_cast<int32>(key_code));
+
+	// 4 modifier columns: Shift, Control, Command (Alt/Cmd), Option
+	newSpec.AddInt32("mcidx", (required_mods & B_SHIFT_KEY) ? 1 : 0);
+	newSpec.AddInt32("mcidx", (required_mods & B_CONTROL_KEY) ? 1 : 0);
+	newSpec.AddInt32("mcidx", (required_mods & B_COMMAND_KEY) ? 1 : 0);
+	newSpec.AddInt32("mcidx", (required_mods & B_OPTION_KEY) ? 1 : 0);
+
+	BMessage tester;
+	tester.AddString("class", "HasBitsFieldTester");
+	tester.AddInt32("rqBits", static_cast<int32>(required_mods));
+	tester.AddInt32("fbBits", static_cast<int32>(forbidden_mods));
+	newSpec.AddMessage("modtester", &tester);
+
+	BMessage actuator;
+	actuator.AddString("class", "LaunchCommandActuator");
+	actuator.AddString("largv", command);
+	newSpec.AddMessage("act", &actuator);
+
+	updated.AddMessage("spec", &newSpec);
+
+	BString tmpPath(settings_path);
+	tmpPath << ".tmp." << static_cast<int>(getpid());
+	{
+		BFile writeFile(tmpPath.String(),
+			B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
+		if (writeFile.InitCheck() != B_OK)
+			return -2;
+		if (updated.Flatten(&writeFile) != B_OK) {
+			unlink(tmpPath.String());
+			return -3;
+		}
+	}
+	if (rename(tmpPath.String(), settings_path) != 0) {
+		unlink(tmpPath.String());
+		return -4;
+	}
+	return 0;
 }
 
 } // extern "C"

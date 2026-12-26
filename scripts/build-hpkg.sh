@@ -60,12 +60,12 @@ chmod 0755 "$STAGE_DIR/bin/renku-shell"
 INC="$SYSROOT/boot/system/develop/headers"
 "$CROSS_CXX" \
   --sysroot="$SYSROOT" \
-  -shared -fPIC -O2 -Wall -Wextra -Werror -fno-exceptions \
+  -shared -fPIC -O2 -Wall -Wextra -Werror -fno-exceptions -Wl,--no-undefined \
   -I"$INC" -I"$INC/os" -I"$INC/os/app" -I"$INC/os/interface" \
-  -I"$INC/os/storage" -I"$INC/os/support" \
+  -I"$INC/os/net" -I"$INC/os/storage" -I"$INC/os/support" \
   "$ROOT_DIR/tray/RenkuShellTray.cpp" \
   -L"$SYSROOT/boot/system/develop/lib" \
-  -lbe -lroot \
+  -lbe -lbnetapi -lnetwork -lroot \
   -o "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray"
 chmod 0755 "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray"
 NM_TOOL="$HAIKU_BUILD/cross-tools-x86_64/bin/x86_64-unknown-haiku-nm"

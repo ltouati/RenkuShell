@@ -3,32 +3,75 @@
  * SPDX-License-Identifier: MIT
  *
  * Native RenkuOS Deskbar tray replicant add-on (`RenkuShellTray`).
- * Renders authentic BeOS/Haiku 3D HVIF vector icons for Control Center
- * (isometric brushed-metal slider deck) and Notification Center (glossy golden
- * bell with live ruby-red unread badge / DND indicator) via BIconUtils.
+ * Renders strictly two authentic BeOS/Haiku 3D HVIF vector icons:
+ *   1. Control Center (isometric brushed-metal slider deck)
+ *   2. Notification Center (glossy golden bell with live ruby numeric unread
+ *      badge 1..9+ or DND prohibition slash)
  * Subscribes to notification_server (`kNotificationStateChanged`) for 0.0%
- * polling and 0.0% idle CPU.
+ * polling and 0.0% idle CPU. Live hover tooltips query system telemetry only
+ * on pointer entry.
  */
 
 #include <Bitmap.h>
 #include <Deskbar.h>
+#include <Directory.h>
 #include <Entry.h>
+#include <Font.h>
 #include <IconUtils.h>
 #include <InterfaceDefs.h>
+#include <Menu.h>
 #include <MenuItem.h>
 #include <Message.h>
 #include <Messenger.h>
+#include <NetworkInterface.h>
+#include <NetworkRoster.h>
 #include <PopUpMenu.h>
 #include <Roster.h>
+#include <String.h>
 #include <View.h>
 #include <Window.h>
 
+#include <dirent.h>
+#include <fcntl.h>
 #include <math.h>
 #include <new>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "RenkuShellIcons.h"
+
+// Minimal ACPI battery ioctl struct matching Haiku's acpi_battery driver
+#define RENKU_TRAY_ACPI_MAGIC 'B'
+#define RENKU_TRAY_GET_BAT_INFO (RENKU_TRAY_ACPI_MAGIC + 1)
+#define RENKU_TRAY_GET_EXT_INFO (RENKU_TRAY_ACPI_MAGIC + 2)
+
+struct renku_tray_acpi_bat_info {
+	int state;
+	int current_rate;
+	int capacity;
+	int voltage;
+};
+
+struct renku_tray_acpi_ext_info {
+	int power_unit;
+	int design_capacity;
+	int last_full_charge;
+	int technology;
+	int design_voltage;
+	int design_capacity_warning;
+	int design_capacity_low;
+	int capacity_granularity_1;
+	int capacity_granularity_2;
+	char model_number[32];
+	char serial_number[32];
+	char type[32];
+	char oem_info[32];
+};
 
 static const char* kTrayViewName = "RenkuShellTray";
 static const char* kTrayAddonSignature = "application/x-vnd.RenkuOS-ShellTray";
@@ -41,7 +84,12 @@ static const uint32 kNotifSetDnd = 'nsdn';
 
 static const uint32 kMsgOpenControlCenter = 'rscc';
 static const uint32 kMsgOpenNotificationCenter = 'rsnc';
-static const uint32 kMsgToggleDnd = 'rsdn';
+static const uint32 kMsgCustomizeControls = 'rscz';
+static const uint32 kMsgDndOneHour = 'rsd1';
+static const uint32 kMsgDndUntilEvening = 'rsde';
+static const uint32 kMsgDndIndefinite = 'rsdi';
+static const uint32 kMsgDndOff = 'rsdo';
+static const uint32 kMsgOpenPluginsFolder = 'rspl';
 static const uint32 kMsgRemoveFromDeskbar = 'rsrm';
 
 
@@ -53,6 +101,7 @@ public:
 			B_WILL_DRAW | B_SUBPIXEL_PRECISE | B_TRANSPARENT_BACKGROUND),
 		fUnreadCount(0),
 		fDnd(false),
+		fDndUntil(0),
 		fHoverHalf(0),
 		fIconSize(0),
 		fControlIcon(NULL),
@@ -65,6 +114,7 @@ public:
 		BView(archive),
 		fUnreadCount(0),
 		fDnd(false),
+		fDndUntil(0),
 		fHoverHalf(0),
 		fIconSize(0),
 		fControlIcon(NULL),
@@ -113,10 +163,15 @@ public:
 			{
 				bool dnd = false;
 				int32 unread = 0;
+				int64 until = 0;
 				if (message->FindBool("dnd", &dnd) == B_OK)
 					fDnd = dnd;
+				if (message->FindInt64("dnd_until", &until) == B_OK)
+					fDndUntil = until;
 				if (message->FindInt32("unread_count", &unread) == B_OK)
 					fUnreadCount = unread > 0 ? unread : 0;
+				if (fHoverHalf == 2)
+					_UpdateToolTip(2);
 				Invalidate();
 				break;
 			}
@@ -126,21 +181,29 @@ public:
 				BView::MessageReceived(message);
 				break;
 			case kMsgOpenControlCenter:
-				_Launch("/boot/system/apps/RenkuControlCenter");
+				_LaunchApp("RenkuControlCenter", NULL);
 				break;
 			case kMsgOpenNotificationCenter:
-				_Launch("/boot/system/apps/RenkuNotificationCenter");
+				_LaunchApp("RenkuNotificationCenter", NULL);
 				break;
-			case kMsgToggleDnd:
-			{
-				BMessenger server(kNotificationServerSig);
-				if (server.IsValid()) {
-					BMessage req(kNotifSetDnd);
-					req.AddBool("dnd", !fDnd);
-					server.SendMessage(&req);
-				}
+			case kMsgCustomizeControls:
+				_LaunchApp("RenkuControlCenter", "--pane=customize");
 				break;
-			}
+			case kMsgDndOneHour:
+				_SetDnd(true, static_cast<int64>(time(NULL)) + 3600);
+				break;
+			case kMsgDndUntilEvening:
+				_SetDnd(true, _ComputeEveningEpoch());
+				break;
+			case kMsgDndIndefinite:
+				_SetDnd(true, 0);
+				break;
+			case kMsgDndOff:
+				_SetDnd(false, 0);
+				break;
+			case kMsgOpenPluginsFolder:
+				_OpenPluginsFolder();
+				break;
 			case kMsgRemoveFromDeskbar:
 			{
 				BDeskbar deskbar;
@@ -163,6 +226,7 @@ public:
 		}
 		if (nextHover != fHoverHalf) {
 			fHoverHalf = nextHover;
+			_UpdateToolTip(nextHover);
 			Invalidate();
 		}
 	}
@@ -180,9 +244,9 @@ public:
 
 		BRect b = Bounds();
 		if (where.x < b.Width() * 0.5f)
-			_Launch("/boot/system/apps/RenkuControlCenter");
+			_LaunchApp("RenkuControlCenter", NULL);
 		else
-			_Launch("/boot/system/apps/RenkuNotificationCenter");
+			_LaunchApp("RenkuNotificationCenter", NULL);
 	}
 
 	virtual void Draw(BRect)
@@ -283,18 +347,172 @@ private:
 			SetPenSize(s >= 22.0f ? 2.1f : 1.6f);
 			StrokeLine(p0, p1);
 		} else if (fUnreadCount > 0) {
-			// Glossy BeOS ruby-red badge dot with dark outline & specular spot
-			float rad = s * 0.19f;
-			if (rad < 2.8f)
-				rad = 2.8f;
-			BPoint c(r.right - rad - 0.5f, r.top + rad + 0.5f);
-			SetHighColor(make_color(68, 10, 8, 235));
-			FillEllipse(c, rad + 0.9f, rad + 0.9f);
-			SetHighColor(make_color(228, 38, 32, 255));
-			FillEllipse(c, rad, rad);
-			SetHighColor(make_color(255, 225, 220, 215));
-			FillEllipse(BPoint(c.x - rad * 0.32f, c.y - rad * 0.32f),
-				rad * 0.34f, rad * 0.34f);
+			if (s >= 18.0f) {
+				// Crisp ruby-red numeric unread pill (1..9+) anchored top-right
+				char badge[4];
+				if (fUnreadCount >= 10)
+					snprintf(badge, sizeof(badge), "9+");
+				else
+					snprintf(badge, sizeof(badge), "%d", static_cast<int>(fUnreadCount));
+
+				BFont font(be_bold_font);
+				float fontSize = floorf(s * 0.35f);
+				if (fontSize < 8.0f)
+					fontSize = 8.0f;
+				if (fontSize > 12.0f)
+					fontSize = 12.0f;
+				font.SetSize(fontSize);
+				SetFont(&font);
+
+				font_height fh;
+				font.GetHeight(&fh);
+				float textW = font.StringWidth(badge);
+				float pillH = ceilf(fh.ascent + fh.descent);
+				if (pillH < 10.0f)
+					pillH = 10.0f;
+				float pillW = ceilf(textW + (fUnreadCount >= 10 ? 4.5f : 5.5f));
+				if (pillW < pillH)
+					pillW = pillH;
+
+				float right = r.right + 1.0f;
+				float top = r.top;
+				BRect pill(right - pillW, top, right, top + pillH);
+				float radius = pillH * 0.5f;
+				rgb_color ruby = make_color(220, 32, 28, 255);
+
+				SetHighColor(make_color(68, 10, 8, 240));
+				FillRoundRect(pill.InsetByCopy(-0.75f, -0.75f), radius + 0.75f, radius + 0.75f);
+				SetHighColor(ruby);
+				FillRoundRect(pill, radius, radius);
+
+				PushState();
+				SetDrawingMode(B_OP_OVER);
+				SetLowColor(ruby);
+				SetHighColor(make_color(255, 255, 255, 255));
+				float tx = floorf(pill.left + (pill.Width() - textW) * 0.5f + 0.5f);
+				float ty = floorf(pill.top + (pill.Height() + fh.ascent - fh.descent) * 0.5f);
+				DrawString(badge, BPoint(tx, ty));
+				PopState();
+			} else {
+				// Compact ruby dot with specular spot on 16px Deskbar height
+				float rad = s * 0.20f;
+				if (rad < 2.8f)
+					rad = 2.8f;
+				BPoint c(r.right - rad - 0.5f, r.top + rad + 0.5f);
+				SetHighColor(make_color(68, 10, 8, 235));
+				FillEllipse(c, rad + 0.9f, rad + 0.9f);
+				SetHighColor(make_color(228, 38, 32, 255));
+				FillEllipse(c, rad, rad);
+				SetHighColor(make_color(255, 225, 220, 215));
+				FillEllipse(BPoint(c.x - rad * 0.32f, c.y - rad * 0.32f),
+					rad * 0.34f, rad * 0.34f);
+			}
+		}
+	}
+
+	static bool _ReadBatterySummary(BString& out)
+	{
+		DIR* dir = opendir("/dev/power/acpi_battery");
+		if (dir == NULL)
+			return false;
+		bool found = false;
+		struct dirent* ent = NULL;
+		while ((ent = readdir(dir)) != NULL) {
+			if (ent->d_name[0] == '.')
+				continue;
+			BString path("/dev/power/acpi_battery/");
+			path << ent->d_name;
+			int fd = open(path.String(), O_RDONLY);
+			if (fd < 0)
+				continue;
+			renku_tray_acpi_bat_info info;
+			renku_tray_acpi_ext_info ext;
+			memset(&info, 0, sizeof(info));
+			memset(&ext, 0, sizeof(ext));
+			if (ioctl(fd, RENKU_TRAY_GET_BAT_INFO, &info, sizeof(info)) == 0
+				&& ioctl(fd, RENKU_TRAY_GET_EXT_INFO, &ext, sizeof(ext)) == 0) {
+				int full = ext.last_full_charge > 0 ? ext.last_full_charge
+					: ext.design_capacity;
+				if (full > 0 && info.capacity >= 0) {
+					int pct = (info.capacity * 100) / full;
+					if (pct > 100)
+						pct = 100;
+					out.SetToFormat("Battery %d%%%s", pct,
+						((info.state & 2) != 0) ? " (Charging)" : "");
+					found = true;
+				}
+			}
+			close(fd);
+			if (found)
+				break;
+		}
+		closedir(dir);
+		return found;
+	}
+
+	static bool _ReadNetworkSummary(BString& out)
+	{
+		BNetworkRoster& roster = BNetworkRoster::Default();
+		BNetworkInterface iface;
+		uint32 cookie = 0;
+		while (roster.GetNextInterface(&cookie, iface) == B_OK) {
+			uint32 flags = iface.Flags();
+			if ((flags & IFF_LOOPBACK) != 0)
+				continue;
+			if ((flags & (IFF_UP | IFF_LINK)) == (IFF_UP | IFF_LINK)) {
+				const char* name = iface.Name();
+				bool isWifi = name != NULL && (strstr(name, "wifi") != NULL
+					|| strstr(name, "wlan") != NULL
+					|| strstr(name, "iwl") != NULL
+					|| strstr(name, "air") != NULL);
+				out.SetTo(isWifi ? "Wi-Fi Connected" : "Ethernet Connected");
+				return true;
+			}
+		}
+		out.SetTo("Offline");
+		return false;
+	}
+
+	void _UpdateToolTip(int hoverHalf)
+	{
+		if (hoverHalf == 1) {
+			BString tip("Control Center\n");
+			BString net;
+			_ReadNetworkSummary(net);
+			tip << net;
+			BString bat;
+			if (_ReadBatterySummary(bat))
+				tip << " · " << bat;
+			SetToolTip(tip.String());
+		} else if (hoverHalf == 2) {
+			BString tip("Notification Center\n");
+			if (fDnd) {
+				if (fDndUntil > 0) {
+					int64 rem = fDndUntil - static_cast<int64>(time(NULL));
+					if (rem > 60) {
+						int mins = static_cast<int>((rem + 59) / 60);
+						if (mins >= 60) {
+							tip << "Do Not Disturb (" << (mins / 60) << "h "
+								<< (mins % 60) << "m left)";
+						} else {
+							tip << "Do Not Disturb (" << mins << "m left)";
+						}
+					} else {
+						tip << "Do Not Disturb";
+					}
+				} else {
+					tip << "Do Not Disturb";
+				}
+			} else if (fUnreadCount > 0) {
+				tip << fUnreadCount
+					<< (fUnreadCount == 1 ? " unread notification"
+						: " unread notifications");
+			} else {
+				tip << "All caught up";
+			}
+			SetToolTip(tip.String());
+		} else {
+			SetToolTip(static_cast<const char*>(NULL));
 		}
 	}
 
@@ -311,8 +529,11 @@ private:
 			if (server.SendMessage(&req, &reply, 200000, 200000) == B_OK) {
 				bool dnd = false;
 				int32 unread = 0;
+				int64 until = 0;
 				if (reply.FindBool("dnd", &dnd) == B_OK)
 					fDnd = dnd;
+				if (reply.FindInt64("dnd_until", &until) == B_OK)
+					fDndUntil = until;
 				if (reply.FindInt32("unread_count", &unread) == B_OK)
 					fUnreadCount = unread > 0 ? unread : 0;
 			}
@@ -321,10 +542,70 @@ private:
 		}
 	}
 
-	void _Launch(const char* path)
+	static int64 _ComputeEveningEpoch()
 	{
+		time_t now = time(NULL);
+		struct tm lt;
+		memset(&lt, 0, sizeof(lt));
+		if (localtime_r(&now, &lt) == NULL)
+			return static_cast<int64>(now) + 3600;
+		int curMins = lt.tm_hour * 60 + lt.tm_min;
+		int targetMins = 19 * 60;
+		int deltaMins = (curMins < targetMins)
+			? (targetMins - curMins)
+			: (24 * 60 - curMins + targetMins);
+		return static_cast<int64>(now) + static_cast<int64>(deltaMins) * 60;
+	}
+
+	void _SetDnd(bool enabled, int64 dndUntil)
+	{
+		BMessenger server(kNotificationServerSig);
+		if (server.IsValid()) {
+			BMessage req(kNotifSetDnd);
+			req.AddBool("dnd", enabled);
+			if (enabled && dndUntil > 0)
+				req.AddInt64("dnd_until", dndUntil);
+			server.SendMessage(&req);
+		}
+	}
+
+	void _LaunchApp(const char* appName, const char* optArg)
+	{
+		if (be_roster == NULL || appName == NULL)
+			return;
+		BString userPath("/boot/home/config/apps/");
+		userPath << appName;
+		BString sysPath("/boot/system/apps/");
+		sysPath << appName;
+
+		const char* target = (access(userPath.String(), X_OK) == 0)
+			? userPath.String()
+			: sysPath.String();
 		entry_ref ref;
-		if (get_ref_for_path(path, &ref) == B_OK && be_roster != NULL)
+		if (get_ref_for_path(target, &ref) != B_OK)
+			return;
+		if (optArg != NULL) {
+			const char* argv[1] = { optArg };
+			be_roster->Launch(&ref, 1, argv);
+		} else {
+			be_roster->Launch(&ref);
+		}
+	}
+
+	void _OpenPluginsFolder()
+	{
+		const char* base = "/boot/home/config/non-packaged/add-ons/RenkuShell";
+		create_directory(base, 0755);
+		BString sub;
+		sub.SetToFormat("%s/ControlCenter", base);
+		create_directory(sub.String(), 0755);
+		sub.SetToFormat("%s/Today", base);
+		create_directory(sub.String(), 0755);
+		sub.SetToFormat("%s/Notifications", base);
+		create_directory(sub.String(), 0755);
+
+		entry_ref ref;
+		if (get_ref_for_path(base, &ref) == B_OK && be_roster != NULL)
 			be_roster->Launch(&ref);
 	}
 
@@ -338,12 +619,34 @@ private:
 			new BMessage(kMsgOpenControlCenter)));
 		menu->AddItem(new BMenuItem("Notification Center",
 			new BMessage(kMsgOpenNotificationCenter)));
+		menu->AddItem(new BMenuItem("Customize Control Center…",
+			new BMessage(kMsgCustomizeControls)));
 		menu->AddSeparatorItem();
-		BMenuItem* dndItem = new BMenuItem("Do Not Disturb",
-			new BMessage(kMsgToggleDnd));
-		dndItem->SetMarked(fDnd);
-		menu->AddItem(dndItem);
+
+		BMenu* dndMenu = new(std::nothrow) BMenu("Do Not Disturb");
+		if (dndMenu != NULL) {
+			dndMenu->AddItem(new BMenuItem("For 1 Hour",
+				new BMessage(kMsgDndOneHour)));
+			dndMenu->AddItem(new BMenuItem("Until Evening (19:00)",
+				new BMessage(kMsgDndUntilEvening)));
+			BMenuItem* indef = new BMenuItem("Until Turned Off",
+				new BMessage(kMsgDndIndefinite));
+			if (fDnd && fDndUntil <= 0)
+				indef->SetMarked(true);
+			dndMenu->AddItem(indef);
+			dndMenu->AddSeparatorItem();
+			BMenuItem* offItem = new BMenuItem("Turn Off",
+				new BMessage(kMsgDndOff));
+			if (!fDnd)
+				offItem->SetMarked(true);
+			dndMenu->AddItem(offItem);
+			dndMenu->SetTargetForItems(this);
+			menu->AddItem(dndMenu);
+		}
+
 		menu->AddSeparatorItem();
+		menu->AddItem(new BMenuItem("Open Plugins Folder",
+			new BMessage(kMsgOpenPluginsFolder)));
 		menu->AddItem(new BMenuItem("Remove from Deskbar",
 			new BMessage(kMsgRemoveFromDeskbar)));
 		menu->SetTargetForItems(this);
@@ -352,6 +655,7 @@ private:
 
 	int32		fUnreadCount;
 	bool		fDnd;
+	int64		fDndUntil;
 	int			fHoverHalf;
 	int32		fIconSize;
 	BBitmap*	fControlIcon;

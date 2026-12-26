@@ -44,15 +44,6 @@ impl Catalog {
             .unwrap_or("en")
             .to_ascii_lowercase();
 
-        let disk_path = format!(
-            "/boot/system/data/locale/catalogs/application/x-vnd.RenkuOS-Shell/{lang}.catkeys"
-        );
-        if let Ok(text) = std::fs::read_to_string(Path::new(&disk_path)) {
-            let mut cat = Self::parse_catkeys(&text);
-            cat.lang = lang;
-            return cat;
-        }
-
         let builtin = match lang.as_str() {
             "fr" => FR_CATKEYS,
             "de" => DE_CATKEYS,
@@ -61,7 +52,21 @@ impl Catalog {
             _ => EN_CATKEYS,
         };
         let mut cat = Self::parse_catkeys(builtin);
-        cat.lang = lang;
+        cat.lang = lang.clone();
+
+        for disk_path in [
+            format!(
+                "/boot/system/data/locale/catalogs/application/x-vnd.RenkuOS-Shell/{lang}.catkeys"
+            ),
+            format!(
+                "/boot/home/config/data/locale/catalogs/application/x-vnd.RenkuOS-Shell/{lang}.catkeys"
+            ),
+        ] {
+            if let Ok(text) = std::fs::read_to_string(Path::new(&disk_path)) {
+                let overlay = Self::parse_catkeys(&text);
+                cat.entries.extend(overlay.entries);
+            }
+        }
         cat
     }
 
@@ -99,5 +104,54 @@ mod tests {
         assert_eq!(fr.tr("Do Not Disturb"), "Ne pas déranger");
         assert_eq!(fr.tr("Clear All"), "Tout effacer");
         assert_eq!(fr.tr("Unknown Key"), "Unknown Key");
+    }
+
+    #[test]
+    fn all_five_locales_cover_all_shell_catalog_keys() {
+        let en = Catalog::parse_catkeys(EN_CATKEYS);
+        let required = [
+            "Display & Appearance",
+            "Battery & Power",
+            "Sound Output",
+            "Customize Controls",
+            "For 1 Hour",
+            "Until Evening",
+            "Until Turned Off",
+            "Turn Off",
+            "Dismiss Group",
+            "Today",
+            "Unread",
+            "Important",
+            "Mute",
+            "Unmute",
+            "Keep Awake",
+            "Su",
+            "Mo",
+            "Tu",
+            "We",
+            "Th",
+            "Fr",
+            "Sa",
+        ];
+        for key in required {
+            assert!(
+                en.entries.contains_key(key),
+                "en.catkeys missing key: {key}"
+            );
+        }
+        for (lang, raw) in [
+            ("fr", FR_CATKEYS),
+            ("de", DE_CATKEYS),
+            ("es", ES_CATKEYS),
+            ("ja", JA_CATKEYS),
+        ] {
+            let cat = Catalog::parse_catkeys(raw);
+            for key in en.entries.keys() {
+                assert!(
+                    cat.entries.contains_key(key),
+                    "{lang}.catkeys missing key: {key}"
+                );
+            }
+        }
     }
 }

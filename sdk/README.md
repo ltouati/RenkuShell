@@ -1,6 +1,6 @@
 # RenkuShell SDK
 
-Build custom **Control Center widgets** and **Notification Center customizers** in Rust (via the zero-dependency `renku-shell-sdk` crate) or any language that speaks JSON over stdout/stdin (C/C++, Python, Bash).
+Build custom **Control Center widgets**, **Notification Center Today widgets**, and **Notification Center customizers** in Rust (via the zero-dependency `renku-shell-sdk` crate) or any language that speaks JSON over stdout/stdin (C/C++, Python, Bash).
 
 ---
 
@@ -16,6 +16,7 @@ renku-shell --list-plugins
 | Extension Surface | User Directory | System Directory |
 | :--- | :--- | :--- |
 | **Control Center widgets** (executables) | `/boot/home/config/non-packaged/add-ons/RenkuShell/ControlCenter/` | `/boot/system/add-ons/RenkuShell/ControlCenter/` |
+| **Today widgets** (Notification Center) | `/boot/home/config/non-packaged/add-ons/RenkuShell/Today/` | `/boot/system/add-ons/RenkuShell/Today/` |
 | **Notification customizers** (executables) | `/boot/home/config/non-packaged/add-ons/RenkuShell/Notifications/` | `/boot/system/add-ons/RenkuShell/Notifications/` |
 | **Notification JSON rules** (`*.json`) | `/boot/home/config/settings/RenkuShell/notifications.d/` | `/boot/system/settings/RenkuShell/notifications.d/` |
 
@@ -62,7 +63,19 @@ Add `renku-shell-sdk = { path = "sdk/renku-shell-sdk" }` (zero external dependen
 
 ---
 
-## 2. Customizing Notifications
+## 2. Today Widgets (Notification Center)
+
+The collapsible **Today** strip at the top of Notification Center displays the built-in localized 7-day calendar & clock alongside any custom **Today widgets**.
+
+Today widgets use the exact same JSON protocol (`--render` / `--action`) as Control Center widgets:
+- Place the executable in `/boot/home/config/non-packaged/add-ons/RenkuShell/Today/`, **or**
+- Set `"surface": "today"` (or `"surface": "both"` to appear in both Control Center and Today) in the widget's `--render` JSON output.
+
+In Rust, use `WidgetSpec::today_card(id, title, subtitle, value_label)` or `.surface(WidgetSurface::Today)` / `.surface(WidgetSurface::Both)`. See [uptime_today_widget.sh](examples/uptime_today_widget.sh) for a POSIX shell example.
+
+---
+
+## 3. Customizing Notifications
 
 Notifications in **Notification Center** can be customized in two composable ways (declarative rules run first, then executable customizer plugins override by notification `id`):
 

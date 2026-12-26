@@ -41,6 +41,13 @@ Wednesday	Shell		Miércoles
 Thursday	Shell		Jueves
 Friday	Shell		Viernes
 Saturday	Shell		Sábado
+Su	Shell		Do
+Mo	Shell		Lu
+Tu	Shell		Ma
+We	Shell		Mi
+Th	Shell		Ju
+Fr	Shell		Vi
+Sa	Shell		Sá
 January	Shell		enero
 February	Shell		febrero
 March	Shell		marzo
@@ -70,3 +77,59 @@ Audio	Shell		Audio
 Input Device	Shell		Dispositivo de entrada
 Bluetooth Device	Shell		Dispositivo Bluetooth
 Back	Shell		Atrás
+Join	Shell		Unirse a
+Password (blank uses saved)	Shell		Contraseña (vacío = guardada)
+Show	Shell		Mostrar
+Hide	Shell		Ocultar
+Cancel	Shell		Cancelar
+Connect	Shell		Conectar
+Could not connect — check password	Shell		No se pudo conectar — compruebe la contraseña
+Sound Output	Shell		Salida de audio
+Sound Settings	Shell		Ajustes de sonido
+Refresh	Shell		Actualizar
+No Audio Outputs Found	Shell		No se encontraron salidas de audio
+Display & Appearance	Shell		Pantalla y apariencia
+Display Settings	Shell		Ajustes de pantalla
+Light	Shell		Claro
+Dark	Shell		Oscuro
+Auto	Shell		Auto
+Accent Color	Shell		Color de énfasis
+Warmer	Shell		Más cálido
+Cooler	Shell		Más frío
+Battery & Power	Shell		Batería y energía
+Battery Health	Shell		Salud de la batería
+Charge Power	Shell		Potencia de carga
+Power Draw	Shell		Consumo
+Voltage	Shell		Voltaje
+On Battery	Shell		Con batería
+Keep Awake	Shell		Mantener activo
+Prevent screen blanking and sleep	Shell		Evitar el apagado de pantalla y la suspensión
+Power Settings	Shell		Ajustes de energía
+until full	Shell		para carga completa
+remaining	Shell		restante
+left	Shell		restante
+For 1 Hour	Shell		Durante 1 hora
+Silence popups and sounds for 60 minutes	Shell		Silenciar avisos y sonidos durante 60 minutos
+Until Evening	Shell		Hasta la tarde
+Silence notifications until 19:00	Shell		Silenciar notificaciones hasta las 19:00
+Until Turned Off	Shell		Hasta desactivar
+Stay silenced until you switch it back off	Shell		Mantener silenciado hasta desactivarlo
+Turn Off	Shell		Desactivar
+Allow notifications and sounds immediately	Shell		Permitir notificaciones de inmediato
+1h	Shell		1 h
+Until 19:00	Shell		Hasta 19:00
+Customize	Shell		Personalizar
+Customize Controls	Shell		Personalizar controles
+Connectivity & Toggles	Shell		Conectividad y botones
+Shown	Shell		Visible
+Hidden	Shell		Oculto
+Reset	Shell		Restablecer
+All	Shell		Todas
+Unread	Shell		No leídas
+Important	Shell		Importantes
+Mute	Shell		Silenciar
+Unmute	Shell		Activar
+Dismiss Group	Shell		Borrar grupo
+Today	Shell		Hoy
+Notification History Unavailable	Shell		Historial de notificaciones no disponible
+Update notification_server or reboot to enable persistent history.	Shell		Actualice notification_server o reinicie para activar el historial.

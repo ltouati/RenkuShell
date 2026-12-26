@@ -41,6 +41,13 @@ Wednesday	Shell		Wednesday
 Thursday	Shell		Thursday
 Friday	Shell		Friday
 Saturday	Shell		Saturday
+Su	Shell		Su
+Mo	Shell		Mo
+Tu	Shell		Tu
+We	Shell		We
+Th	Shell		Th
+Fr	Shell		Fr
+Sa	Shell		Sa
 January	Shell		January
 February	Shell		February
 March	Shell		March
@@ -70,3 +77,59 @@ Audio	Shell		Audio
 Input Device	Shell		Input Device
 Bluetooth Device	Shell		Bluetooth Device
 Back	Shell		Back
+Join	Shell		Join
+Password (blank uses saved)	Shell		Password (blank uses saved)
+Show	Shell		Show
+Hide	Shell		Hide
+Cancel	Shell		Cancel
+Connect	Shell		Connect
+Could not connect — check password	Shell		Could not connect — check password
+Sound Output	Shell		Sound Output
+Sound Settings	Shell		Sound Settings
+Refresh	Shell		Refresh
+No Audio Outputs Found	Shell		No Audio Outputs Found
+Display & Appearance	Shell		Display & Appearance
+Display Settings	Shell		Display Settings
+Light	Shell		Light
+Dark	Shell		Dark
+Auto	Shell		Auto
+Accent Color	Shell		Accent Color
+Warmer	Shell		Warmer
+Cooler	Shell		Cooler
+Battery & Power	Shell		Battery & Power
+Battery Health	Shell		Battery Health
+Charge Power	Shell		Charge Power
+Power Draw	Shell		Power Draw
+Voltage	Shell		Voltage
+On Battery	Shell		On Battery
+Keep Awake	Shell		Keep Awake
+Prevent screen blanking and sleep	Shell		Prevent screen blanking and sleep
+Power Settings	Shell		Power Settings
+until full	Shell		until full
+remaining	Shell		remaining
+left	Shell		left
+For 1 Hour	Shell		For 1 Hour
+Silence popups and sounds for 60 minutes	Shell		Silence popups and sounds for 60 minutes
+Until Evening	Shell		Until Evening
+Silence notifications until 19:00	Shell		Silence notifications until 19:00
+Until Turned Off	Shell		Until Turned Off
+Stay silenced until you switch it back off	Shell		Stay silenced until you switch it back off
+Turn Off	Shell		Turn Off
+Allow notifications and sounds immediately	Shell		Allow notifications and sounds immediately
+1h	Shell		1h
+Until 19:00	Shell		Until 19:00
+Customize	Shell		Customize
+Customize Controls	Shell		Customize Controls
+Connectivity & Toggles	Shell		Connectivity & Toggles
+Shown	Shell		Shown
+Hidden	Shell		Hidden
+Reset	Shell		Reset
+All	Shell		All
+Unread	Shell		Unread
+Important	Shell		Important
+Mute	Shell		Mute
+Unmute	Shell		Unmute
+Dismiss Group	Shell		Dismiss Group
+Today	Shell		Today
+Notification History Unavailable	Shell		Notification History Unavailable
+Update notification_server or reboot to enable persistent history.	Shell		Update notification_server or reboot to enable persistent history.

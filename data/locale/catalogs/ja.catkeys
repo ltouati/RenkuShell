@@ -41,6 +41,13 @@ Wednesday	Shell		水曜日
 Thursday	Shell		木曜日
 Friday	Shell		金曜日
 Saturday	Shell		土曜日
+Su	Shell		日
+Mo	Shell		月
+Tu	Shell		火
+We	Shell		水
+Th	Shell		木
+Fr	Shell		金
+Sa	Shell		土
 January	Shell		1月
 February	Shell		2月
 March	Shell		3月
@@ -70,3 +77,59 @@ Audio	Shell		オーディオ
 Input Device	Shell		入力デバイス
 Bluetooth Device	Shell		Bluetooth デバイス
 Back	Shell		戻る
+Join	Shell		接続:
+Password (blank uses saved)	Shell		パスワード（空欄で保存済みを使用）
+Show	Shell		表示
+Hide	Shell		非表示
+Cancel	Shell		キャンセル
+Connect	Shell		接続
+Could not connect — check password	Shell		接続できませんでした — パスワードを確認してください
+Sound Output	Shell		サウンド出力
+Sound Settings	Shell		サウンド設定
+Refresh	Shell		更新
+No Audio Outputs Found	Shell		オーディオ出力が見つかりません
+Display & Appearance	Shell		ディスプレイと外観
+Display Settings	Shell		画面設定
+Light	Shell		ライト
+Dark	Shell		ダーク
+Auto	Shell		自動
+Accent Color	Shell		アクセントカラー
+Warmer	Shell		暖色寄り
+Cooler	Shell		寒色寄り
+Battery & Power	Shell		バッテリーと電源
+Battery Health	Shell		バッテリーの状態
+Charge Power	Shell		充電電力
+Power Draw	Shell		消費電力
+Voltage	Shell		電圧
+On Battery	Shell		バッテリー駆動
+Keep Awake	Shell		スリープ防止
+Prevent screen blanking and sleep	Shell		画面消灯とスリープを防止します
+Power Settings	Shell		電源設定
+until full	Shell		充電完了まで
+remaining	Shell		残り
+left	Shell		残り
+For 1 Hour	Shell		1時間
+Silence popups and sounds for 60 minutes	Shell		60分間、通知と通知音を消音します
+Until Evening	Shell		夕方まで
+Silence notifications until 19:00	Shell		19:00まで通知を消音します
+Until Turned Off	Shell		オフにするまで
+Stay silenced until you switch it back off	Shell		手動でオフにするまで消音を維持します
+Turn Off	Shell		オフにする
+Allow notifications and sounds immediately	Shell		通知と通知音をすぐに許可します
+1h	Shell		1時間
+Until 19:00	Shell		19:00まで
+Customize	Shell		カスタマイズ
+Customize Controls	Shell		コントロールのカスタマイズ
+Connectivity & Toggles	Shell		接続とトグル
+Shown	Shell		表示
+Hidden	Shell		非表示
+Reset	Shell		リセット
+All	Shell		すべて
+Unread	Shell		未読
+Important	Shell		重要
+Mute	Shell		ミュート
+Unmute	Shell		ミュート解除
+Dismiss Group	Shell		グループを消去
+Today	Shell		今日
+Notification History Unavailable	Shell		通知履歴を利用できません
+Update notification_server or reboot to enable persistent history.	Shell		通知履歴を有効にするには notification_server を更新または再起動してください。

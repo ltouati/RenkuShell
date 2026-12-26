@@ -8,6 +8,7 @@
 
 use renku_shell::bridge;
 use renku_shell::plugins;
+use renku_shell::shortcuts;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -36,6 +37,40 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        Some("--install-shortcuts") | Some("--install-shortcut") => {
+            match shortcuts::install_shell_shortcuts() {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("--appearance") => {
+            let mode = match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+                Some("light") => Some(0u8),
+                Some("dark") => Some(1u8),
+                Some("auto") => Some(2u8),
+                _ => None,
+            };
+            match mode {
+                Some(m) if bridge::set_appearance_mode(m) => {
+                    println!("Set appearance mode to {}", args[1]);
+                }
+                Some(_) => {
+                    eprintln!("Failed to set appearance mode (unsupported OS build?)");
+                    std::process::exit(1);
+                }
+                None => {
+                    eprintln!("Usage: renku-shell --appearance <light|dark|auto>");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("--control-center") => {
             let _ = Command::new("/boot/system/apps/RenkuControlCenter").spawn();
         }
@@ -121,7 +156,7 @@ fn main() {
         }
         _ => {
             println!(
-                "Usage: renku-shell [--install-tray [path] | --remove-tray | --control-center | --notification-center | --sdk-dirs | --list-plugins | --test-notification [group title body]]"
+                "Usage: renku-shell [--install-tray [path] | --remove-tray | --install-shortcuts | --appearance <light|dark|auto> | --control-center | --notification-center | --sdk-dirs | --list-plugins | --test-notification [group title body]]"
             );
         }
     }

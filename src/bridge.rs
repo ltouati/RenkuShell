@@ -193,6 +193,14 @@ mod sys {
         pub fn renku_shell_notif_observer_start() -> i32;
         pub fn renku_shell_notif_observer_generation() -> u64;
         pub fn renku_shell_notif_observer_stop() -> i32;
+        pub fn renku_shell_install_shortcut(
+            settings_path: *const c_char,
+            command: *const c_char,
+            match_substr: *const c_char,
+            key_code: u32,
+            required_mods: u32,
+            forbidden_mods: u32,
+        ) -> i32;
         pub fn renku_shell_dismiss_notification(id: i64) -> i32;
         pub fn renku_shell_dismiss_group(group: *const c_char) -> i32;
         pub fn renku_shell_clear_notifications() -> i32;
@@ -516,6 +524,48 @@ pub fn notif_observer_stop() {
         unsafe {
             let _ = sys::renku_shell_notif_observer_stop();
         }
+    }
+}
+
+pub fn install_global_shortcut(
+    settings_path: &str,
+    command: &str,
+    match_substr: &str,
+    key_code: u32,
+    required_mods: u32,
+    forbidden_mods: u32,
+) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        let (Some(c_path), Some(c_cmd), Some(c_match)) = (
+            sys::to_cstring(settings_path),
+            sys::to_cstring(command),
+            sys::to_cstring(match_substr),
+        ) else {
+            return false;
+        };
+        unsafe {
+            sys::renku_shell_install_shortcut(
+                c_path.as_ptr(),
+                c_cmd.as_ptr(),
+                c_match.as_ptr(),
+                key_code,
+                required_mods,
+                forbidden_mods,
+            ) == 0
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (
+            settings_path,
+            command,
+            match_substr,
+            key_code,
+            required_mods,
+            forbidden_mods,
+        );
+        false
     }
 }
 

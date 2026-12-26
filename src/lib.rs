@@ -15,5 +15,6 @@ pub mod layout;
 pub mod media_thumb;
 pub mod notifications;
 pub mod plugins;
+pub mod shortcuts;
 pub mod status;
 pub mod today;
