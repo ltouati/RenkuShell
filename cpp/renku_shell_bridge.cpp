@@ -13,6 +13,7 @@
  */
 
 #include <Application.h>
+#include <Bitmap.h>
 #include <Deskbar.h>
 #include <Directory.h>
 #include <Drivers.h>
@@ -20,6 +21,7 @@
 #include <File.h>
 #include <FindDirectory.h>
 #include <InterfaceDefs.h>
+#include <Looper.h>
 #include <MediaAddOn.h>
 #include <MediaDefs.h>
 #include <MediaFile.h>
@@ -33,6 +35,7 @@
 #include <NetworkDevice.h>
 #include <NetworkInterface.h>
 #include <NetworkRoster.h>
+#include <NodeInfo.h>
 #include <Notification.h>
 #include <OS.h>
 #include <ParameterWeb.h>
@@ -60,6 +63,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -83,6 +87,9 @@ static const uint32 kNotifMarkRead = 'nmrd';
 static const uint32 kNotifGetDnd = 'ngdn';
 static const uint32 kNotifSetDnd = 'nsdn';
 static const uint32 kNotifSetAppMuted = 'nmta';
+static const uint32 kNotifSubscribe = 'nsub';
+static const uint32 kNotifUnsubscribe = 'nuns';
+static const uint32 kNotifStateChanged = 'nsch';
 
 static const bigtime_t kIpcTimeout = 500000; // 500 ms
 
@@ -658,6 +665,124 @@ renku_shell_local_hm(uint8_t* out_hour, uint8_t* out_min)
 		*out_hour = static_cast<uint8_t>(lt.tm_hour);
 	if (out_min != nullptr)
 		*out_min = static_cast<uint8_t>(lt.tm_min);
+	return 0;
+}
+
+int32_t
+renku_shell_launch_app_sig(const char* sig)
+{
+	if (sig == nullptr || sig[0] == '\0' || be_roster == nullptr)
+		return -1;
+	team_id team = be_roster->TeamFor(sig);
+	if (team >= 0)
+		return (be_roster->ActivateApp(team) == B_OK) ? 0 : -2;
+	status_t st = be_roster->Launch(sig);
+	return (st == B_OK || st == B_ALREADY_RUNNING) ? 0 : -3;
+}
+
+int32_t
+renku_shell_load_app_icon_bgra(const char* sig, uint32_t dim, uint8_t* out_bgra)
+{
+	if (sig == nullptr || sig[0] == '\0' || out_bgra == nullptr
+		|| dim < 16 || dim > 128 || be_roster == nullptr) {
+		return -1;
+	}
+	entry_ref ref;
+	if (be_roster->FindApp(sig, &ref) != B_OK)
+		return -2;
+
+	BBitmap bmp(BRect(0, 0, static_cast<float>(dim - 1), static_cast<float>(dim - 1)),
+		B_RGBA32);
+	if (bmp.InitCheck() != B_OK)
+		return -3;
+	std::memset(bmp.Bits(), 0, static_cast<size_t>(bmp.BitsLength()));
+	if (BNodeInfo::GetTrackerIcon(&ref, &bmp, static_cast<icon_size>(dim)) != B_OK)
+		return -4;
+
+	const uint8_t* src = static_cast<const uint8_t*>(bmp.Bits());
+	int32 bpr = bmp.BytesPerRow();
+	if (src == nullptr || bpr < static_cast<int32>(dim * 4))
+		return -5;
+	for (uint32_t y = 0; y < dim; ++y) {
+		std::memcpy(out_bgra + static_cast<size_t>(y) * dim * 4,
+			src + static_cast<size_t>(y) * bpr,
+			static_cast<size_t>(dim) * 4);
+	}
+	return 0;
+}
+
+namespace {
+
+static std::mutex gNotifObsMutex;
+static std::atomic<uint64_t> gNotifObsGen{0};
+
+class ShellNotifObserverLooper : public BLooper {
+public:
+	ShellNotifObserverLooper()
+		:
+		BLooper("renku_notif_observer")
+	{
+	}
+
+	void MessageReceived(BMessage* msg) override
+	{
+		if (msg != nullptr && msg->what == kNotifStateChanged) {
+			gNotifObsGen.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		BLooper::MessageReceived(msg);
+	}
+};
+
+static ShellNotifObserverLooper* gNotifObsLooper = nullptr;
+
+} // namespace
+
+int32_t
+renku_shell_notif_observer_start(void)
+{
+	std::lock_guard<std::mutex> guard(gNotifObsMutex);
+	if (gNotifObsLooper != nullptr)
+		return 0;
+	auto* looper = new (std::nothrow) ShellNotifObserverLooper();
+	if (looper == nullptr)
+		return -1;
+	if (looper->Run() < 0) {
+		delete looper;
+		return -2;
+	}
+	BMessenger server(kNotificationServerSig);
+	if (server.IsValid()) {
+		BMessage sub(kNotifSubscribe);
+		sub.AddMessenger("target", BMessenger(nullptr, looper));
+		BMessage reply;
+		server.SendMessage(&sub, &reply, kIpcTimeout, kIpcTimeout);
+	}
+	gNotifObsLooper = looper;
+	return 0;
+}
+
+uint64_t
+renku_shell_notif_observer_generation(void)
+{
+	return gNotifObsGen.load(std::memory_order_relaxed);
+}
+
+int32_t
+renku_shell_notif_observer_stop(void)
+{
+	std::lock_guard<std::mutex> guard(gNotifObsMutex);
+	if (gNotifObsLooper == nullptr)
+		return 0;
+	BMessenger server(kNotificationServerSig);
+	if (server.IsValid()) {
+		BMessage unsub(kNotifUnsubscribe);
+		unsub.AddMessenger("target", BMessenger(nullptr, gNotifObsLooper));
+		server.SendMessage(&unsub);
+	}
+	if (gNotifObsLooper->Lock())
+		gNotifObsLooper->Quit();
+	gNotifObsLooper = nullptr;
 	return 0;
 }
 

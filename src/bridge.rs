@@ -176,6 +176,15 @@ mod sys {
             dismiss_existing: u8,
         ) -> i32;
         pub fn renku_shell_local_hm(out_hour: *mut u8, out_min: *mut u8) -> i32;
+        pub fn renku_shell_launch_app_sig(sig: *const c_char) -> i32;
+        pub fn renku_shell_load_app_icon_bgra(
+            sig: *const c_char,
+            dim: u32,
+            out_bgra: *mut u8,
+        ) -> i32;
+        pub fn renku_shell_notif_observer_start() -> i32;
+        pub fn renku_shell_notif_observer_generation() -> u64;
+        pub fn renku_shell_notif_observer_stop() -> i32;
         pub fn renku_shell_dismiss_notification(id: i64) -> i32;
         pub fn renku_shell_dismiss_group(group: *const c_char) -> i32;
         pub fn renku_shell_clear_notifications() -> i32;
@@ -383,6 +392,69 @@ pub fn current_local_hm() -> (u8, u8) {
     }
     let secs = crate::status::current_unix_secs().rem_euclid(86_400);
     ((secs / 3600) as u8, ((secs % 3600) / 60) as u8)
+}
+
+pub fn launch_app_by_signature(sig: &str) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        let Some(c) = sys::to_cstring(sig) else {
+            return false;
+        };
+        unsafe { sys::renku_shell_launch_app_sig(c.as_ptr()) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = sig;
+        false
+    }
+}
+
+pub fn load_app_icon_bgra(sig: &str, dim: u32) -> Option<Vec<u8>> {
+    #[cfg(target_os = "haiku")]
+    {
+        let d = dim.clamp(16, 128);
+        let c = sys::to_cstring(sig)?;
+        let mut buf = vec![0u8; (d as usize) * (d as usize) * 4];
+        if unsafe { sys::renku_shell_load_app_icon_bgra(c.as_ptr(), d, buf.as_mut_ptr()) == 0 } {
+            return Some(buf);
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (sig, dim);
+    }
+    None
+}
+
+pub fn notif_observer_start() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_notif_observer_start() == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
+}
+
+pub fn notif_observer_generation() -> u64 {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_notif_observer_generation() }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        0
+    }
+}
+
+pub fn notif_observer_stop() {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe {
+            let _ = sys::renku_shell_notif_observer_stop();
+        }
+    }
 }
 
 pub fn dismiss_notification(id: i64) -> bool {

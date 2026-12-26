@@ -42,6 +42,54 @@ pub struct NotificationItem {
     pub read: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationFilter {
+    All,
+    Unread,
+    Important,
+}
+
+/// Filters notification items according to the active pill tab.
+pub fn filter_notifications(
+    entries: &[NotificationItem],
+    filter: NotificationFilter,
+) -> Vec<NotificationItem> {
+    entries
+        .iter()
+        .filter(|e| match filter {
+            NotificationFilter::All => true,
+            NotificationFilter::Unread => !e.read,
+            NotificationFilter::Important => {
+                matches!(e.kind, NotificationKind::Important | NotificationKind::Error)
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// Returns the stable app identifier used for per-app muting (`source_sig` if
+/// present, otherwise `group`).
+pub fn notification_app_key(item: &NotificationItem) -> String {
+    let sig = item.source_sig.trim();
+    if !sig.is_empty() {
+        sig.to_string()
+    } else {
+        item.group.trim().to_string()
+    }
+}
+
+/// Returns the application signature to launch/focus when clicking a
+/// notification card, ignoring non-app shell signatures.
+pub fn notification_launch_target(item: &NotificationItem) -> Option<&str> {
+    [item.on_click_app.trim(), item.source_sig.trim()]
+        .into_iter()
+        .find(|cand| {
+            cand.starts_with("application/")
+                && !cand.eq_ignore_ascii_case("application/x-vnd.Be-TSKB")
+                && !cand.eq_ignore_ascii_case("application/x-vnd.RenkuOS-Shell")
+        })
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NotificationSnapshot {
     pub dnd: bool,
@@ -213,5 +261,65 @@ mod tests {
         assert_eq!(format_relative_time(1000, 1300, &cat), "5m");
         assert_eq!(format_relative_time(1000, 8200, &cat), "2h");
         assert_eq!(format_relative_time(1000, 200_000, &cat), "2d");
+    }
+
+    #[test]
+    fn filters_notifications_and_resolves_app_mute_and_launch_targets() {
+        let items = vec![
+            NotificationItem {
+                id: 1,
+                timestamp: 100,
+                kind: NotificationKind::Information,
+                group: "Mail".into(),
+                title: "Info".into(),
+                content: "Body".into(),
+                source_sig: "application/x-vnd.Be-MAIL".into(),
+                source_name: "Mail".into(),
+                on_click_app: String::new(),
+                read: false,
+            },
+            NotificationItem {
+                id: 2,
+                timestamp: 90,
+                kind: NotificationKind::Important,
+                group: "Package daemon".into(),
+                title: "Warning".into(),
+                content: "Repo failed".into(),
+                source_sig: String::new(),
+                source_name: String::new(),
+                on_click_app: String::new(),
+                read: true,
+            },
+            NotificationItem {
+                id: 3,
+                timestamp: 80,
+                kind: NotificationKind::Error,
+                group: "Remote Desktop".into(),
+                title: "Error".into(),
+                content: "Stopped".into(),
+                source_sig: "application/x-vnd.Haiku-ScreenCaster".into(),
+                source_name: "HaikuRemoteDesktop".into(),
+                on_click_app: "application/x-vnd.Haiku-ScreenCaster".into(),
+                read: false,
+            },
+        ];
+
+        assert_eq!(filter_notifications(&items, NotificationFilter::All).len(), 3);
+        let unread = filter_notifications(&items, NotificationFilter::Unread);
+        assert_eq!(unread.iter().map(|i| i.id).collect::<Vec<_>>(), vec![1, 3]);
+        let imp = filter_notifications(&items, NotificationFilter::Important);
+        assert_eq!(imp.iter().map(|i| i.id).collect::<Vec<_>>(), vec![2, 3]);
+
+        assert_eq!(notification_app_key(&items[0]), "application/x-vnd.Be-MAIL");
+        assert_eq!(notification_app_key(&items[1]), "Package daemon");
+        assert_eq!(
+            notification_launch_target(&items[0]),
+            Some("application/x-vnd.Be-MAIL")
+        );
+        assert_eq!(notification_launch_target(&items[1]), None);
+        assert_eq!(
+            notification_launch_target(&items[2]),
+            Some("application/x-vnd.Haiku-ScreenCaster")
+        );
     }
 }

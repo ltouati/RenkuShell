@@ -7,11 +7,12 @@
 #![forbid(unsafe_code)]
 
 use gpui::{
-    App, AppContext, Application, Bounds, Context, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, ScrollDelta, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowKind, WindowOptions, div, img,
-    point, px, rgb, size,
+    App, AppContext, Application, Bounds, Context, FocusHandle, ImageSource, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, RenderImage, ScrollDelta, ScrollEvent,
+    SharedString, StatefulInteractiveElement, Styled, Window, WindowBounds, WindowKind,
+    WindowOptions, div, img, point, px, rgb, size,
 };
+use image::{Frame, RgbaImage};
 use renku_kit::{
     B_DARKEN_2_TINT, HaikuTheme, ScrollBarState, renku_vertical_scrollbar, tint_color,
 };
@@ -20,16 +21,20 @@ use renku_shell::bridge;
 use renku_shell::i18n::Catalog;
 use renku_shell::icons::{ShellIcon, icon_image};
 use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, toggle_acquire};
+use renku_shell::layout::{DndPreset, compute_dnd_until, format_dnd_remaining};
 use renku_shell::notifications::{
-    NotificationItem, NotificationKind, NotificationSnapshot, build_visible_cards,
-    format_relative_time,
+    NotificationFilter, NotificationItem, NotificationKind, NotificationSnapshot,
+    build_visible_cards, filter_notifications, format_relative_time, notification_app_key,
+    notification_launch_target,
 };
 use renku_shell::plugins::{self, CustomizedNotifications, ResolvedNotificationAction};
 use renku_shell::status::{
     SystemStatus, blend_rgb, contrast_on, current_unix_secs, ensure_white_text_accent,
     format_today_header,
 };
-use std::collections::HashSet;
+use smallvec::smallvec;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const BASE_DRAWER_WIDTH: f32 = 360.0;
@@ -41,12 +46,31 @@ struct NotificationCenterView {
     snapshot: NotificationSnapshot,
     customized: CustomizedNotifications,
     status: SystemStatus,
+    filter: NotificationFilter,
+    show_muted_view: bool,
+    show_dnd_presets: bool,
+    app_icons: HashMap<String, Option<Arc<RenderImage>>>,
     expanded_groups: HashSet<String>,
     scrollbar: ScrollBarState,
     focus_handle: FocusHandle,
     opened_at: Instant,
     drawer_height: f32,
     dismiss_on_blur: bool,
+}
+
+impl Drop for NotificationCenterView {
+    fn drop(&mut self) {
+        bridge::notif_observer_stop();
+    }
+}
+
+fn load_icon_render_image(sig: &str, dim: u32) -> Option<Arc<RenderImage>> {
+    if sig.trim().is_empty() {
+        return None;
+    }
+    let bgra = bridge::load_app_icon_bgra(sig, dim)?;
+    let img = RgbaImage::from_raw(dim, dim, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
 }
 
 impl NotificationCenterView {
@@ -129,12 +153,52 @@ impl NotificationCenterView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
+        // Start zero-IPC-polling live observer so incoming notifications appear
+        // instantaneously while the drawer is open.
+        bridge::notif_observer_start();
+        let start_gen = bridge::notif_observer_generation();
+        cx.spawn(async move |weak, cx| {
+            let mut last_gen = start_gen;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let cur = bridge::notif_observer_generation();
+                if cur != last_gen {
+                    last_gen = cur;
+                    let alive = weak
+                        .update(cx, |this, cx| {
+                            this.reload(cx);
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                } else if weak.upgrade().is_none() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let mut app_icons = HashMap::new();
+        for e in &snapshot.entries {
+            let sig = e.source_sig.trim();
+            if !sig.is_empty() && !app_icons.contains_key(sig) {
+                app_icons.insert(sig.to_string(), load_icon_render_image(sig, 24));
+            }
+        }
+
         Self {
             theme,
             catalog,
             snapshot,
             customized,
             status,
+            filter: NotificationFilter::All,
+            show_muted_view: false,
+            show_dnd_presets: false,
+            app_icons,
             expanded_groups: HashSet::new(),
             scrollbar: ScrollBarState::new(),
             focus_handle,
@@ -148,15 +212,69 @@ impl NotificationCenterView {
         self.snapshot = bridge::query_notifications();
         self.customized = plugins::customize_notifications(&self.snapshot.entries);
         self.status = bridge::query_status();
+        for e in &self.snapshot.entries {
+            let sig = e.source_sig.trim();
+            if !sig.is_empty() && !self.app_icons.contains_key(sig) {
+                self.app_icons
+                    .insert(sig.to_string(), load_icon_render_image(sig, 24));
+            }
+        }
+        if self.snapshot.unread_count > 0 {
+            let _ = bridge::mark_notifications_read();
+        }
         cx.notify();
     }
 
-    fn toggle_dnd(&mut self, cx: &mut Context<Self>) {
-        let next = !self.snapshot.dnd;
-        let _ = bridge::set_dnd(next);
-        self.snapshot.dnd = next;
-        self.status.dnd_enabled = next;
+    fn apply_dnd_preset(&mut self, preset: DndPreset, cx: &mut Context<Self>) {
+        let now = current_unix_secs();
+        let (h, m) = bridge::current_local_hm();
+        let (enabled, until) = compute_dnd_until(preset, now, h, m);
+        let _ = bridge::set_dnd_until(enabled, until);
+        self.snapshot.dnd = enabled;
+        self.snapshot.dnd_until = until;
+        self.status.dnd_enabled = enabled;
+        self.status.dnd_until = until;
+        self.show_dnd_presets = false;
         cx.notify();
+    }
+
+    fn dismiss_group(&mut self, group: String, cx: &mut Context<Self>) {
+        let _ = bridge::dismiss_group(&group);
+        self.snapshot.entries.retain(|e| e.group != group);
+        self.customized = plugins::customize_notifications(&self.snapshot.entries);
+        self.expanded_groups.remove(&group);
+        cx.notify();
+    }
+
+    fn mute_app(&mut self, app_key: String, cx: &mut Context<Self>) {
+        if app_key.is_empty() {
+            return;
+        }
+        let _ = bridge::set_app_muted(&app_key, true, true);
+        if !self.snapshot.muted_apps.contains(&app_key) {
+            self.snapshot.muted_apps.push(app_key.clone());
+        }
+        self.snapshot
+            .entries
+            .retain(|e| e.source_sig != app_key && e.group != app_key);
+        self.customized = plugins::customize_notifications(&self.snapshot.entries);
+        cx.notify();
+    }
+
+    fn unmute_app(&mut self, app_key: String, cx: &mut Context<Self>) {
+        let _ = bridge::set_app_muted(&app_key, false, false);
+        self.snapshot.muted_apps.retain(|a| a != &app_key);
+        if self.snapshot.muted_apps.is_empty() {
+            self.show_muted_view = false;
+        }
+        cx.notify();
+    }
+
+    fn launch_notification(&mut self, id: i64, sig: String, cx: &mut Context<Self>) {
+        if bridge::launch_app_by_signature(&sig) {
+            self.dismiss_entry(id, cx);
+            cx.quit();
+        }
     }
 
     fn clear_all(&mut self, cx: &mut Context<Self>) {
@@ -267,18 +385,36 @@ impl Render for NotificationCenterView {
         let status_summary = self.status.summary_line(&self.catalog);
         let now_secs = current_unix_secs();
 
-        let cards = build_visible_cards(&self.customized.entries, &self.expanded_groups);
+        let filtered_entries = filter_notifications(&self.customized.entries, self.filter);
+        let cards = build_visible_cards(&filtered_entries, &self.expanded_groups);
+        let unread_total = self.customized.entries.iter().filter(|e| !e.read).count();
+        let important_total = self
+            .customized
+            .entries
+            .iter()
+            .filter(|e| matches!(e.kind, NotificationKind::Important | NotificationKind::Error))
+            .count();
         let est_card_h = (m.plain_font * 6.0).max(76.0);
-        let list_h = (self.drawer_height - 124.0).max(160.0);
+        let list_h = (self.drawer_height - 168.0).max(160.0);
         let visible_cards = ((list_h / est_card_h).floor() as usize).max(2);
         self.scrollbar.update_bounds(cards.len(), visible_cards);
         let start = self.scrollbar.offset.min(cards.len());
         let end = (start + visible_cards + 1).min(cards.len());
 
         let dnd_active = self.snapshot.dnd;
+        let dnd_label = if dnd_active {
+            let rem = format_dnd_remaining(true, self.snapshot.dnd_until, now_secs, &self.catalog);
+            if self.snapshot.dnd_until > 0 {
+                format!("{} · {rem}", self.catalog.tr("Silenced"))
+            } else {
+                self.catalog.tr("Silenced").to_string()
+            }
+        } else {
+            self.catalog.tr("Do Not Disturb").to_string()
+        };
         let has_items = !self.snapshot.entries.is_empty();
 
-        // Header strip: Date + DND toggle + Clear All
+        // Header strip: Date + Timed DND selector + Clear All
         let dnd_btn = div()
             .id("nc-dnd-toggle")
             .cursor_pointer()
@@ -290,12 +426,11 @@ impl Render for NotificationCenterView {
             .border_color(rgb(if dnd_active { accent } else { card_border }))
             .text_size(px(m.sub_font))
             .text_color(rgb(if dnd_active { on_accent } else { panel_text }))
-            .on_click(cx.listener(|this, _ev, _win, cx| this.toggle_dnd(cx)))
-            .child(SharedString::from(if dnd_active {
-                self.catalog.tr("Silenced").to_string()
-            } else {
-                self.catalog.tr("Do Not Disturb").to_string()
-            }));
+            .on_click(cx.listener(|this, _ev, _win, cx| {
+                this.show_dnd_presets = !this.show_dnd_presets;
+                cx.notify();
+            }))
+            .child(SharedString::from(dnd_label));
 
         let clear_btn = div()
             .id("nc-clear-all")
@@ -315,7 +450,7 @@ impl Render for NotificationCenterView {
             }))
             .child(SharedString::from(self.catalog.tr("Clear All").to_string()));
 
-        let header = div()
+        let mut header = div()
             .w_full()
             .flex()
             .flex_col()
@@ -341,6 +476,127 @@ impl Render for NotificationCenterView {
                     .child(dnd_btn)
                     .child(clear_btn),
             );
+
+        if self.show_dnd_presets {
+            let presets: [(DndPreset, &str); 4] = [
+                (DndPreset::ForOneHour, "1h"),
+                (DndPreset::UntilEvening, "Until 19:00"),
+                (DndPreset::Indefinite, "On"),
+                (DndPreset::Off, "Off"),
+            ];
+            let mut preset_bar = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .gap(px(4.0));
+            for (p_idx, (preset, lbl)) in presets.into_iter().enumerate() {
+                preset_bar = preset_bar.child(
+                    div()
+                        .id(("nc-dnd-preset", p_idx))
+                        .cursor_pointer()
+                        .flex_1()
+                        .py(px(3.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(card_bg))
+                        .border_1()
+                        .border_color(rgb(card_border))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px((m.sub_font - 1.0).max(9.5)))
+                        .text_color(rgb(card_text))
+                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                            this.apply_dnd_preset(preset, cx);
+                        }))
+                        .child(SharedString::from(self.catalog.tr(lbl).to_string())),
+                );
+            }
+            header = header.child(preset_bar);
+        }
+
+        // Filter pills: All | Unread | Important | Muted (when any muted)
+        let mut filter_bar = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0));
+        let tabs: [(NotificationFilter, String); 3] = [
+            (
+                NotificationFilter::All,
+                self.catalog.tr("All").to_string(),
+            ),
+            (
+                NotificationFilter::Unread,
+                if unread_total > 0 {
+                    format!("{} ({unread_total})", self.catalog.tr("Unread"))
+                } else {
+                    self.catalog.tr("Unread").to_string()
+                },
+            ),
+            (
+                NotificationFilter::Important,
+                if important_total > 0 {
+                    format!("{} ({important_total})", self.catalog.tr("Important"))
+                } else {
+                    self.catalog.tr("Important").to_string()
+                },
+            ),
+        ];
+        for (t_idx, (tab, lbl)) in tabs.into_iter().enumerate() {
+            let active = !self.show_muted_view && self.filter == tab;
+            filter_bar = filter_bar.child(
+                div()
+                    .id(("nc-filter-tab", t_idx))
+                    .cursor_pointer()
+                    .px(px(8.0))
+                    .py(px(2.5))
+                    .rounded(px(3.0))
+                    .bg(rgb(if active { accent } else { btn_bg }))
+                    .border_1()
+                    .border_color(rgb(if active { accent } else { card_border }))
+                    .text_size(px((m.sub_font - 1.0).max(9.5)))
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(rgb(if active { on_accent } else { panel_text }))
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        this.show_muted_view = false;
+                        this.filter = tab;
+                        this.scrollbar.offset = 0;
+                        cx.notify();
+                    }))
+                    .child(SharedString::from(lbl)),
+            );
+        }
+        if !self.snapshot.muted_apps.is_empty() {
+            let active = self.show_muted_view;
+            filter_bar = filter_bar.child(
+                div()
+                    .id("nc-filter-muted")
+                    .cursor_pointer()
+                    .px(px(8.0))
+                    .py(px(2.5))
+                    .rounded(px(3.0))
+                    .bg(rgb(if active { accent } else { btn_bg }))
+                    .border_1()
+                    .border_color(rgb(if active { accent } else { card_border }))
+                    .text_size(px((m.sub_font - 1.0).max(9.5)))
+                    .text_color(rgb(if active { on_accent } else { panel_text }))
+                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                        this.show_muted_view = !this.show_muted_view;
+                        this.scrollbar.offset = 0;
+                        cx.notify();
+                    }))
+                    .child(format!(
+                        "{} ({})",
+                        self.catalog.tr("Muted"),
+                        self.snapshot.muted_apps.len()
+                    )),
+            );
+        }
 
         // Compact status strip
         let status_dot = if self.status.wifi_connected {
@@ -387,7 +643,92 @@ impl Render for NotificationCenterView {
             .gap(px(8.0))
             .overflow_hidden();
 
-        if cards.is_empty() {
+        if !self.snapshot.server_available {
+            cards_col = cards_col.child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(if is_dark { 0x45351a } else { 0xfef3c7 }))
+                    .border_1()
+                    .border_color(rgb(if is_dark { 0x926b25 } else { 0xd97706 }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(m.sub_font))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(if is_dark { 0xfde68a } else { 0x92400e }))
+                            .child(SharedString::from(
+                                self.catalog
+                                    .tr("Notification History Unavailable")
+                                    .to_string(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px((m.sub_font - 0.5).max(10.0)))
+                            .text_color(rgb(if is_dark { 0xfef3c7 } else { 0x78350f }))
+                            .child(SharedString::from(
+                                self.catalog
+                                    .tr("Update notification_server or reboot to enable persistent history.")
+                                    .to_string(),
+                            )),
+                    ),
+            );
+        }
+
+        if self.show_muted_view {
+            for (m_idx, app_key) in self.snapshot.muted_apps.iter().enumerate() {
+                let key_unmute = app_key.clone();
+                cards_col = cards_col.child(
+                    div()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(card_bg))
+                        .border_1()
+                        .border_color(rgb(card_border))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(m.sub_font))
+                                .text_color(rgb(card_text))
+                                .child(SharedString::from(app_key.clone())),
+                        )
+                        .child(
+                            div()
+                                .id(("nc-unmute-app", m_idx))
+                                .cursor_pointer()
+                                .px(px(8.0))
+                                .py(px(2.5))
+                                .rounded(px(3.0))
+                                .bg(rgb(btn_bg))
+                                .border_1()
+                                .border_color(rgb(card_border))
+                                .text_size(px((m.sub_font - 0.5).max(10.0)))
+                                .text_color(rgb(panel_text))
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.unmute_app(key_unmute.clone(), cx);
+                                }))
+                                .child(SharedString::from(
+                                    self.catalog.tr("Unmute").to_string(),
+                                )),
+                        ),
+                );
+            }
+        } else if cards.is_empty() {
             cards_col = cards_col.justify_center().items_center().child(
                 div()
                     .w_full()
@@ -440,7 +781,7 @@ impl Render for NotificationCenterView {
                     });
                 let has_custom_accent = custom_style.and_then(|s| s.accent_rgb).is_some();
 
-                let icon_px = (m.sub_font + 1.0).round() as u32;
+                let icon_px = (m.sub_font + 4.0).round() as u32;
                 let mut left_group = div()
                     .flex()
                     .flex_row()
@@ -452,6 +793,15 @@ impl Render for NotificationCenterView {
                 if let Some(custom_icon) = custom_style.and_then(|s| s.icon) {
                     left_group = left_group.child(
                         img(icon_image(custom_icon, icon_px, kind_bar, card_bg))
+                            .w(px(icon_px as f32))
+                            .h(px(icon_px as f32))
+                            .flex_shrink_0(),
+                    );
+                } else if let Some(Some(native_icon)) =
+                    self.app_icons.get(card.item.source_sig.trim())
+                {
+                    left_group = left_group.child(
+                        img(ImageSource::Render(native_icon.clone()))
                             .w(px(icon_px as f32))
                             .h(px(icon_px as f32))
                             .flex_shrink_0(),
@@ -492,6 +842,7 @@ impl Render for NotificationCenterView {
                     );
                 }
 
+                let mute_key = notification_app_key(&card.item);
                 let top_row = div()
                     .w_full()
                     .flex()
@@ -505,13 +856,30 @@ impl Render for NotificationCenterView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
                             .flex_shrink_0()
                             .child(
                                 div()
                                     .text_size(px((m.sub_font - 0.5).max(10.0)))
                                     .text_color(rgb(muted_card))
                                     .child(rel_time),
+                            )
+                            .child(
+                                div()
+                                    .id(("nc-mute", idx))
+                                    .cursor_pointer()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(2.0))
+                                    .text_size(px((m.sub_font - 1.5).max(9.5)))
+                                    .text_color(rgb(muted_card))
+                                    .hover(|s| s.bg(rgb(btn_bg)).text_color(rgb(card_text)))
+                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                        this.mute_app(mute_key.clone(), cx);
+                                    }))
+                                    .child(SharedString::from(
+                                        self.catalog.tr("Mute").to_string(),
+                                    )),
                             )
                             .child(
                                 div()
@@ -546,8 +914,23 @@ impl Render for NotificationCenterView {
                     card_el = card_el.border_l(px(3.0)).border_color(rgb(kind_bar));
                 }
 
+                let launch_sig = notification_launch_target(&card.item).map(str::to_string);
+                let mut content_col = div()
+                    .id(("nc-launch", idx))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0));
+                if let Some(sig_target) = launch_sig {
+                    content_col = content_col.cursor_pointer().on_click(cx.listener(
+                        move |this, _ev, _win, cx| {
+                            this.launch_notification(id, sig_target.clone(), cx);
+                        },
+                    ));
+                }
+
                 if !card.item.title.is_empty() {
-                    card_el = card_el.child(
+                    content_col = content_col.child(
                         div()
                             .w_full()
                             .overflow_hidden()
@@ -560,7 +943,7 @@ impl Render for NotificationCenterView {
                 }
 
                 if !card.item.content.is_empty() {
-                    card_el = card_el.child(
+                    content_col = content_col.child(
                         div()
                             .w_full()
                             .text_size(px(m.sub_font))
@@ -568,6 +951,7 @@ impl Render for NotificationCenterView {
                             .child(card.item.content.clone()),
                     );
                 }
+                card_el = card_el.child(content_col);
 
                 if let Some(actions) = custom_style.map(|s| &s.actions).filter(|a| !a.is_empty()) {
                     let mut action_row = div()
@@ -608,23 +992,53 @@ impl Render for NotificationCenterView {
                         format!("+{} {}", card.collapsed_extra, self.catalog.tr("more"))
                     };
                     let grp = group_name.clone();
+                    let grp_dis = group_name.clone();
                     card_el = card_el.child(
                         div()
-                            .id(("nc-group-toggle", idx))
-                            .cursor_pointer()
                             .mt(px(2.0))
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(3.0))
-                            .bg(rgb(btn_bg))
-                            .border_1()
-                            .border_color(rgb(card_border))
-                            .text_size(px((m.sub_font - 0.5).max(10.0)))
-                            .text_color(rgb(panel_text))
-                            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                this.toggle_group(grp.clone(), cx);
-                            }))
-                            .child(toggle_label),
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id(("nc-group-toggle", idx))
+                                    .cursor_pointer()
+                                    .flex_1()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(btn_bg))
+                                    .border_1()
+                                    .border_color(rgb(card_border))
+                                    .text_size(px((m.sub_font - 0.5).max(10.0)))
+                                    .text_color(rgb(panel_text))
+                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                        this.toggle_group(grp.clone(), cx);
+                                    }))
+                                    .child(toggle_label),
+                            )
+                            .child(
+                                div()
+                                    .id(("nc-group-dismiss", idx))
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(btn_bg))
+                                    .border_1()
+                                    .border_color(rgb(card_border))
+                                    .text_size(px((m.sub_font - 0.5).max(10.0)))
+                                    .text_color(rgb(muted_card))
+                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                        this.dismiss_group(grp_dis.clone(), cx);
+                                    }))
+                                    .child(SharedString::from(
+                                        self.catalog.tr("Dismiss Group").to_string(),
+                                    )),
+                            ),
                     );
                 }
 
@@ -687,6 +1101,7 @@ impl Render for NotificationCenterView {
                     .gap(px(10.0))
                     .child(header)
                     .child(status_strip)
+                    .child(filter_bar)
                     .child(body_row),
             )
     }
