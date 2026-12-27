@@ -1270,12 +1270,11 @@ renku_shell_set_night_shift(uint8_t enabled, uint32_t kelvin)
 	if (kelvin > 6500U)
 		kelvin = 6500U;
 	typedef status_t (*SetNightShiftFn)(bool, uint32);
-	static std::once_flag once;
-	static SetNightShiftFn fn = nullptr;
-	std::call_once(once, []() {
-		fn = reinterpret_cast<SetNightShiftFn>(
-			dlsym(RTLD_DEFAULT, "_Z18set_ui_night_shiftbj"));
-	});
+	// C++11 thread-safe function-local static (uses __cxa_guard_acquire, avoiding
+	// libstdc++ std::call_once TLS R_X86_64_TPOFF64 relocations unsupported by
+	// Haiku's x86_64 runtime_loader).
+	static const SetNightShiftFn fn = reinterpret_cast<SetNightShiftFn>(
+		dlsym(RTLD_DEFAULT, "_Z18set_ui_night_shiftbj"));
 	if (fn == nullptr)
 		return -1;
 	return (fn(enabled != 0, kelvin) == B_OK) ? 0 : -2;
@@ -1285,12 +1284,8 @@ int32_t
 renku_shell_set_appearance_mode(uint8_t mode)
 {
 	typedef status_t (*SetModeFn)(int32);
-	static std::once_flag once;
-	static SetModeFn fn = nullptr;
-	std::call_once(once, []() {
-		fn = reinterpret_cast<SetModeFn>(
-			dlsym(RTLD_DEFAULT, "_Z22set_ui_appearance_mode15appearance_mode"));
-	});
+	static const SetModeFn fn = reinterpret_cast<SetModeFn>(
+		dlsym(RTLD_DEFAULT, "_Z22set_ui_appearance_mode15appearance_mode"));
 	if (fn == nullptr)
 		return -1;
 	BApplication* tempApp = nullptr;
@@ -1310,12 +1305,8 @@ int32_t
 renku_shell_set_accent_color(uint32_t rgb)
 {
 	typedef status_t (*SetAccentFn)(rgb_color);
-	static std::once_flag once;
-	static SetAccentFn fn = nullptr;
-	std::call_once(once, []() {
-		fn = reinterpret_cast<SetAccentFn>(
-			dlsym(RTLD_DEFAULT, "_Z19set_ui_accent_color9rgb_color"));
-	});
+	static const SetAccentFn fn = reinterpret_cast<SetAccentFn>(
+		dlsym(RTLD_DEFAULT, "_Z19set_ui_accent_color9rgb_color"));
 	if (fn == nullptr)
 		return -1;
 	rgb_color c;
@@ -1494,18 +1485,12 @@ renku_shell_query_status(RenkuShellStatusRaw* out)
 		typedef bool (*GetNsEnabledFn)(void);
 		typedef uint32 (*GetNsKelvinFn)(void);
 		typedef int32 (*GetAppModeFn)(void);
-		static std::once_flag once;
-		static GetNsEnabledFn getEn = nullptr;
-		static GetNsKelvinFn getK = nullptr;
-		static GetAppModeFn getMode = nullptr;
-		std::call_once(once, []() {
-			getEn = reinterpret_cast<GetNsEnabledFn>(
-				dlsym(RTLD_DEFAULT, "_Z22ui_night_shift_enabledv"));
-			getK = reinterpret_cast<GetNsKelvinFn>(
-				dlsym(RTLD_DEFAULT, "_Z21ui_night_shift_kelvinv"));
-			getMode = reinterpret_cast<GetAppModeFn>(
-				dlsym(RTLD_DEFAULT, "_Z18ui_appearance_modev"));
-		});
+		static const GetNsEnabledFn getEn = reinterpret_cast<GetNsEnabledFn>(
+			dlsym(RTLD_DEFAULT, "_Z22ui_night_shift_enabledv"));
+		static const GetNsKelvinFn getK = reinterpret_cast<GetNsKelvinFn>(
+			dlsym(RTLD_DEFAULT, "_Z21ui_night_shift_kelvinv"));
+		static const GetAppModeFn getMode = reinterpret_cast<GetAppModeFn>(
+			dlsym(RTLD_DEFAULT, "_Z18ui_appearance_modev"));
 		if (getEn != nullptr)
 			out->night_shift_enabled = getEn() ? 1 : 0;
 		if (getK != nullptr)
