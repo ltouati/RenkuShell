@@ -79,6 +79,7 @@ jobs:
             grep -q '^#!\[forbid(unsafe_code)\]' "$f" || { echo "Missing forbid(unsafe_code): $f"; exit 1; }
           done
           bash -n scripts/build-hpkg.sh
+          python3 scripts/embed-rdef.py --self-test
           for sh in sdk/examples/*.sh; do
             sh -n "$sh"
           done

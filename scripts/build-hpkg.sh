@@ -120,29 +120,45 @@ fi
 echo "[OK] Built Deskbar replicant add-on: RenkuShellTray (verified exported symbols)"
 
 # 3. Embed native Haiku HVIF icons, app_signature, app_flags & BFS attributes
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Error: python3 is required to embed/verify Haiku ELF resources." >&2
+  exit 1
+fi
+
 embed_rdef() {
   local target_bin="$1"
   local rdef_file="$2"
-  local rsrc_tmp="$STAGE_DIR/$(basename "$target_bin").rsrc"
-  "$RC_TOOL" -o "$rsrc_tmp" "$rdef_file"
-  "$XRES_TOOL" -o "$target_bin" "$rsrc_tmp"
-  if [[ -x "$RESATTR_TOOL" ]]; then
-    "$RESATTR_TOOL" -O -o "$target_bin" "$rsrc_tmp"
+  local expected_sig="$3"
+  local backend=""
+  if [[ -x "$RC_TOOL" && -x "$XRES_TOOL" ]]; then
+    local rsrc_tmp="$STAGE_DIR/$(basename "$target_bin").rsrc"
+    "$RC_TOOL" -o "$rsrc_tmp" "$rdef_file"
+    "$XRES_TOOL" -o "$target_bin" "$rsrc_tmp"
+    if [[ -x "$RESATTR_TOOL" ]]; then
+      "$RESATTR_TOOL" -O -o "$target_bin" "$rsrc_tmp"
+    fi
+    if [[ -x "$SETTYPE_TOOL" ]]; then
+      "$SETTYPE_TOOL" -t application/x-vnd.Be-elfexecutable "$target_bin"
+    fi
+    rm -f "$rsrc_tmp"
+    backend="rc+xres"
+  else
+    python3 "$ROOT_DIR/scripts/embed-rdef.py" "$target_bin" "$rdef_file"
+    backend="embed-rdef.py"
   fi
-  if [[ -x "$SETTYPE_TOOL" ]]; then
-    "$SETTYPE_TOOL" -t application/x-vnd.Be-elfexecutable "$target_bin"
-  fi
-  rm -f "$rsrc_tmp"
+  python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$target_bin" "$expected_sig" "$rdef_file"
+  echo "[OK] Embedded & verified $(basename "$target_bin") resources via ${backend} (${expected_sig})"
 }
 
-if [[ -x "$RC_TOOL" && -x "$XRES_TOOL" ]]; then
-  embed_rdef "$STAGE_DIR/apps/RenkuControlCenter" "$ROOT_DIR/packaging/RenkuControlCenter.rdef"
-  embed_rdef "$STAGE_DIR/apps/RenkuNotificationCenter" "$ROOT_DIR/packaging/RenkuNotificationCenter.rdef"
-  embed_rdef "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray" "$ROOT_DIR/packaging/RenkuShellTray.rdef"
-  echo "[OK] Embedded HVIF icons + app_signature + BFS attributes"
-else
-  echo "[INFO] Host rc/xres tools unavailable; packaging ELF binaries without host-compiled .rsrc"
-fi
+embed_rdef "$STAGE_DIR/apps/RenkuControlCenter" \
+  "$ROOT_DIR/packaging/RenkuControlCenter.rdef" \
+  "application/x-vnd.RenkuOS-ControlCenter"
+embed_rdef "$STAGE_DIR/apps/RenkuNotificationCenter" \
+  "$ROOT_DIR/packaging/RenkuNotificationCenter.rdef" \
+  "application/x-vnd.RenkuOS-NotificationCenter"
+embed_rdef "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray" \
+  "$ROOT_DIR/packaging/RenkuShellTray.rdef" \
+  "application/x-vnd.RenkuOS-ShellTray"
 
 # 4. Deskbar menu entries, license, and .catkeys locales
 ln -sf "../../../../apps/RenkuControlCenter" "$STAGE_DIR/data/deskbar/menu/Applications/Control Center"
