@@ -76,15 +76,19 @@ jobs:
             src/shortcuts.rs \
             src/status.rs \
             src/today.rs \
+            tests/post_install.rs \
             sdk/renku-shell-sdk/src/lib.rs; do
             grep -q '^#!\[forbid(unsafe_code)\]' "$f" || { echo "Missing forbid(unsafe_code): $f"; exit 1; }
           done
           bash -n scripts/build-hpkg.sh
+          sh -n packaging/post-install/renku_shell_post_install.sh
+          test -x packaging/post-install/renku_shell_post_install.sh
           python3 scripts/embed-rdef.py --self-test
           for sh in sdk/examples/*.sh; do
             sh -n "$sh"
           done
           test -f packaging/PackageInfo.in
+          grep -q 'boot/post-install/renku_shell_post_install.sh' packaging/PackageInfo.in
           test -f packaging/RenkuControlCenter.rdef
           test -f packaging/RenkuNotificationCenter.rdef
           test -f packaging/RenkuShellTray.rdef

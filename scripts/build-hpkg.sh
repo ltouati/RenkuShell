@@ -8,6 +8,7 @@
 # RenkuOS x86_64 .hpkg archive.
 
 set -euo pipefail
+umask 022
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="${VERSION:-0.1.0}"
@@ -69,6 +70,8 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 mkdir -p "$STAGE_DIR/apps"
 mkdir -p "$STAGE_DIR/bin"
 mkdir -p "$STAGE_DIR/add-ons/RenkuShell"
+mkdir -p "$STAGE_DIR/boot/post-install"
+mkdir -p "$STAGE_DIR/boot/first-login"
 mkdir -p "$STAGE_DIR/data/deskbar/menu/Applications"
 mkdir -p "$STAGE_DIR/data/licenses"
 mkdir -p "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Shell"
@@ -160,9 +163,14 @@ embed_rdef "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray" \
   "$ROOT_DIR/packaging/RenkuShellTray.rdef" \
   "application/x-vnd.RenkuOS-ShellTray"
 
-# 4. Deskbar menu entries, license, and .catkeys locales
+# 4. Deskbar menu entries, post-install / first-login hooks, license, and .catkeys locales
 ln -sf "../../../../apps/RenkuControlCenter" "$STAGE_DIR/data/deskbar/menu/Applications/Control Center"
 ln -sf "../../../../apps/RenkuNotificationCenter" "$STAGE_DIR/data/deskbar/menu/Applications/Notification Center"
+cp "$ROOT_DIR/packaging/post-install/renku_shell_post_install.sh" \
+  "$STAGE_DIR/boot/post-install/renku_shell_post_install.sh"
+chmod 0755 "$STAGE_DIR/boot/post-install/renku_shell_post_install.sh"
+ln -sf "../post-install/renku_shell_post_install.sh" \
+  "$STAGE_DIR/boot/first-login/renku_shell_tray.sh"
 cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/data/licenses/MIT"
 cp "$ROOT_DIR"/data/locale/catalogs/*.catkeys \
   "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Shell/"
@@ -174,5 +182,15 @@ HPKG_PATH="$OUT_DIR/renku_shell-${VERSION}-1-x86_64.hpkg"
 rm -f "$HPKG_PATH"
 "$PACKAGE_TOOL" create -C "$STAGE_DIR" "$HPKG_PATH"
 
+if ! "$PACKAGE_TOOL" list -i "$HPKG_PATH" | grep -Fq "post-install script: boot/post-install/renku_shell_post_install.sh"; then
+  echo "Error: $HPKG_PATH is missing post-install script metadata!" >&2
+  exit 1
+fi
+PKG_LIST="$("$PACKAGE_TOOL" list "$HPKG_PATH")"
+if ! grep -Fq "renku_shell_post_install.sh" <<<"$PKG_LIST" || ! grep -Fq "renku_shell_tray.sh" <<<"$PKG_LIST"; then
+  echo "Error: $HPKG_PATH is missing staged post-install/first-login hook files!" >&2
+  exit 1
+fi
+
 echo "[OK] Built package: $HPKG_PATH"
-"$PACKAGE_TOOL" list "$HPKG_PATH"
+printf '%s\n' "$PKG_LIST"

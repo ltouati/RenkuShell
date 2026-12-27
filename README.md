@@ -6,11 +6,11 @@
 
 ## Quick Start
 
-1. **Install the package** on RenkuOS:
+1. **Install the package** on RenkuOS (the package post-install hook automatically adds the Deskbar tray icons and persists them across reboots):
    ```bash
    cp renku_shell-0.2.0-1-x86_64.hpkg /boot/system/packages/
    ```
-2. **Add the tray icon to Deskbar** (persists across reboots):
+2. **Optional — re-add the tray icon manually** if you previously removed it from Deskbar:
    ```bash
    renku-shell --install-tray
    ```

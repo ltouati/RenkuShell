@@ -20,6 +20,9 @@ provides {
 requires {
 	haiku
 }
+post-install-scripts {
+	boot/post-install/renku_shell_post_install.sh
+}
 urls {
 	"https://github.com/ltouati/RenkuShell"
 }
