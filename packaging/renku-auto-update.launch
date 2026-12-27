@@ -1,0 +1,12 @@
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
+# RenkuOS user-session launch_daemon service for automatic desktop updates.
+# Install with: renku-auto-update --install-daemon [interval_seconds]
+# Or copy manually to /boot/home/config/settings/launch/renku-auto-update.
+
+service x-vnd.RenkuOS-AutoUpdate {
+	launch /boot/system/bin/renku-auto-update --daemon 1800 --quiet
+	on initial_volumes_mounted
+	no_safemode
+	legacy
+}

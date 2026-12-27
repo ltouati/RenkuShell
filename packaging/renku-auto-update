@@ -1,0 +1,848 @@
+#!/usr/bin/env bash
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
+#
+# Auto-update RenkuOS desktop .hpkg packages (RenkuDeskbar, RenkuShell,
+# RenkuMissionControl, RenkuSpotLight, RenkuQuickLook) from GitHub Releases,
+# and optionally delegate to `rsl-auto-update` for Virtualization/RSL/Venus.
+#
+# Dependencies: bash, curl, sha256sum, pkgman, grep, sed, awk (all built into RenkuOS).
+
+set -euo pipefail
+umask 077
+
+STATE_DIR="${RENKU_UPDATE_STATE_DIR:-/boot/home/config/settings/renku-auto-update}"
+PKG_DIR="${RENKU_PKG_DIR:-/boot/system/packages}"
+USER_PKG_DIR="${RENKU_USER_PKG_DIR:-/boot/home/config/packages}"
+LAUNCH_DIR="${RENKU_LAUNCH_DIR:-/boot/home/config/settings/launch}"
+DESKBAR_BIN="${RENKU_DESKBAR_BIN:-/boot/system/apps/RenkuDeskbar}"
+SHELL_BIN="${RENKU_SHELL_BIN:-/boot/system/bin/renku-shell}"
+RSL_UPDATER_BIN="${RENKU_RSL_UPDATER_BIN:-}"
+RESTART_WAIT_SECS="${RENKU_RESTART_WAIT_SECS:-2}"
+LOG_FILE="${STATE_DIR}/auto-update.log"
+LOCK_DIR="${STATE_DIR}/auto-update.lock"
+
+MAX_HPKG_BYTES=268435456  # 256 MiB
+MAX_SHA_BYTES=65536       # 64 KiB
+MIN_DAEMON_SECS=60
+MAX_DAEMON_SECS=2592000   # 30 days
+LOCK_ORPHAN_AGE_SECS=60
+
+# Single source of truth for desktop components:
+#   id|owner/repo|pkg_prefix|display_name|restart_group
+COMPONENT_SPECS=(
+    "deskbar|${RENKU_DESKBAR_REPO:-ltouati/RenkuDeskbar}|renku_deskbar|RenkuDeskbar|deskbar"
+    "shell|${RENKU_SHELL_REPO:-ltouati/RenkuShell}|renku_shell|RenkuShell|shell"
+    "mission-control|${RENKU_MISSION_CONTROL_REPO:-ltouati/RenkuMissionControl}|renku_mission_control|RenkuMissionControl|mission-control"
+    "spotlight|${RENKU_SPOTLIGHT_REPO:-ltouati/RenkuSpotLight}|renku_spotlight|RenkuSpotLight|spotlight"
+    "quicklook|${RENKU_QUICKLOOK_REPO:-ltouati/RenkuQuickLook}|renku_quicklook|RenkuQuickLook|quicklook"
+)
+
+CHECK_ONLY=0
+FORCE=0
+NO_RESTART=0
+WITH_RSL=0
+INSTALLED_ONLY=0
+INSTALL_MISSING_EXPLICIT=0
+ONLY_CSV=""
+DAEMON_INTERVAL=0
+QUIET=0
+ACTION="run"
+INSTALL_DAEMON_INTERVAL=1800
+
+usage() {
+    cat <<'EOF'
+Usage: renku-auto-update [options]
+
+Checks GitHub Releases for all RenkuOS desktop packages (RenkuDeskbar,
+RenkuShell, RenkuMissionControl, RenkuSpotLight, RenkuQuickLook), verifies
+SHA-256 checksums, installs updates atomically via `pkgman install -R -y`,
+and cleanly restarts RenkuDeskbar + re-registers RenkuShellTray when updated.
+
+Options:
+  --check                     Check for updates without downloading or installing
+  --force                     Install latest release even if installed version matches or is newer
+  --installed-only            Only update components already installed (default in --daemon mode)
+  --install-missing           Also install missing components in --daemon mode
+  --only <csv>                Limit to comma-separated components:
+                              deskbar,shell,mission-control,spotlight,quicklook
+  --with-rsl, --all           Also invoke rsl-auto-update (Virtualization Kit, RSL, Venus)
+  --no-restart                Do not restart RenkuDeskbar or re-register RenkuShellTray
+  --daemon [seconds]          Run continuously every N seconds (default: 1800, min: 60)
+  --install-daemon [seconds]  Install user launch_daemon auto-update service (default: 1800s)
+  --uninstall-daemon          Remove user launch_daemon auto-update service
+  --quiet                     Suppress stdout logs (still writes to auto-update.log)
+  -h, --help                  Show this help
+EOF
+}
+
+parse_interval() {
+    local val="$1" flag="$2"
+    if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+        echo "Error: ${flag} interval must be a base-10 integer between ${MIN_DAEMON_SECS} and ${MAX_DAEMON_SECS} (got '${val}')" >&2
+        exit 2
+    fi
+    local n=$((10#$val))
+    if (( n < MIN_DAEMON_SECS || n > MAX_DAEMON_SECS )); then
+        echo "Error: ${flag} interval must be between ${MIN_DAEMON_SECS} and ${MAX_DAEMON_SECS} seconds (got '${val}')" >&2
+        exit 2
+    fi
+    printf '%s\n' "$n"
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --check) CHECK_ONLY=1 ;;
+        --force) FORCE=1 ;;
+        --installed-only) INSTALLED_ONLY=1 ;;
+        --install-missing) INSTALL_MISSING_EXPLICIT=1 ;;
+        --no-restart) NO_RESTART=1 ;;
+        --with-rsl|--all) WITH_RSL=1 ;;
+        --only)
+            shift
+            ONLY_CSV="${1:?--only requires a comma-separated component list}"
+            ;;
+        --daemon)
+            if [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]]; then
+                shift
+                DAEMON_INTERVAL="$(parse_interval "$1" "--daemon")"
+            else
+                DAEMON_INTERVAL=1800
+            fi
+            ;;
+        --install-daemon)
+            ACTION="install-daemon"
+            if [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]]; then
+                shift
+                INSTALL_DAEMON_INTERVAL="$(parse_interval "$1" "--install-daemon")"
+            else
+                INSTALL_DAEMON_INTERVAL=1800
+            fi
+            ;;
+        --uninstall-daemon)
+            ACTION="uninstall-daemon"
+            ;;
+        --quiet) QUIET=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+# In background daemon mode, respect user uninstalls unless --install-missing was explicitly passed.
+if (( DAEMON_INTERVAL > 0 )) && [[ "$INSTALL_MISSING_EXPLICIT" -eq 0 ]]; then
+    INSTALLED_ONLY=1
+fi
+
+LOCK_HELD=0
+RECLAIM_LOCK_HELD=0
+CURRENT_TMP=""
+TEMP_FILES=()
+
+cleanup_all() {
+    local f
+    if [[ -n "$CURRENT_TMP" ]]; then
+        rm -rf -- "$CURRENT_TMP" 2>/dev/null || true
+        CURRENT_TMP=""
+    fi
+    for f in ${TEMP_FILES[@]+"${TEMP_FILES[@]}"}; do
+        rm -f -- "$f" 2>/dev/null || true
+    done
+    TEMP_FILES=()
+    if [[ "$RECLAIM_LOCK_HELD" -eq 1 ]]; then
+        rm -rf -- "${LOCK_DIR}.reclaim" 2>/dev/null || true
+        RECLAIM_LOCK_HELD=0
+    fi
+    if [[ "$LOCK_HELD" -eq 1 ]]; then
+        rm -rf -- "$LOCK_DIR" 2>/dev/null || true
+        LOCK_HELD=0
+    fi
+}
+
+trap cleanup_all EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+refuse_symlink() {
+    local p="$1"
+    if [[ -L "$p" ]]; then
+        echo "Error: refusing to operate on symlink '${p}'" >&2
+        return 1
+    fi
+    return 0
+}
+
+install_daemon_service() {
+    refuse_symlink "$LAUNCH_DIR"
+    mkdir -p -- "$LAUNCH_DIR"
+    local launch_file="${LAUNCH_DIR}/renku-auto-update"
+    refuse_symlink "$launch_file"
+
+    local extra_args=""
+    if [[ "$WITH_RSL" -eq 1 ]]; then
+        extra_args="${extra_args} --with-rsl"
+    fi
+    if [[ "$INSTALL_MISSING_EXPLICIT" -eq 1 ]]; then
+        extra_args="${extra_args} --install-missing"
+    fi
+
+    local tmp
+    tmp="$(mktemp "${LAUNCH_DIR}/.renku-auto-update.XXXXXX")"
+    TEMP_FILES+=("$tmp")
+    cat >"$tmp" <<EOF
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
+# RenkuOS user-session launch_daemon service for automatic desktop updates.
+# Remove with: renku-auto-update --uninstall-daemon
+
+service x-vnd.RenkuOS-AutoUpdate {
+	launch /boot/system/bin/renku-auto-update --daemon ${INSTALL_DAEMON_INTERVAL} --quiet${extra_args}
+	on initial_volumes_mounted
+	no_safemode
+	legacy
+}
+EOF
+    chmod 0644 "$tmp"
+    mv -f -- "$tmp" "$launch_file"
+    echo "Installed launch_daemon service at ${launch_file} (interval=${INSTALL_DAEMON_INTERVAL}s; takes effect on next login/reboot)"
+}
+
+uninstall_daemon_service() {
+    local launch_file="${LAUNCH_DIR}/renku-auto-update"
+    if [[ -L "$launch_file" ]]; then
+        echo "Error: refusing to remove symlink '${launch_file}'" >&2
+        exit 1
+    fi
+    if [[ -f "$launch_file" ]]; then
+        rm -f -- "$launch_file"
+        echo "Removed launch_daemon service ${launch_file} (takes effect on next login/reboot)"
+    else
+        echo "No launch_daemon service found at ${launch_file}"
+    fi
+}
+
+case "$ACTION" in
+    install-daemon)
+        install_daemon_service
+        exit 0
+        ;;
+    uninstall-daemon)
+        uninstall_daemon_service
+        exit 0
+        ;;
+esac
+
+# Validate required tools up front.
+require_cmd() {
+    local cmd="$1"
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "Error: required command '${cmd}' not found in PATH" >&2
+        exit 1
+    fi
+}
+require_cmd curl
+require_cmd sha256sum
+require_cmd awk
+require_cmd sed
+if [[ "$CHECK_ONLY" -eq 0 ]]; then
+    require_cmd pkgman
+fi
+
+# Validate --only component selection up front.
+SELECTED_IDS=()
+if [[ -n "$ONLY_CSV" ]]; then
+    IFS=',' read -r -a _req_ids <<< "$ONLY_CSV"
+    for req in "${_req_ids[@]}"; do
+        matched=0
+        for spec in "${COMPONENT_SPECS[@]}"; do
+            cid="${spec%%|*}"
+            if [[ "$cid" == "$req" ]]; then
+                SELECTED_IDS+=("$cid")
+                matched=1
+                break
+            fi
+        done
+        if [[ "$matched" -eq 0 ]]; then
+            echo "Error: unknown component '${req}' (valid: deskbar,shell,mission-control,spotlight,quicklook)" >&2
+            exit 2
+        fi
+    done
+else
+    for spec in "${COMPONENT_SPECS[@]}"; do
+        SELECTED_IDS+=("${spec%%|*}")
+    done
+fi
+
+refuse_symlink "$STATE_DIR"
+mkdir -p -- "$STATE_DIR"
+chmod 0700 "$STATE_DIR" 2>/dev/null || true
+refuse_symlink "$LOG_FILE"
+
+log() {
+    local ts msg
+    ts="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo 'now')"
+    msg="[$ts] $*"
+    if [[ "$QUIET" -eq 0 ]]; then
+        printf '%s\n' "$msg"
+    fi
+    if [[ ! -L "$LOG_FILE" ]]; then
+        printf '%s\n' "$msg" >> "$LOG_FILE" 2>/dev/null || true
+    fi
+}
+
+trim_log() {
+    if [[ -f "$LOG_FILE" && ! -L "$LOG_FILE" ]]; then
+        local sz
+        sz="$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)"
+        if [[ "$sz" =~ ^[0-9]+$ ]] && (( 10#$sz > 262144 )); then
+            local tmp
+            tmp="$(mktemp "${STATE_DIR}/.auto-update-log.XXXXXX")"
+            TEMP_FILES+=("$tmp")
+            if tail -n 200 "$LOG_FILE" > "$tmp" 2>/dev/null; then
+                mv -f -- "$tmp" "$LOG_FILE" || rm -f -- "$tmp"
+            else
+                rm -f -- "$tmp"
+            fi
+        fi
+    fi
+}
+
+notify_user() {
+    local msg="$1"
+    # Haiku's `notify` (src/bin/notify.cpp) parses any `--*` arg as an option and does not support `--`.
+    [[ "$msg" == --* ]] && msg=" ${msg}"
+    if command -v notify >/dev/null 2>&1; then
+        notify --type information --group "RenkuOS" --title "Renku Auto-Update" "$msg" >/dev/null 2>&1 || true
+    fi
+}
+
+# Verify whether a PID still belongs to a live `renku-auto-update` process (guards against
+# reboot PID reuse where Haiku deterministically reassigns low team IDs).
+is_updater_pid_alive() {
+    local pid="$1"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    local pid_num=$((10#$pid))
+    (( pid_num > 0 )) || return 1
+    kill -0 "$pid_num" 2>/dev/null || return 1
+    if command -v ps >/dev/null 2>&1; then
+        local ps_out
+        if ps_out="$(ps 2>/dev/null)" && [[ -n "$ps_out" ]]; then
+            # Match ONLY the actual PID/Team-Id column (`$(NF-3)` on Haiku `ps`, `$1` on POSIX `ps`),
+            # never `#Threads`/`Gid`/`Uid`, and require word-bounded shell/updater command names.
+            if awk -v p="$pid_num" '
+                NR == 1 {
+                    is_haiku = ($0 ~ /#Threads/ || (NF >= 4 && $(NF-3) == "Id"))
+                    next
+                }
+                {
+                    if (is_haiku && NF < 4) next
+                    pid_col = is_haiku ? $(NF-3) : $1
+                    if (pid_col == p) {
+                        found = 1
+                        if ($0 ~ /(^|[\/[:space:]])(renku-auto-update|bash|sh)([[:space:]]|$)/) {
+                            matched = 1
+                        }
+                        exit
+                    }
+                }
+                END { exit (found && !matched) ? 0 : 1 }
+            ' <<<"$ps_out"; then
+                # PID exists in ps output as a completely unrelated process (e.g. app_server after reboot).
+                return 1
+            fi
+        fi
+    fi
+    return 0
+}
+
+is_dir_older_than_secs() {
+    local dir="$1" secs="$2"
+    local now mtime
+    now="$(date +%s 2>/dev/null || echo 0)"
+    mtime="$(stat -c %Y "$dir" 2>/dev/null || stat -f %m "$dir" 2>/dev/null || echo "$now")"
+    [[ "$now" =~ ^[0-9]+$ && "$mtime" =~ ^[0-9]+$ ]] || return 1
+    (( 10#$now - 10#$mtime >= secs ))
+}
+
+write_lock_pid() {
+    local pid_tmp
+    pid_tmp="$(mktemp "${LOCK_DIR}/.pid.XXXXXX")"
+    printf '%s\n' "$$" > "$pid_tmp"
+    mv -f -- "$pid_tmp" "${LOCK_DIR}/pid"
+}
+
+acquire_lock() {
+    refuse_symlink "$LOCK_DIR" || return 1
+    if mkdir -- "$LOCK_DIR" 2>/dev/null; then
+        LOCK_HELD=1
+        write_lock_pid
+        return 0
+    fi
+
+    # Serialize stale-lock reclamation with a secondary atomic lock so two contenders
+    # cannot clobber a freshly acquired lock.
+    local reclaim_dir="${LOCK_DIR}.reclaim"
+    if ! mkdir -- "$reclaim_dir" 2>/dev/null; then
+        if is_dir_older_than_secs "$reclaim_dir" "$LOCK_ORPHAN_AGE_SECS"; then
+            rm -rf -- "$reclaim_dir" 2>/dev/null || true
+            mkdir -- "$reclaim_dir" 2>/dev/null || return 1
+        else
+            return 1
+        fi
+    fi
+    RECLAIM_LOCK_HELD=1
+
+    local stale=0
+    if [[ -f "${LOCK_DIR}/pid" && ! -L "${LOCK_DIR}/pid" ]]; then
+        local old_pid
+        old_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+        if ! is_updater_pid_alive "$old_pid"; then
+            stale=1
+        fi
+    elif [[ -d "$LOCK_DIR" ]] && is_dir_older_than_secs "$LOCK_DIR" "$LOCK_ORPHAN_AGE_SECS"; then
+        # Lock directory has no pid file and exceeded orphan grace window (crashed before pid write).
+        stale=1
+    fi
+
+    local acquired=1
+    if [[ "$stale" -eq 1 ]]; then
+        rm -rf -- "$LOCK_DIR"
+        if mkdir -- "$LOCK_DIR" 2>/dev/null; then
+            LOCK_HELD=1
+            write_lock_pid
+            acquired=0
+        fi
+    fi
+
+    rm -rf -- "$reclaim_dir" 2>/dev/null || true
+    RECLAIM_LOCK_HELD=0
+    return "$acquired"
+}
+
+release_lock() {
+    if [[ "$LOCK_HELD" -eq 1 ]]; then
+        rm -rf -- "$LOCK_DIR" 2>/dev/null || true
+        LOCK_HELD=0
+    fi
+}
+
+# Metadata-only HTTPS fetch (follows GitHub /releases/latest redirect).
+# Never places GITHUB_TOKEN in CLI argv; passes via stdin config (-K -) only if valid.
+curl_meta() {
+    local url="$1"
+    shift
+    local args=(
+        -fsSL
+        --proto '=https'
+        --tlsv1.2
+        --proto-redir '=https'
+        --max-redirs 5
+        --connect-timeout 15
+        --max-time 60
+        --max-filesize "$MAX_SHA_BYTES"
+        -H "User-Agent: renku-auto-update/1.0"
+    )
+    if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+        if [[ ! "$GITHUB_TOKEN" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+            log "ERROR: GITHUB_TOKEN contains disallowed characters; refusing to send header."
+            return 1
+        fi
+        printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN" \
+            | curl "${args[@]}" "$@" -K - -- "$url"
+    else
+        curl "${args[@]}" "$@" -- "$url"
+    fi
+}
+
+# Public release asset download: NEVER sends Authorization headers (avoids leaking tokens
+# to cross-origin CDN/object-storage redirects or breaking signed URLs).
+curl_asset() {
+    local max_bytes="$1"
+    local out_path="$2"
+    local url="$3"
+    curl \
+        -fsSL \
+        --proto '=https' \
+        --tlsv1.2 \
+        --proto-redir '=https' \
+        --max-redirs 5 \
+        --connect-timeout 15 \
+        --max-time 600 \
+        --max-filesize "$max_bytes" \
+        -H "User-Agent: renku-auto-update/1.0" \
+        -o "$out_path" \
+        -- "$url"
+}
+
+validate_repo_slug() {
+    local repo="$1"
+    if [[ ! "$repo" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+        return 1
+    fi
+    local name="${repo#*/}"
+    [[ "$name" != "." && "$name" != ".." && "$name" != *".."* ]]
+}
+
+fetch_latest_tag() {
+    local repo="$1"
+    if ! validate_repo_slug "$repo"; then
+        log "ERROR: invalid repository slug '${repo}'"
+        return 1
+    fi
+    local final_url tag
+    final_url="$(curl_meta "https://github.com/${repo}/releases/latest" \
+        -I -o /dev/null -w '%{url_effective}')" || return 1
+    tag="${final_url##*/}"
+    if [[ ! "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        log "ERROR: invalid release tag '${tag}' from ${repo} (url=${final_url})"
+        return 1
+    fi
+    local expected_url="https://github.com/${repo}/releases/tag/${tag}"
+    if [[ "${final_url,,}" != "${expected_url,,}" ]]; then
+        log "ERROR: unexpected redirect target '${final_url}' for ${repo}"
+        return 1
+    fi
+    printf '%s\n' "$tag"
+}
+
+# Numeric semver comparison for X.Y.Z: prints -1 (a < b), 0 (a == b), or 1 (a > b).
+semver_compare() {
+    local a="$1" b="$2"
+    local a1 a2 a3 b1 b2 b3
+    IFS='.' read -r a1 a2 a3 <<< "$a"
+    IFS='.' read -r b1 b2 b3 <<< "$b"
+    a1=$((10#${a1:-0})); a2=$((10#${a2:-0})); a3=$((10#${a3:-0}))
+    b1=$((10#${b1:-0})); b2=$((10#${b2:-0})); b3=$((10#${b3:-0}))
+    if (( a1 != b1 )); then
+        (( a1 < b1 )) && echo -1 || echo 1
+    elif (( a2 != b2 )); then
+        (( a2 < b2 )) && echo -1 || echo 1
+    elif (( a3 != b3 )); then
+        (( a3 < b3 )) && echo -1 || echo 1
+    else
+        echo 0
+    fi
+}
+
+# Returns the highest installed X.Y.Z version for a package prefix across system and user
+# package directories, or empty if absent.
+installed_pkg_version() {
+    local prefix="$1"
+    local best="" dir f ver cmp
+    for dir in "$PKG_DIR" "$USER_PKG_DIR"; do
+        [[ -n "$dir" && -d "$dir" ]] || continue
+        for f in "${dir}/${prefix}"-[0-9]*-x86_64.hpkg; do
+            [[ -e "$f" ]] || continue
+            ver="$(basename -- "$f" | sed -n "s/^${prefix}-\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)-.*$/\1/p")"
+            [[ -n "$ver" ]] || continue
+            if [[ -z "$best" ]]; then
+                best="$ver"
+            else
+                cmp="$(semver_compare "$ver" "$best")"
+                if [[ "$cmp" == "1" ]]; then
+                    best="$ver"
+                fi
+            fi
+        done
+    done
+    printf '%s\n' "$best"
+}
+
+verify_sha256_file() {
+    local sums_file="$1"
+    local hpkg_name="$2"
+    local work_dir="$3"
+    local expected
+    # Portable exact string filename match via ENVIRON (immune to regex-dot and -v backslash escaping; strips CRLF).
+    expected="$(TARGET="$hpkg_name" awk '
+        length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ {
+            hash = tolower($1)
+            line = $0
+            sub(/\r$/, "", line)
+            sub(/^[0-9a-fA-F]+[[:space:]]+/, "", line)
+            sub(/^(\*|\.\/)/, "", line)
+            if (line == ENVIRON["TARGET"]) {
+                print hash
+                exit 0
+            }
+        }
+    ' "$sums_file")"
+    if [[ -z "$expected" ]]; then
+        log "ERROR: checksum entry for '${hpkg_name}' missing in $(basename -- "$sums_file")"
+        return 1
+    fi
+    local actual
+    actual="$(sha256sum -- "${work_dir}/${hpkg_name}" | awk '{print tolower($1)}')"
+    if [[ "$expected" != "$actual" ]]; then
+        log "ERROR: SHA-256 mismatch for '${hpkg_name}' (expected=${expected}, actual=${actual})"
+        return 1
+    fi
+    return 0
+}
+
+is_selected() {
+    local cid="$1" s
+    for s in "${SELECTED_IDS[@]}"; do
+        [[ "$s" == "$cid" ]] && return 0
+    done
+    return 1
+}
+
+is_renku_deskbar_running() {
+    ps 2>/dev/null | awk '
+        NR > 1 && ($1 ~ /(^|\/)RenkuDeskbar$/ || $1 ~ /(^|\/)renku-deskbar$/) {
+            found = 1
+            exit
+        }
+        END { exit !found }
+    '
+}
+
+quit_app_if_running() {
+    local sig="$1"
+    if command -v hey >/dev/null 2>&1; then
+        hey "$sig" quit >/dev/null 2>&1 || true
+    fi
+}
+
+restart_updated_services() {
+    local deskbar_updated="$1"
+    local shell_updated="$2"
+    local mc_updated="$3"
+    local spotlight_updated="$4"
+    local quicklook_updated="$5"
+
+    if [[ "$NO_RESTART" -eq 1 ]]; then
+        log "Skipping service restart (--no-restart)."
+        return 0
+    fi
+
+    if [[ "$shell_updated" -eq 1 ]]; then
+        quit_app_if_running "application/x-vnd.RenkuOS-ControlCenter"
+        quit_app_if_running "application/x-vnd.RenkuOS-NotificationCenter"
+    fi
+    if [[ "$mc_updated" -eq 1 ]]; then
+        quit_app_if_running "application/x-vnd.RenkuOS-MissionControl"
+    fi
+    if [[ "$spotlight_updated" -eq 1 ]]; then
+        quit_app_if_running "application/x-vnd.RenkuOS-Spotlight"
+    fi
+    if [[ "$quicklook_updated" -eq 1 ]]; then
+        quit_app_if_running "application/x-vnd.RenkuOS-QuickLook"
+    fi
+
+    local wait_secs=0
+    if [[ "$RESTART_WAIT_SECS" =~ ^[0-9]+$ ]]; then
+        wait_secs=$((10#$RESTART_WAIT_SECS))
+    fi
+
+    if [[ "$deskbar_updated" -eq 1 || "$shell_updated" -eq 1 ]]; then
+        if is_renku_deskbar_running && [[ -f "$DESKBAR_BIN" && -x "$DESKBAR_BIN" ]]; then
+            log "Restarting RenkuDeskbar..."
+            if command -v nohup >/dev/null 2>&1; then
+                nohup "$DESKBAR_BIN" --replace </dev/null >/dev/null 2>&1 &
+            else
+                "$DESKBAR_BIN" --replace </dev/null >/dev/null 2>&1 &
+            fi
+            if (( wait_secs > 0 )); then
+                sleep "$wait_secs"
+            fi
+        fi
+        if [[ -f "$SHELL_BIN" && -x "$SHELL_BIN" ]]; then
+            local attempt installed_ok=0
+            for attempt in 1 2 3; do
+                if "$SHELL_BIN" --install-tray >/dev/null 2>&1; then
+                    log "Re-registered RenkuShellTray in Deskbar."
+                    installed_ok=1
+                    break
+                fi
+                if (( wait_secs > 0 )); then
+                    sleep 1
+                else
+                    break
+                fi
+            done
+            if [[ "$installed_ok" -eq 0 ]]; then
+                log "WARN: failed to re-register RenkuShellTray in Deskbar after retries."
+            fi
+        fi
+    fi
+}
+
+find_rsl_updater() {
+    if [[ -n "$RSL_UPDATER_BIN" && -f "$RSL_UPDATER_BIN" && -x "$RSL_UPDATER_BIN" ]]; then
+        printf '%s\n' "$RSL_UPDATER_BIN"
+        return 0
+    fi
+    local cand
+    for cand in \
+        "$(command -v rsl-auto-update 2>/dev/null || true)" \
+        /boot/system/bin/rsl-auto-update \
+        /boot/home/config/non-packaged/bin/rsl-auto-update; do
+        if [[ -n "$cand" && -f "$cand" && -x "$cand" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+run_rsl_updater() {
+    local rsl_bin
+    if ! rsl_bin="$(find_rsl_updater)"; then
+        log "WARN: --with-rsl requested, but rsl-auto-update was not found."
+        return 0
+    fi
+    local args=()
+    [[ "$CHECK_ONLY" -eq 1 ]] && args+=(--check)
+    [[ "$FORCE" -eq 1 ]] && args+=(--force)
+    [[ "$QUIET" -eq 1 ]] && args+=(--quiet)
+    log "Delegating Virtualization/RSL/Venus updates to ${rsl_bin}..."
+    "$rsl_bin" ${args[@]+"${args[@]}"}
+}
+
+run_once() {
+    if ! acquire_lock; then
+        log "Another renku-auto-update instance is already running; skipping."
+        return 0
+    fi
+    trim_log
+
+    local rc=0
+    local tmp
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/renku-update.XXXXXX")"
+    chmod 0700 "$tmp"
+    CURRENT_TMP="$tmp"
+
+    local staged_hpkgs=()
+    local staged_ids=()
+    local staged_tags=()
+    local staged_labels=()
+    local deskbar_updated=0
+    local shell_updated=0
+    local mc_updated=0
+    local spotlight_updated=0
+    local quicklook_updated=0
+
+    local spec cid repo prefix display group
+    for spec in "${COMPONENT_SPECS[@]}"; do
+        IFS='|' read -r cid repo prefix display group <<< "$spec"
+        is_selected "$cid" || continue
+
+        local installed_ver
+        installed_ver="$(installed_pkg_version "$prefix")"
+        if [[ "$INSTALLED_ONLY" -eq 1 && -z "$installed_ver" && "$FORCE" -eq 0 ]]; then
+            log "${display} (${prefix}) is not installed; skipping (--installed-only)."
+            continue
+        fi
+
+        local latest_tag
+        if ! latest_tag="$(fetch_latest_tag "$repo")"; then
+            log "WARN: could not fetch latest ${display} release from ${repo}"
+            rc=1
+            continue
+        fi
+        local ver="${latest_tag#v}"
+
+        if [[ "$FORCE" -eq 0 && -n "$installed_ver" ]]; then
+            local cmp
+            cmp="$(semver_compare "$installed_ver" "$ver")"
+            if [[ "$cmp" == "0" ]]; then
+                log "${display} (${prefix}) is up to date (${latest_tag})."
+                continue
+            elif [[ "$cmp" == "1" ]]; then
+                log "${display} (${prefix}) installed=${installed_ver} is ahead of release ${latest_tag}; skipping (use --force to override)."
+                continue
+            fi
+        fi
+
+        log "${display} (${prefix}) update available: installed=${installed_ver:-none} -> latest=${latest_tag}"
+        if [[ "$CHECK_ONLY" -eq 1 ]]; then
+            continue
+        fi
+
+        local hpkg="${prefix}-${ver}-1-x86_64.hpkg"
+        local base_url="https://github.com/${repo}/releases/download/${latest_tag}"
+        log "Downloading ${hpkg}..."
+        if ! curl_asset "$MAX_HPKG_BYTES" "${tmp}/${hpkg}" "${base_url}/${hpkg}"; then
+            log "ERROR: failed to download ${hpkg} from ${repo}@${latest_tag}"
+            rc=1
+            continue
+        fi
+        if ! curl_asset "$MAX_SHA_BYTES" "${tmp}/${hpkg}.sha256" "${base_url}/${hpkg}.sha256"; then
+            log "ERROR: failed to download ${hpkg}.sha256 from ${repo}@${latest_tag}"
+            rm -f -- "${tmp}/${hpkg}"
+            rc=1
+            continue
+        fi
+        if ! verify_sha256_file "${tmp}/${hpkg}.sha256" "$hpkg" "$tmp"; then
+            rm -f -- "${tmp}/${hpkg}" "${tmp}/${hpkg}.sha256"
+            rc=1
+            continue
+        fi
+
+        staged_hpkgs+=("${tmp}/${hpkg}")
+        staged_ids+=("$cid")
+        staged_tags+=("$latest_tag")
+        staged_labels+=("${prefix} ${latest_tag}")
+        case "$group" in
+            deskbar) deskbar_updated=1 ;;
+            shell) shell_updated=1 ;;
+            mission-control) mc_updated=1 ;;
+            spotlight) spotlight_updated=1 ;;
+            quicklook) quicklook_updated=1 ;;
+        esac
+    done
+
+    if [[ "$CHECK_ONLY" -eq 0 && ${#staged_hpkgs[@]} -gt 0 ]]; then
+        log "Installing ${#staged_hpkgs[@]} verified package(s) atomically via pkgman install -R -y..."
+        if pkgman install -R -y -- "${staged_hpkgs[@]}"; then
+            local i state_file state_tmp
+            for (( i = 0; i < ${#staged_ids[@]}; i++ )); do
+                state_file="${STATE_DIR}/auto-update-${staged_ids[$i]}.tag"
+                if [[ -L "$state_file" ]]; then
+                    log "WARN: refusing to overwrite symlink state file ${state_file}"
+                    continue
+                fi
+                state_tmp="$(mktemp "${STATE_DIR}/.tag.XXXXXX")"
+                TEMP_FILES+=("$state_tmp")
+                printf '%s\n' "${staged_tags[$i]}" > "$state_tmp"
+                mv -f -- "$state_tmp" "$state_file"
+            done
+
+            local summary
+            summary="$(IFS=', '; echo "${staged_labels[*]}")"
+            log "Updated: ${summary}"
+            restart_updated_services "$deskbar_updated" "$shell_updated" "$mc_updated" "$spotlight_updated" "$quicklook_updated"
+            notify_user "Updated: ${summary}"
+        else
+            log "ERROR: pkgman install failed; leaving state tags unchanged."
+            rc=1
+        fi
+    fi
+
+    rm -rf -- "$tmp"
+    CURRENT_TMP=""
+    TEMP_FILES=()
+
+    if [[ "$WITH_RSL" -eq 1 ]]; then
+        run_rsl_updater || rc=1
+    fi
+
+    release_lock
+    return "$rc"
+}
+
+if (( DAEMON_INTERVAL > 0 )); then
+    log "Starting renku-auto-update daemon (interval=${DAEMON_INTERVAL}s, installed_only=${INSTALLED_ONLY})"
+    # Interruptible sleep so SIGTERM/SIGINT shuts down promptly without waiting out the interval.
+    sleep 15 &
+    wait $! || true
+    while true; do
+        run_once || true
+        sleep "$DAEMON_INTERVAL" &
+        wait $! || true
+    done
+else
+    run_once
+fi

@@ -16,6 +16,7 @@ provides {
 	app:RenkuControlCenter = @VERSION@
 	app:RenkuNotificationCenter = @VERSION@
 	cmd:renku_shell = @VERSION@
+	cmd:renku_auto_update = @VERSION@
 }
 requires {
 	haiku

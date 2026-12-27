@@ -204,8 +204,14 @@ def parse_rdef(text: str) -> list[tuple[int, int, str, bytes]]:
         def parse_str_field(field: str, max_len: int) -> bytes:
             m = re.search(rf"\b{field}\s*=\s*{_QUOTED_STR_RE}", body)
             val = _unescape_rdef_string(m.group(1)) if m else ""
-            raw = val.encode("utf-8")[: max_len - 1]
-            return raw.ljust(max_len, b"\x00")
+            # Truncate strictly on UTF-8 codepoint boundaries (SEC-L3 / L-5)
+            out_bytes = bytearray()
+            for ch in val:
+                enc = ch.encode("utf-8")
+                if len(out_bytes) + len(enc) > max_len - 1:
+                    break
+                out_bytes.extend(enc)
+            return bytes(out_bytes).ljust(max_len, b"\x00")
 
         ver_bytes = (
             struct.pack(
@@ -326,20 +332,26 @@ def serialize_resources(items: list[tuple[int, int, str, bytes]]) -> bytes:
 def elf64_resource_offset(elf: bytes) -> int:
     """Computes the exact 8-byte-aligned ELF64 resource offset per Haiku ResourceFile."""
     file_size = len(elf)
-    if file_size < ELF64_HEADER_SIZE or elf[:4] != b"\x7fELF" or elf[4] != 2 or elf[5] != 1:
-        raise ValueError("target binary is not a little-endian ELF64 file")
+    if (
+        file_size < ELF64_HEADER_SIZE
+        or elf[:4] != b"\x7fELF"
+        or elf[4] != 2
+        or elf[5] != 1
+        or elf[6] != 1
+    ):
+        raise ValueError("target binary is not a little-endian EV_CURRENT ELF64 file")
 
     e_phoff, e_shoff = struct.unpack_from("<QQ", elf, 32)
     e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from(
         "<HHHHH", elf, 52
     )
-    if e_ehsize < ELF64_HEADER_SIZE or e_ehsize > file_size:
+    if e_ehsize < ELF64_HEADER_SIZE or e_ehsize > 96 or e_ehsize > file_size:
         raise ValueError(f"invalid ELF64 header size: {e_ehsize}")
     end = e_ehsize
 
     if e_phoff and e_phnum:
-        if e_phentsize < ELF64_PHDR_MIN_SIZE:
-            raise ValueError(f"invalid ELF64 program header entry size: {e_phentsize}")
+        if e_phentsize < ELF64_PHDR_MIN_SIZE or e_phoff < e_ehsize:
+            raise ValueError(f"invalid ELF64 program header table: off={e_phoff} entsz={e_phentsize}")
         ph_end = e_phoff + e_phentsize * e_phnum
         if e_phoff > file_size or ph_end > file_size:
             raise ValueError("ELF64 program header table exceeds file")
@@ -354,8 +366,8 @@ def elf64_resource_offset(elf: bytes) -> int:
                 end = max(end, p_offset + p_filesz)
 
     if e_shoff and e_shnum:
-        if e_shentsize < ELF64_SHDR_MIN_SIZE:
-            raise ValueError(f"invalid ELF64 section header entry size: {e_shentsize}")
+        if e_shentsize < ELF64_SHDR_MIN_SIZE or e_shoff < e_ehsize:
+            raise ValueError(f"invalid ELF64 section header table: off={e_shoff} entsz={e_shentsize}")
         sh_end = e_shoff + e_shentsize * e_shnum
         if e_shoff > file_size or sh_end > file_size:
             raise ValueError("ELF64 section header table exceeds file")
@@ -365,7 +377,7 @@ def elf64_resource_offset(elf: bytes) -> int:
                 "<IIQQQQ", elf, e_shoff + i * e_shentsize
             )
             if sh_type not in (0, 8):
-                if sh_offset > file_size or sh_size > file_size - sh_offset:
+                if sh_offset < e_ehsize or sh_offset > file_size or sh_size > file_size - sh_offset:
                     raise ValueError("ELF64 section exceeds file")
                 end = max(end, sh_offset + sh_size)
 
@@ -495,8 +507,8 @@ def embed_rdef_into_elf64(elf_path: Path, rdef_path: Path) -> None:
     tmp = Path(tmp_str)
     replaced = False
     try:
-        os.fchmod(fd, mode & 0o777)
         with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode & 0o777)
             f.write(combined)
             f.flush()
             os.fsync(f.fileno())
@@ -555,6 +567,7 @@ def _make_minimal_elf(size: int = 64) -> bytearray:
     fake_elf[0:4] = b"\x7fELF"
     fake_elf[4] = 2  # ELFCLASS64
     fake_elf[5] = 1  # ELFDATA2LSB
+    fake_elf[6] = 1  # EV_CURRENT
     struct.pack_into("<H", fake_elf, 52, 64)  # e_ehsize = 64
     return fake_elf
 

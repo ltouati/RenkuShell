@@ -12,8 +12,8 @@ umask 022
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="${VERSION:-0.1.0}"
-if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([~-][A-Za-z0-9.+]+)?$ ]]; then
-  echo "Error: invalid VERSION '$VERSION' (expected semver like 0.1.0)" >&2
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(~[A-Za-z0-9.+]+)?$ ]]; then
+  echo "Error: invalid VERSION '$VERSION' (expected semver like 0.1.0 or 0.1.0~rc1)" >&2
   exit 1
 fi
 HAIKU_BUILD="${HAIKU_BUILD:-$ROOT_DIR/../haiku-nvmm/generated.x86_64}"
@@ -49,7 +49,7 @@ RESATTR_TOOL="${RESATTR_TOOL:-$TOOLS_DIR/resattr/resattr}"
 SETTYPE_TOOL="${SETTYPE_TOOL:-$TOOLS_DIR/settype}"
 
 if [[ -d "$HAIKU_BUILD/objects/linux/lib" ]]; then
-  export LD_LIBRARY_PATH="$HAIKU_BUILD/objects/linux/lib:${LD_LIBRARY_PATH:-}"
+  export LD_LIBRARY_PATH="$HAIKU_BUILD/objects/linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
 for bin in "$CC_BIN" "$NC_BIN" "$CLI_BIN"; do
@@ -58,9 +58,12 @@ for bin in "$CC_BIN" "$NC_BIN" "$CLI_BIN"; do
     echo "  cargo build -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku" >&2
     exit 1
   fi
-  if command -v readelf >/dev/null 2>&1 && readelf -rW "$bin" | grep -q "R_X86_64_TPOFF"; then
-    echo "Error: $bin contains R_X86_64_TPOFF relocations unsupported by Haiku runtime_loader" >&2
-    exit 1
+  if command -v readelf >/dev/null 2>&1; then
+    RELOCS="$(readelf -rW "$bin")"
+    if grep -Fq "R_X86_64_TPOFF" <<<"$RELOCS"; then
+      echo "Error: $bin contains R_X86_64_TPOFF relocations unsupported by Haiku runtime_loader" >&2
+      exit 1
+    fi
   fi
 done
 
@@ -73,6 +76,7 @@ mkdir -p "$STAGE_DIR/add-ons/RenkuShell"
 mkdir -p "$STAGE_DIR/boot/post-install"
 mkdir -p "$STAGE_DIR/boot/first-login"
 mkdir -p "$STAGE_DIR/data/deskbar/menu/Applications"
+mkdir -p "$STAGE_DIR/data/renku-shell"
 mkdir -p "$STAGE_DIR/data/licenses"
 mkdir -p "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Shell"
 mkdir -p "$OUT_DIR"
@@ -84,6 +88,11 @@ cp "$NC_BIN" "$STAGE_DIR/apps/RenkuNotificationCenter"
 chmod 0755 "$STAGE_DIR/apps/RenkuNotificationCenter"
 cp "$CLI_BIN" "$STAGE_DIR/bin/renku-shell"
 chmod 0755 "$STAGE_DIR/bin/renku-shell"
+cp "$ROOT_DIR/packaging/renku-auto-update" "$STAGE_DIR/bin/renku-auto-update"
+chmod 0755 "$STAGE_DIR/bin/renku-auto-update"
+cp "$ROOT_DIR/packaging/renku-auto-update.launch" \
+  "$STAGE_DIR/data/renku-shell/renku-auto-update.launch"
+chmod 0644 "$STAGE_DIR/data/renku-shell/renku-auto-update.launch"
 
 # 2. Cross-compile native Deskbar tray replicant add-on (`RenkuShellTray`)
 INC="$SYSROOT/boot/system/develop/headers"
@@ -107,9 +116,12 @@ fi
   -lbe -lbnetapi -lnetwork -lroot \
   -o "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray"
 chmod 0755 "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray"
-if command -v readelf >/dev/null 2>&1 && readelf -rW "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray" | grep -q "R_X86_64_TPOFF"; then
-  echo "Error: RenkuShellTray contains R_X86_64_TPOFF relocations unsupported by Haiku runtime_loader" >&2
-  exit 1
+if command -v readelf >/dev/null 2>&1; then
+  TRAY_RELOCS="$(readelf -rW "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray")"
+  if grep -Fq "R_X86_64_TPOFF" <<<"$TRAY_RELOCS"; then
+    echo "Error: RenkuShellTray contains R_X86_64_TPOFF relocations unsupported by Haiku runtime_loader" >&2
+    exit 1
+  fi
 fi
 DYNSYM="$("$NM_TOOL" -D "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray")"
 if ! grep -q "RenkuShellTrayView11Instantiate" <<<"$DYNSYM"; then
@@ -186,11 +198,17 @@ if ! "$PACKAGE_TOOL" list -i "$HPKG_PATH" | grep -Fq "post-install script: boot/
   echo "Error: $HPKG_PATH is missing post-install script metadata!" >&2
   exit 1
 fi
-PKG_LIST="$("$PACKAGE_TOOL" list "$HPKG_PATH")"
-if ! grep -Fq "renku_shell_post_install.sh" <<<"$PKG_LIST" || ! grep -Fq "renku_shell_tray.sh" <<<"$PKG_LIST"; then
-  echo "Error: $HPKG_PATH is missing staged post-install/first-login hook files!" >&2
-  exit 1
-fi
+PKG_PATHS="$("$PACKAGE_TOOL" list -p "$HPKG_PATH")"
+for required in \
+  "boot/post-install/renku_shell_post_install.sh" \
+  "boot/first-login/renku_shell_tray.sh" \
+  "bin/renku-auto-update" \
+  "data/renku-shell/renku-auto-update.launch"; do
+  if ! grep -Fxq "$required" <<<"$PKG_PATHS"; then
+    echo "Error: $HPKG_PATH is missing required entry '$required'!" >&2
+    exit 1
+  fi
+done
 
 echo "[OK] Built package: $HPKG_PATH"
-printf '%s\n' "$PKG_LIST"
+"$PACKAGE_TOOL" list "$HPKG_PATH"
