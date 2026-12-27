@@ -1,0 +1,1728 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+use crate::types::{
+    ActivePane, ControlCenterView, PaneStyle, SLIDER_THUMB_DIAMETER, slider_track_metrics,
+};
+use gpui::{
+    Context, ImageSource, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, img, px,
+    rgb,
+};
+use renku_kit::{
+    B_DARKEN_2_TINT, ControlState, SliderState, renku_smooth_slider, tint_color,
+};
+use renku_shell::bridge;
+use renku_shell::devices::BtConnState;
+use renku_shell::equalizer::{equalizer_bar_levels, equalizer_bar_pixel_heights};
+use renku_shell::icons::{
+    ShellIcon, battery_fill_color, battery_icon_dims, battery_icon_image, icon_image,
+};
+use renku_shell::layout::format_dnd_remaining;
+use renku_shell::media_thumb::{is_video_path, parse_file_uri};
+use renku_shell::plugins::{ControlWidget, ControlWidgetKind};
+use renku_shell::status::{
+    NetworkKind, blend_rgb, contrast_on, current_unix_secs, ensure_white_text_accent,
+    format_media_time, media_progress_fraction,
+};
+use std::collections::HashMap;
+
+impl Render for ControlCenterView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = self.theme.is_dark();
+        let m = self.theme.metrics();
+        let font_scale = (m.plain_font / 12.0).clamp(1.0, 2.0);
+        let outer_pad = (12.0 * font_scale).round();
+        let card_pad = (10.0 * font_scale).round();
+        let gap_sm = (8.0 * font_scale).round();
+        let gap_md = (10.0 * font_scale).round();
+        let circle_lg = (28.0 * font_scale).round();
+        let circle_sm = (24.0 * font_scale).round();
+        let icon_lg = (16.0 * font_scale).round() as u32;
+        let icon_md = (15.0 * font_scale).round() as u32;
+        let icon_sm = (14.0 * font_scale).round() as u32;
+
+        let panel_bg = self.theme.panel_bg;
+        let panel_text = self.theme.panel_text;
+        let muted = blend_rgb(panel_text, panel_bg, 0.36);
+        let card_bg = if is_dark { 0x353535 } else { 0xf4f4f4 };
+        let card_border = if is_dark { 0x4c4c4c } else { 0xbdbdbd };
+        let outer_border = if is_dark {
+            0x545454
+        } else {
+            tint_color(panel_bg, B_DARKEN_2_TINT)
+        };
+        let circle_off = if is_dark { 0x4a4a4a } else { 0xd4d4d4 };
+        let accent = ensure_white_text_accent(self.theme.control_highlight);
+        let on_accent = contrast_on(accent);
+        let night_amber = 0xb86b00;
+        let btn_bg = if is_dark { 0x444444 } else { 0xe6e6e6 };
+        let btn_hover = if is_dark { 0x525252 } else { 0xdadada };
+        let row_hover = if is_dark { 0x414141 } else { 0xeaeaea };
+        let inner_bevel = if is_dark { 0x3b3b3b } else { 0xffffff };
+
+        if self.active_pane != ActivePane::Main {
+            let pane_style = PaneStyle {
+                font_scale,
+                plain_font: m.plain_font,
+                sub_font: m.sub_font,
+                card_pad,
+                gap_sm,
+                gap_md,
+                circle_sm,
+                icon_sm,
+                panel_text,
+                muted,
+                card_bg,
+                card_border,
+                circle_off,
+                accent,
+                on_accent,
+                btn_bg,
+                btn_hover,
+                row_hover,
+            };
+            let content = match self.active_pane {
+                ActivePane::Wifi => self.render_wifi_pane(pane_style, cx),
+                ActivePane::Bluetooth => self.render_bluetooth_pane(pane_style, cx),
+                ActivePane::Sound => self.render_sound_pane(pane_style, cx),
+                ActivePane::Display => self.render_display_pane(pane_style, cx),
+                ActivePane::Battery => self.render_battery_pane(pane_style, cx),
+                ActivePane::Dnd => self.render_dnd_pane(pane_style, cx),
+                ActivePane::Customize => self.render_customize_pane(pane_style, cx),
+                ActivePane::Main => unreachable!(),
+            };
+            return div()
+                .id("renku-control-center-root")
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .bg(rgb(panel_bg))
+                .border_1()
+                .border_color(rgb(outer_border))
+                .on_key_down(cx.listener(Self::on_key_down))
+                .on_mouse_move(cx.listener(Self::on_mouse_move))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                .child(
+                    div()
+                        .size_full()
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(rgb(inner_bevel))
+                        .p(px(outer_pad))
+                        .child(content),
+                );
+        }
+
+        let (track_left, track_width) = slider_track_metrics(self.popover_width, font_scale);
+
+        // Row 1 Left: Connectivity card (Wi-Fi/Ethernet + Bluetooth with `>` pickers)
+        let net_sub = self.status.network_subtitle(&self.catalog);
+        let bt_connected_name = self
+            .bt_devices
+            .iter()
+            .find(|d| d.state == BtConnState::Connected)
+            .map(|d| d.name.clone());
+        let bt_sub = if !self.status.bluetooth_running {
+            self.catalog.tr("Off").to_string()
+        } else if let Some(name) = bt_connected_name {
+            name
+        } else {
+            self.catalog.tr("On").to_string()
+        };
+        let chevron_sz = (12.0 * font_scale).round() as u32;
+        let chevron_btn_sz = (20.0 * font_scale).round();
+
+        let wifi_circle_bg = if self.status.wifi_connected {
+            accent
+        } else {
+            circle_off
+        };
+        let wifi_icon_fg = if self.status.wifi_connected {
+            on_accent
+        } else {
+            panel_text
+        };
+
+        let bt_circle_bg = if self.status.bluetooth_running {
+            accent
+        } else {
+            circle_off
+        };
+        let bt_icon_fg = if self.status.bluetooth_running {
+            on_accent
+        } else {
+            panel_text
+        };
+
+        let net_title = self.status.network_title(&self.catalog);
+        let net_signal_pct = self.status.wifi_signal_percent();
+        let net_icon = match self.status.network_kind {
+            NetworkKind::Ethernet => ShellIcon::Ethernet,
+            NetworkKind::Wifi => {
+                if self.status.wifi_connected && net_signal_pct.is_some() {
+                    ShellIcon::WifiSignal(self.status.wifi_signal_bars())
+                } else {
+                    ShellIcon::Wifi
+                }
+            }
+            NetworkKind::Unknown => ShellIcon::Wifi,
+        };
+
+        let mut net_title_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_baseline()
+            .justify_between()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(m.plain_font))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(panel_text))
+                    .child(SharedString::from(net_title)),
+            );
+        if let Some(sig) = net_signal_pct {
+            net_title_row = net_title_row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(m.sub_font))
+                    .text_color(rgb(muted))
+                    .child(format!("{sig}%")),
+            );
+        }
+
+        let is_wifi = self.status.network_kind == NetworkKind::Wifi;
+        let mut wifi_row = div()
+            .id("cc-wifi-row")
+            .cursor_pointer()
+            .rounded(px(4.0))
+            .hover(|s| s.bg(rgb(row_hover)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(gap_sm))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    if is_wifi {
+                        this.open_wifi_pane(cx);
+                    } else {
+                        this.open_app("/boot/system/preferences/Network", cx);
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .w(px(circle_lg))
+                    .h(px(circle_lg))
+                    .rounded(px(circle_lg * 0.5))
+                    .flex_shrink_0()
+                    .bg(rgb(wifi_circle_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        img(icon_image(
+                            net_icon,
+                            icon_lg,
+                            wifi_icon_fg,
+                            wifi_circle_bg,
+                        ))
+                        .w(px(icon_lg as f32))
+                        .h(px(icon_lg as f32)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(net_title_row)
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(m.sub_font))
+                            .text_color(rgb(muted))
+                            .child(net_sub),
+                    ),
+            );
+        if is_wifi {
+            wifi_row = wifi_row.child(
+                div()
+                    .id("cc-wifi-chevron")
+                    .w(px(chevron_btn_sz))
+                    .h(px(chevron_btn_sz))
+                    .rounded(px(4.0))
+                    .flex_shrink_0()
+                    .hover(|s| s.bg(rgb(btn_hover)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        img(icon_image(
+                            ShellIcon::ChevronRight,
+                            chevron_sz,
+                            muted,
+                            card_bg,
+                        ))
+                        .w(px(chevron_sz as f32))
+                        .h(px(chevron_sz as f32)),
+                    ),
+            );
+        }
+
+        let connectivity_card = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .p(px(card_pad))
+            .rounded(px(4.0))
+            .bg(rgb(card_bg))
+            .border_1()
+            .border_color(rgb(card_border))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(gap_md))
+            .child(wifi_row)
+            .child(
+                div()
+                    .id("cc-bt-row")
+                    .cursor_pointer()
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(rgb(row_hover)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(gap_sm))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.open_bluetooth_pane(cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("cc-bt-circle")
+                            .w(px(circle_lg))
+                            .h(px(circle_lg))
+                            .rounded(px(circle_lg * 0.5))
+                            .flex_shrink_0()
+                            .bg(rgb(bt_circle_bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_bluetooth(cx);
+                                }),
+                            )
+                            .child(
+                                img(icon_image(
+                                    ShellIcon::Bluetooth,
+                                    icon_lg,
+                                    bt_icon_fg,
+                                    bt_circle_bg,
+                                ))
+                                .w(px(icon_lg as f32))
+                                .h(px(icon_lg as f32)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(m.plain_font))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(panel_text))
+                                    .child(SharedString::from(
+                                        self.catalog.tr("Bluetooth").to_string(),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(m.sub_font))
+                                    .text_color(rgb(muted))
+                                    .child(bt_sub),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("cc-bt-chevron")
+                            .w(px(chevron_btn_sz))
+                            .h(px(chevron_btn_sz))
+                            .rounded(px(4.0))
+                            .flex_shrink_0()
+                            .hover(|s| s.bg(rgb(btn_hover)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(icon_image(
+                                    ShellIcon::ChevronRight,
+                                    chevron_sz,
+                                    muted,
+                                    card_bg,
+                                ))
+                                .w(px(chevron_sz as f32))
+                                .h(px(chevron_sz as f32)),
+                            ),
+                    ),
+            );
+
+        // Row 1 Right: Do Not Disturb + [Dark Mode | Night Shift]
+        let dnd_on = self.status.dnd_enabled;
+        let dnd_circle_bg = if dnd_on {
+            blend_rgb(on_accent, accent, 0.78)
+        } else {
+            circle_off
+        };
+        let dnd_icon_fg = if dnd_on { on_accent } else { panel_text };
+        let dnd_sub = if dnd_on && self.status.dnd_until > 0 {
+            Some(format_dnd_remaining(
+                true,
+                self.status.dnd_until,
+                current_unix_secs(),
+                &self.catalog,
+            ))
+        } else {
+            None
+        };
+
+        let mut dnd_text_col = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(m.sub_font))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(if dnd_on { on_accent } else { panel_text }))
+                    .child(SharedString::from(
+                        self.catalog.tr("Do Not Disturb").to_string(),
+                    )),
+            );
+        if let Some(sub) = dnd_sub {
+            dnd_text_col = dnd_text_col.child(
+                div()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px((m.sub_font - 1.5).max(9.5)))
+                    .text_color(rgb(blend_rgb(on_accent, accent, 0.22)))
+                    .child(SharedString::from(sub)),
+            );
+        }
+
+        let dnd_tile = div()
+            .id("cc-dnd-tile")
+            .cursor_pointer()
+            .w_full()
+            .p(px(gap_sm))
+            .rounded(px(4.0))
+            .bg(rgb(if dnd_on { accent } else { card_bg }))
+            .border_1()
+            .border_color(rgb(if dnd_on { accent } else { card_border }))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(gap_sm))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    this.active_pane = ActivePane::Dnd;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("cc-dnd-circle")
+                    .w(px(circle_sm))
+                    .h(px(circle_sm))
+                    .rounded(px(circle_sm * 0.5))
+                    .bg(rgb(dnd_circle_bg))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.toggle_dnd(cx);
+                        }),
+                    )
+                    .child(
+                        img(icon_image(
+                            ShellIcon::Moon,
+                            icon_sm,
+                            dnd_icon_fg,
+                            dnd_circle_bg,
+                        ))
+                        .w(px(icon_sm as f32))
+                        .h(px(icon_sm as f32)),
+                    ),
+            )
+            .child(dnd_text_col)
+            .child(
+                img(icon_image(
+                    ShellIcon::ChevronRight,
+                    chevron_sz,
+                    if dnd_on { on_accent } else { muted },
+                    if dnd_on { accent } else { card_bg },
+                ))
+                .w(px(chevron_sz as f32))
+                .h(px(chevron_sz as f32)),
+            );
+
+        let dark_on = self.status.dark_mode;
+        let dark_tile_bg = if dark_on { accent } else { card_bg };
+        let dark_fg = if dark_on { on_accent } else { panel_text };
+
+        let ns_on = self.status.night_shift_enabled;
+        let ns_tile_bg = if ns_on { night_amber } else { card_bg };
+        let ns_fg = if ns_on { 0xffffff } else { panel_text };
+
+        let tile_label_sz = (m.sub_font - 1.5).max(10.0);
+        let quick_tiles = div()
+            .w_full()
+            .flex_1()
+            .flex()
+            .flex_row()
+            .gap(px(gap_sm))
+            .child(
+                div()
+                    .id("cc-dark-tile")
+                    .cursor_pointer()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .px(px(4.0))
+                    .py(px(7.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(dark_tile_bg))
+                    .border_1()
+                    .border_color(rgb(if dark_on { accent } else { card_border }))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .items_center()
+                    .gap(px(4.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.toggle_dark_mode(cx);
+                        }),
+                    )
+                    .child(
+                        img(icon_image(ShellIcon::DarkMode, icon_md, dark_fg, dark_tile_bg))
+                            .w(px(icon_md as f32))
+                            .h(px(icon_md as f32)),
+                    )
+                    .child(
+                        div()
+                            .max_w_full()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(tile_label_sz))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(dark_fg))
+                            .child(SharedString::from(
+                                self.catalog.tr("Dark Mode").to_string(),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("cc-night-tile")
+                    .cursor_pointer()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .px(px(4.0))
+                    .py(px(7.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(ns_tile_bg))
+                    .border_1()
+                    .border_color(rgb(if ns_on { night_amber } else { card_border }))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .items_center()
+                    .gap(px(4.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.toggle_night_shift(cx);
+                        }),
+                    )
+                    .child(
+                        img(icon_image(ShellIcon::Sun, icon_md, ns_fg, ns_tile_bg))
+                            .w(px(icon_md as f32))
+                            .h(px(icon_md as f32)),
+                    )
+                    .child(
+                        div()
+                            .max_w_full()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(tile_label_sz))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(ns_fg))
+                            .child(SharedString::from(
+                                self.catalog.tr("Night Shift").to_string(),
+                            )),
+                    ),
+            );
+
+        let top_grid = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .gap(px(gap_md))
+            .child(connectivity_card)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(gap_sm))
+                    .child(dnd_tile)
+                    .child(quick_tiles),
+            );
+
+        // Row 2: Display Brightness card
+        let brightness_slider = renku_smooth_slider(
+            &self.theme,
+            &self.brightness_slider,
+            track_width,
+            accent,
+            ControlState::NORMAL,
+            cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
+                cx.stop_propagation();
+                let next = this.brightness_slider.begin_drag(
+                    f32::from(ev.position.x),
+                    track_left,
+                    track_width,
+                    SLIDER_THUMB_DIAMETER,
+                );
+                this.apply_brightness(next, true, cx);
+            }),
+        );
+        let display_card = div()
+            .w_full()
+            .p(px(card_pad))
+            .rounded(px(4.0))
+            .bg(rgb(card_bg))
+            .border_1()
+            .border_color(rgb(card_border))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id("cc-display-header")
+                    .cursor_pointer()
+                    .rounded(px(3.0))
+                    .hover(|s| s.bg(rgb(row_hover)))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.open_display_pane(cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                img(icon_image(ShellIcon::Sun, icon_sm, panel_text, card_bg))
+                                    .w(px(icon_sm as f32))
+                                    .h(px(icon_sm as f32)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(m.sub_font))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(panel_text))
+                                    .child(SharedString::from(
+                                        self.catalog.tr("Display").to_string(),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(m.sub_font))
+                                    .text_color(rgb(muted))
+                                    .child(format!("{}%", self.status.brightness_percent())),
+                            )
+                            .child(
+                                div()
+                                    .w(px(chevron_btn_sz))
+                                    .h(px(chevron_btn_sz))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        img(icon_image(
+                                            ShellIcon::ChevronRight,
+                                            chevron_sz,
+                                            muted,
+                                            card_bg,
+                                        ))
+                                        .w(px(chevron_sz as f32))
+                                        .h(px(chevron_sz as f32)),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(brightness_slider);
+
+        // Row 3: Sound Volume card
+        let audio_subtitle = self.status.audio_subtitle(&self.catalog);
+        let volume_slider = renku_smooth_slider(
+            &self.theme,
+            &self.volume_slider,
+            track_width,
+            accent,
+            ControlState::NORMAL,
+            cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
+                cx.stop_propagation();
+                let next = this.volume_slider.begin_drag(
+                    f32::from(ev.position.x),
+                    track_left,
+                    track_width,
+                    SLIDER_THUMB_DIAMETER,
+                );
+                this.apply_volume(next, true, cx);
+            }),
+        );
+        let speaker_icon = if self.status.muted {
+            ShellIcon::SpeakerMuted
+        } else {
+            ShellIcon::Speaker
+        };
+        let sound_card = div()
+            .w_full()
+            .p(px(card_pad))
+            .rounded(px(4.0))
+            .bg(rgb(card_bg))
+            .border_1()
+            .border_color(rgb(card_border))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("cc-sound-header")
+                            .cursor_pointer()
+                            .rounded(px(3.0))
+                            .hover(|s| s.bg(rgb(row_hover)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.open_sound_pane(cx);
+                                }),
+                            )
+                            .child(
+                                img(icon_image(speaker_icon, icon_sm, panel_text, card_bg))
+                                    .w(px(icon_sm as f32))
+                                    .h(px(icon_sm as f32)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(m.sub_font))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(panel_text))
+                                    .child(SharedString::from(
+                                        self.catalog.tr("Sound").to_string(),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px((m.sub_font - 0.5).max(10.0)))
+                                    .text_color(rgb(muted))
+                                    .child(audio_subtitle),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id("cc-mute-toggle")
+                                    .cursor_pointer()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(btn_bg))
+                                    .border_1()
+                                    .border_color(rgb(card_border))
+                                    .text_size(px((m.sub_font - 0.5).max(10.0)))
+                                    .text_color(rgb(panel_text))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _win, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_mute(cx);
+                                        }),
+                                    )
+                                    .child(format!("{}%", self.status.volume_percent())),
+                            )
+                            .child(
+                                div()
+                                    .id("cc-sound-chevron")
+                                    .cursor_pointer()
+                                    .w(px(chevron_btn_sz))
+                                    .h(px(chevron_btn_sz))
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(rgb(btn_hover)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _win, cx| {
+                                            cx.stop_propagation();
+                                            this.open_sound_pane(cx);
+                                        }),
+                                    )
+                                    .child(
+                                        img(icon_image(
+                                            ShellIcon::ChevronRight,
+                                            chevron_sz,
+                                            muted,
+                                            card_bg,
+                                        ))
+                                        .w(px(chevron_sz as f32))
+                                        .h(px(chevron_sz as f32)),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(volume_slider);
+
+        // Row 4: Media Player (Prev, Play/Pause, Next via official MainWin scripting)
+        let btn_hover = if is_dark { 0x525252 } else { 0xd8d8d8 };
+        let media_btn_w = (30.0 * font_scale).round();
+        let media_btn_h = (26.0 * font_scale).round();
+        let media_icon_sz = (14.0 * font_scale).round() as u32;
+        let play_pause_icon = if self.status.media_playing {
+            ShellIcon::Pause
+        } else {
+            ShellIcon::Play
+        };
+
+        let mut media_actions = div().flex().flex_row().items_center().gap(px(6.0)).flex_shrink_0();
+        if self.status.media_player_running {
+            media_actions = media_actions
+                .child(
+                    div()
+                        .id("cc-media-prev")
+                        .cursor_pointer()
+                        .w(px(media_btn_w))
+                        .h(px(media_btn_h))
+                        .rounded(px(3.0))
+                        .bg(rgb(btn_bg))
+                        .hover(|s| s.bg(rgb(btn_hover)))
+                        .border_1()
+                        .border_color(rgb(card_border))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.trigger_media(bridge::MediaAction::PrevTrack, cx);
+                            }),
+                        )
+                        .child(
+                            img(icon_image(
+                                ShellIcon::PrevTrack,
+                                media_icon_sz,
+                                panel_text,
+                                btn_bg,
+                            ))
+                            .w(px(media_icon_sz as f32))
+                            .h(px(media_icon_sz as f32)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("cc-media-playpause")
+                        .cursor_pointer()
+                        .w(px(media_btn_w))
+                        .h(px(media_btn_h))
+                        .rounded(px(3.0))
+                        .bg(rgb(btn_bg))
+                        .hover(|s| s.bg(rgb(btn_hover)))
+                        .border_1()
+                        .border_color(rgb(card_border))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.trigger_media(bridge::MediaAction::TogglePlayPause, cx);
+                            }),
+                        )
+                        .child(
+                            img(icon_image(
+                                play_pause_icon,
+                                media_icon_sz,
+                                panel_text,
+                                btn_bg,
+                            ))
+                            .w(px(media_icon_sz as f32))
+                            .h(px(media_icon_sz as f32)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("cc-media-next")
+                        .cursor_pointer()
+                        .w(px(media_btn_w))
+                        .h(px(media_btn_h))
+                        .rounded(px(3.0))
+                        .bg(rgb(btn_bg))
+                        .hover(|s| s.bg(rgb(btn_hover)))
+                        .border_1()
+                        .border_color(rgb(card_border))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.trigger_media(bridge::MediaAction::NextTrack, cx);
+                            }),
+                        )
+                        .child(
+                            img(icon_image(
+                                ShellIcon::NextTrack,
+                                media_icon_sz,
+                                panel_text,
+                                btn_bg,
+                            ))
+                            .w(px(media_icon_sz as f32))
+                            .h(px(media_icon_sz as f32)),
+                        ),
+                );
+        } else {
+            media_actions = media_actions.child(
+                div()
+                    .id("cc-media-open")
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(btn_bg))
+                    .hover(|s| s.bg(rgb(btn_hover)))
+                    .border_1()
+                    .border_color(rgb(card_border))
+                    .text_size(px(m.sub_font))
+                    .text_color(rgb(panel_text))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.open_app("/boot/system/apps/MediaPlayer", cx);
+                        }),
+                    )
+                    .child(SharedString::from(self.catalog.tr("Open").to_string())),
+            );
+        }
+
+        let thumb_sz = (40.0 * font_scale).round();
+        let thumb_icon_sz = (20.0 * font_scale).round() as u32;
+        let is_video = parse_file_uri(&self.status.media_uri)
+            .is_some_and(|p| is_video_path(&p));
+        let art_bg = if self.status.media_player_running {
+            blend_rgb(accent, card_bg, if is_dark { 0.65 } else { 0.82 })
+        } else {
+            circle_off
+        };
+        let art_fg = if self.status.media_player_running {
+            if is_dark { 0xf2f2f2 } else { accent }
+        } else {
+            muted
+        };
+        let media_thumb_el = if let Some(thumb) = self.media_thumb.clone() {
+            div()
+                .w(px(thumb_sz))
+                .h(px(thumb_sz))
+                .rounded(px(4.0))
+                .overflow_hidden()
+                .flex_shrink_0()
+                .border_1()
+                .border_color(rgb(card_border))
+                .child(
+                    img(ImageSource::Render(thumb))
+                        .w(px(thumb_sz))
+                        .h(px(thumb_sz)),
+                )
+        } else {
+            let fallback_icon = if is_video {
+                ShellIcon::VideoReel
+            } else {
+                ShellIcon::MusicNote
+            };
+            div()
+                .w(px(thumb_sz))
+                .h(px(thumb_sz))
+                .rounded(px(4.0))
+                .flex_shrink_0()
+                .bg(rgb(art_bg))
+                .border_1()
+                .border_color(rgb(card_border))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(icon_image(fallback_icon, thumb_icon_sz, art_fg, art_bg))
+                        .w(px(thumb_icon_sz as f32))
+                        .h(px(thumb_icon_sz as f32)),
+                )
+        };
+
+        let media_name = self.status.media_display_name(&self.catalog);
+        let media_subtitle = self.status.media_subtitle(&self.catalog);
+        let mut media_title_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px((6.0 * font_scale).round()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(m.plain_font))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(panel_text))
+                    .child(media_name),
+            );
+        if self.status.media_player_running && self.status.media_playing {
+            let eq_bar_w = (2.6 * font_scale).round().max(2.0);
+            let eq_gap = (2.0 * font_scale).round().max(2.0);
+            let eq_max_h = (15.0 * font_scale).round();
+            let eq_col = if is_dark {
+                blend_rgb(self.theme.control_highlight, 0xffffff, 0.30)
+            } else {
+                accent
+            };
+            let levels = equalizer_bar_levels(self.eq_started_at.elapsed().as_secs_f32(), true);
+            let heights = equalizer_bar_pixel_heights(levels, eq_bar_w, eq_max_h);
+            let mut eq_bars = div()
+                .id("cc-media-equalizer")
+                .h(px(eq_max_h))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(eq_gap));
+            for bar_h in heights {
+                eq_bars = eq_bars.child(
+                    div()
+                        .w(px(eq_bar_w))
+                        .h(px(bar_h.round()))
+                        .rounded(px(eq_bar_w * 0.5))
+                        .bg(rgb(eq_col)),
+                );
+            }
+            media_title_row = media_title_row.child(eq_bars);
+        }
+
+        let media_top_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(gap_sm))
+            .child(
+                div()
+                    .id("cc-media-raise")
+                    .cursor_pointer()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(gap_sm))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.raise_media_player(cx);
+                        }),
+                    )
+                    .child(media_thumb_el)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(media_title_row)
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(m.sub_font))
+                                    .text_color(rgb(muted))
+                                    .child(media_subtitle),
+                            ),
+                    ),
+            )
+            .child(media_actions);
+
+        let mut media_card = div()
+            .w_full()
+            .p(px(card_pad))
+            .rounded(px(4.0))
+            .bg(rgb(card_bg))
+            .border_1()
+            .border_color(rgb(card_border))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(media_top_row);
+
+        let est_pos = self.estimated_media_position_us();
+        if self.status.media_player_running
+            && let Some(prog) = media_progress_fraction(est_pos, self.status.media_duration_us)
+        {
+            let seek_track_bg = if is_dark { 0x4a4a4a } else { 0xd4d4d4 };
+            let seek_h = (4.0 * font_scale).round().max(4.0);
+            let seek_fill_w = (track_width * prog).round().max(if prog > 0.005 { 4.0 } else { 0.0 });
+            let pos_str = format_media_time(est_pos);
+            let dur_str = format_media_time(self.status.media_duration_us);
+            let ts_sz = (m.sub_font - 1.5).max(9.5);
+            media_card = media_card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .id("cc-media-seek")
+                            .cursor_pointer()
+                            .w_full()
+                            .py(px(3.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
+                                    cx.stop_propagation();
+                                    let x = f32::from(ev.position.x);
+                                    let frac = ((x - track_left) / track_width).clamp(0.0, 1.0);
+                                    this.seek_media_to(frac, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(seek_h))
+                                    .rounded(px(seek_h * 0.5))
+                                    .bg(rgb(seek_track_bg))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(px(seek_fill_w))
+                                            .rounded(px(seek_h * 0.5))
+                                            .bg(rgb(accent)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(ts_sz))
+                                    .text_color(rgb(muted))
+                                    .child(SharedString::from(pos_str)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(ts_sz))
+                                    .text_color(rgb(muted))
+                                    .child(SharedString::from(dur_str)),
+                            ),
+                    ),
+            );
+        }
+
+        // Footer bar: Battery icon + percentage (when present) + Appearance button
+        let footer_left: gpui::AnyElement = if self.status.battery_present {
+            let pct = self.status.battery_percent.min(100);
+            let bat_h = (13.0 * font_scale).round() as u32;
+            let (bat_w, bat_h) = battery_icon_dims(bat_h);
+            let bat_fill = battery_fill_color(pct, self.status.battery_charging, muted, is_dark);
+            let pct_color = if !self.status.battery_charging && pct <= 20 {
+                bat_fill
+            } else {
+                muted
+            };
+            div()
+                .id("cc-battery-status")
+                .cursor_pointer()
+                .px(px(4.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .hover(|s| s.bg(rgb(row_hover)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px((5.0 * font_scale).round()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _win, cx| {
+                        cx.stop_propagation();
+                        this.open_battery_pane(cx);
+                    }),
+                )
+                .child(
+                    img(battery_icon_image(
+                        pct,
+                        self.status.battery_charging,
+                        bat_h,
+                        muted,
+                        bat_fill,
+                        panel_bg,
+                    ))
+                    .w(px(bat_w as f32))
+                    .h(px(bat_h as f32)),
+                )
+                .child(
+                    div()
+                        .text_size(px(m.sub_font))
+                        .text_color(rgb(pct_color))
+                        .child(format!("{pct}%")),
+                )
+                .child(
+                    img(icon_image(
+                        ShellIcon::ChevronRight,
+                        (10.0 * font_scale).round() as u32,
+                        muted,
+                        panel_bg,
+                    ))
+                    .w(px((10.0 * font_scale).round()))
+                    .h(px((10.0 * font_scale).round())),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .text_size(px(m.sub_font))
+                .text_color(rgb(muted))
+                .child("RenkuOS")
+                .into_any_element()
+        };
+
+        let footer = div()
+            .w_full()
+            .pt(px(2.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(footer_left)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("cc-open-customize")
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(btn_bg))
+                            .hover(|s| s.bg(rgb(btn_hover)))
+                            .border_1()
+                            .border_color(rgb(card_border))
+                            .text_size(px(m.sub_font))
+                            .text_color(rgb(panel_text))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.active_pane = ActivePane::Customize;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(SharedString::from(
+                                self.catalog.tr("Customize").to_string(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("cc-open-appearance")
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(btn_bg))
+                            .hover(|s| s.bg(rgb(btn_hover)))
+                            .border_1()
+                            .border_color(rgb(card_border))
+                            .text_size(px(m.sub_font))
+                            .text_color(rgb(panel_text))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.open_app("/boot/system/preferences/Appearance", cx);
+                                }),
+                            )
+                            .child(SharedString::from(
+                                self.catalog.tr("Appearance").to_string(),
+                            )),
+                    ),
+            );
+
+        let inner_bevel = if is_dark { 0x3b3b3b } else { 0xffffff };
+
+        // Render built-in modules and SDK Custom Widgets together in the user's
+        // unified `self.layout.order`, pairing adjacent compact SDK widgets 2-up.
+        let mut builtin_slots: HashMap<&'static str, gpui::AnyElement> = HashMap::new();
+        builtin_slots.insert("connectivity", top_grid.into_any_element());
+        builtin_slots.insert("display", display_card.into_any_element());
+        builtin_slots.insert("sound", sound_card.into_any_element());
+        builtin_slots.insert("media", media_card.into_any_element());
+
+        let widget_by_id: HashMap<&str, (usize, &ControlWidget)> = self
+            .custom_widgets
+            .iter()
+            .enumerate()
+            .map(|(idx, w)| (w.id.as_str(), (idx, w)))
+            .collect();
+
+        let mut ordered_rows: Vec<gpui::AnyElement> = Vec::new();
+        let mut compact_buf: Vec<(usize, &ControlWidget)> = Vec::new();
+        let flush_compact = |buf: &mut Vec<(usize, &ControlWidget)>,
+                             rows: &mut Vec<gpui::AnyElement>,
+                             cx: &mut Context<Self>| {
+            if buf.is_empty() {
+                return;
+            }
+            let mut row = div().w_full().flex().flex_row().gap(px(gap_sm));
+            for (w_idx, w) in buf.drain(..) {
+                let wid = w.id.clone();
+                let action_verb: &'static str = match w.kind {
+                    ControlWidgetKind::Toggle => "toggle",
+                    _ => "trigger",
+                };
+                let w_accent = ensure_white_text_accent(w.accent_rgb.unwrap_or(accent));
+                let w_on = w.active;
+                let w_bg = if w_on { w_accent } else { card_bg };
+                let w_border = if w_on { w_accent } else { card_border };
+                let w_title_col = if w_on { 0xffffff } else { panel_text };
+                let w_sub_col = if w_on {
+                    blend_rgb(0xffffff, w_accent, 0.22)
+                } else {
+                    muted
+                };
+                let w_circle_bg = if w_on {
+                    blend_rgb(0xffffff, w_accent, 0.78)
+                } else {
+                    circle_off
+                };
+                let w_icon_fg = if w_on { 0xffffff } else { panel_text };
+
+                let mut text_col = div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(m.sub_font))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(w_title_col))
+                            .child(SharedString::from(w.title.clone())),
+                    );
+                if !w.subtitle.is_empty() {
+                    text_col = text_col.child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px((m.sub_font - 1.0).max(10.0)))
+                            .text_color(rgb(w_sub_col))
+                            .child(SharedString::from(w.subtitle.clone())),
+                    );
+                }
+
+                row = row.child(
+                    div()
+                        .id(("cc-sdk-tile", w_idx))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .p(px(gap_sm))
+                        .rounded(px(4.0))
+                        .bg(rgb(w_bg))
+                        .border_1()
+                        .border_color(rgb(w_border))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(gap_sm))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.trigger_custom_widget(wid.clone(), action_verb, None, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(circle_sm))
+                                .h(px(circle_sm))
+                                .rounded(px(circle_sm * 0.5))
+                                .flex_shrink_0()
+                                .bg(rgb(w_circle_bg))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    img(icon_image(w.icon, icon_sm, w_icon_fg, w_circle_bg))
+                                        .w(px(icon_sm as f32))
+                                        .h(px(icon_sm as f32)),
+                                ),
+                        )
+                        .child(text_col),
+                );
+            }
+            rows.push(row.into_any_element());
+        };
+
+        for mod_id in &self.layout.order {
+            if !self.layout.is_visible(mod_id) {
+                continue;
+            }
+            if let Some(el) = builtin_slots.remove(mod_id.as_str()) {
+                flush_compact(&mut compact_buf, &mut ordered_rows, cx);
+                ordered_rows.push(el);
+                continue;
+            }
+            let Some(&(w_idx, w)) = widget_by_id.get(mod_id.as_str()) else {
+                continue;
+            };
+            if w.kind.is_compact() {
+                compact_buf.push((w_idx, w));
+                if compact_buf.len() == 2 {
+                    flush_compact(&mut compact_buf, &mut ordered_rows, cx);
+                }
+            } else {
+                flush_compact(&mut compact_buf, &mut ordered_rows, cx);
+                let w_accent = ensure_white_text_accent(w.accent_rgb.unwrap_or(accent));
+                let wid = w.id.clone();
+
+                if w.kind == ControlWidgetKind::Slider {
+                    let slider_state = self
+                        .widget_sliders
+                        .get(&w.id)
+                        .cloned()
+                        .unwrap_or_else(|| SliderState::new(w.value.unwrap_or(0.5)));
+                    let s_val = slider_state.value;
+                    let val_txt = w
+                        .value_label
+                        .clone()
+                        .unwrap_or_else(|| format!("{}%", (s_val * 100.0).round() as u8));
+                    let wid_down = wid.clone();
+                    let slider_el = renku_smooth_slider(
+                        &self.theme,
+                        &slider_state,
+                        track_width,
+                        w_accent,
+                        ControlState::NORMAL,
+                        cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
+                            cx.stop_propagation();
+                            let slider = this
+                                .widget_sliders
+                                .entry(wid_down.clone())
+                                .or_insert_with(|| SliderState::new(s_val));
+                            let next = slider.begin_drag(
+                                f32::from(ev.position.x),
+                                track_left,
+                                track_width,
+                                SLIDER_THUMB_DIAMETER,
+                            );
+                            if let Some(slot) = this
+                                .custom_widgets
+                                .iter_mut()
+                                .find(|item| item.id == wid_down)
+                            {
+                                slot.value = Some(next);
+                                slot.value_label =
+                                    Some(format!("{}%", (next * 100.0).round() as u8));
+                            }
+                            cx.notify();
+                        }),
+                    );
+                    let card = div()
+                        .w_full()
+                        .p(px(card_pad))
+                        .rounded(px(4.0))
+                        .bg(rgb(card_bg))
+                        .border_1()
+                        .border_color(rgb(card_border))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            img(icon_image(w.icon, icon_md, panel_text, card_bg))
+                                                .w(px(icon_md as f32))
+                                                .h(px(icon_md as f32)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(m.sub_font))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(panel_text))
+                                                .child(SharedString::from(w.title.clone())),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(m.sub_font))
+                                        .text_color(rgb(muted))
+                                        .child(SharedString::from(val_txt)),
+                                ),
+                        )
+                        .child(slider_el);
+                    ordered_rows.push(card.into_any_element());
+                } else {
+                    // Full-width live meter / status widget
+                    let pct = w.value.unwrap_or(0.0).clamp(0.0, 1.0);
+                    let val_txt = w
+                        .value_label
+                        .clone()
+                        .unwrap_or_else(|| format!("{}%", (pct * 100.0).round() as u8));
+                    let track_bg = if is_dark { 0x484848 } else { 0xd8d8d8 };
+                    let fill_w = (track_width * pct)
+                        .round()
+                        .max(if pct > 0.01 { 4.0 } else { 0.0 });
+                    let mut meter_card = div()
+                        .id(("cc-sdk-meter", w_idx))
+                        .cursor_pointer()
+                        .w_full()
+                        .p(px(card_pad))
+                        .rounded(px(4.0))
+                        .bg(rgb(card_bg))
+                        .border_1()
+                        .border_color(rgb(card_border))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.trigger_custom_widget(wid.clone(), "trigger", None, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            img(icon_image(w.icon, icon_md, w_accent, card_bg))
+                                                .w(px(icon_md as f32))
+                                                .h(px(icon_md as f32)),
+                                        )
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(m.sub_font))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(panel_text))
+                                                .child(SharedString::from(w.title.clone())),
+                                        )
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px((m.sub_font - 1.0).max(10.0)))
+                                                .text_color(rgb(muted))
+                                                .child(SharedString::from(w.subtitle.clone())),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(m.sub_font))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(w_accent))
+                                        .child(SharedString::from(val_txt)),
+                                ),
+                        );
+                    if w.value.is_some() {
+                        meter_card = meter_card.child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(rgb(track_bg))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(px(fill_w))
+                                        .rounded(px(3.0))
+                                        .bg(rgb(w_accent)),
+                                ),
+                        );
+                    }
+                    ordered_rows.push(meter_card.into_any_element());
+                }
+            }
+        }
+        flush_compact(&mut compact_buf, &mut ordered_rows, cx);
+
+        let mut body_col = div()
+            .id("cc-main-body")
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(gap_md));
+        for row_el in ordered_rows {
+            body_col = body_col.child(row_el);
+        }
+
+        let main_col = div()
+            .size_full()
+            .border_t_1()
+            .border_l_1()
+            .border_color(rgb(inner_bevel))
+            .p(px(outer_pad))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(gap_md))
+            .child(body_col)
+            .child(footer);
+
+        div()
+            .id("renku-control-center-root")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(rgb(panel_bg))
+            .border_1()
+            .border_color(rgb(outer_border))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .child(main_col)
+    }
+}

@@ -17,6 +17,20 @@ use crate::notifications::NotificationSnapshot;
 use crate::status::NetworkKind;
 use crate::status::SystemStatus;
 
+const MAX_WIFI_PASSWORD_BYTES: usize = 128;
+#[cfg(target_os = "haiku")]
+const MAX_PLUGIN_STDIN_BYTES: usize = 256 * 1024;
+#[cfg(target_os = "haiku")]
+const MAX_NOTIF_CALLBACK_ITEMS: usize = 512;
+#[cfg(target_os = "haiku")]
+const MAX_MUTED_CALLBACK_ITEMS: usize = 256;
+#[cfg(target_os = "haiku")]
+const MAX_AUDIO_CALLBACK_ITEMS: usize = 64;
+#[cfg(target_os = "haiku")]
+const MAX_WIFI_CALLBACK_ITEMS: usize = 128;
+#[cfg(target_os = "haiku")]
+const MAX_BT_CALLBACK_ITEMS: usize = 128;
+
 #[cfg(target_os = "haiku")]
 mod sys {
     use std::ffi::{CStr, CString};
@@ -67,6 +81,18 @@ mod sys {
         pub dnd_until: i64,
         pub dark_mode: u8,
     }
+
+    #[cfg(target_arch = "x86_64")]
+    const _: () = {
+        assert!(std::mem::size_of::<RenkuShellStatusRaw>() == 1184);
+        assert!(std::mem::offset_of!(RenkuShellStatusRaw, brightness) == 208);
+        assert!(std::mem::offset_of!(RenkuShellStatusRaw, volume) == 220);
+        assert!(std::mem::offset_of!(RenkuShellStatusRaw, battery_capacity) == 296);
+        assert!(std::mem::offset_of!(RenkuShellStatusRaw, media_title) == 338);
+        assert!(std::mem::offset_of!(RenkuShellStatusRaw, media_position_us) == 1144);
+        assert!(std::mem::offset_of!(RenkuShellStatusRaw, dnd_until) == 1168);
+        assert!(std::mem::offset_of!(RenkuShellStatusRaw, dark_mode) == 1176);
+    };
 
     impl Default for RenkuShellStatusRaw {
         fn default() -> Self {
@@ -269,22 +295,35 @@ mod sys {
         pub fn renku_shell_dismiss_team(pid: i32) -> i32;
     }
 
-    pub unsafe fn c_buf_to_string(buf: &[c_char]) -> String {
-        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
-        String::from_utf8_lossy(bytes).into_owned()
+    /// Converts a fixed-size C char buffer up to the first NUL byte without `unsafe`.
+    pub fn c_buf_to_string(buf: &[c_char]) -> String {
+        let bytes: Vec<u8> = buf
+            .iter()
+            .take_while(|&&b| b != 0)
+            .map(|&b| b as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
+    /// # Safety
+    /// If `ptr` is non-null, it must point to a valid NUL-terminated C string
+    /// for the duration of this call.
     pub unsafe fn c_ptr_to_string(ptr: *const c_char) -> String {
         if ptr.is_null() {
             String::new()
         } else {
+            // SAFETY: Caller guarantees `ptr` is a valid NUL-terminated C string.
             unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
         }
     }
 
     pub fn to_cstring(s: &str) -> Option<CString> {
         CString::new(s).ok()
+    }
+
+    pub fn path_to_cstring(path: &std::path::Path) -> Option<CString> {
+        use std::os::unix::ffi::OsStrExt;
+        CString::new(path.as_os_str().as_bytes()).ok()
     }
 }
 
@@ -298,6 +337,7 @@ pub fn query_notifications() -> NotificationSnapshot {
     #[cfg(target_os = "haiku")]
     {
         use std::os::raw::{c_char, c_void};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
 
         struct CollectCtx {
             entries: Vec<NotificationItem>,
@@ -317,33 +357,47 @@ pub fn query_notifications() -> NotificationSnapshot {
             read_flag: u8,
             user_data: *mut c_void,
         ) {
-            if user_data.is_null() {
-                return;
-            }
-            let ctx = unsafe { &mut *user_data.cast::<CollectCtx>() };
-            ctx.entries.push(NotificationItem {
-                id,
-                timestamp,
-                kind: NotificationKind::from_raw(kind),
-                group: unsafe { sys::c_ptr_to_string(group) },
-                title: unsafe { sys::c_ptr_to_string(title) },
-                content: unsafe { sys::c_ptr_to_string(content) },
-                source_sig: unsafe { sys::c_ptr_to_string(source_sig) },
-                source_name: unsafe { sys::c_ptr_to_string(source_name) },
-                on_click_app: unsafe { sys::c_ptr_to_string(on_click_app) },
-                read: read_flag != 0,
-            });
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                if user_data.is_null() {
+                    return;
+                }
+                // SAFETY: `user_data` is `&mut ctx` passed synchronously to `renku_shell_query_notifications`.
+                let ctx = unsafe { &mut *user_data.cast::<CollectCtx>() };
+                if ctx.entries.len() >= MAX_NOTIF_CALLBACK_ITEMS {
+                    return;
+                }
+                ctx.entries.push(NotificationItem {
+                    id,
+                    timestamp,
+                    kind: NotificationKind::from_raw(kind),
+                    // SAFETY: Bridge passes valid NUL-terminated C strings or NULL for each field.
+                    group: unsafe { sys::c_ptr_to_string(group) },
+                    title: unsafe { sys::c_ptr_to_string(title) },
+                    content: unsafe { sys::c_ptr_to_string(content) },
+                    source_sig: unsafe { sys::c_ptr_to_string(source_sig) },
+                    source_name: unsafe { sys::c_ptr_to_string(source_name) },
+                    on_click_app: unsafe { sys::c_ptr_to_string(on_click_app) },
+                    read: read_flag != 0,
+                });
+            }));
         }
 
         unsafe extern "C" fn collect_muted(app_key: *const c_char, user_data: *mut c_void) {
-            if user_data.is_null() {
-                return;
-            }
-            let ctx = unsafe { &mut *user_data.cast::<CollectCtx>() };
-            let key = unsafe { sys::c_ptr_to_string(app_key) };
-            if !key.is_empty() {
-                ctx.muted.push(key);
-            }
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                if user_data.is_null() {
+                    return;
+                }
+                // SAFETY: `user_data` is `&mut ctx` passed synchronously to `renku_shell_query_notifications`.
+                let ctx = unsafe { &mut *user_data.cast::<CollectCtx>() };
+                if ctx.muted.len() >= MAX_MUTED_CALLBACK_ITEMS {
+                    return;
+                }
+                // SAFETY: Bridge passes a valid NUL-terminated C string or NULL.
+                let key = unsafe { sys::c_ptr_to_string(app_key) };
+                if !key.is_empty() {
+                    ctx.muted.push(key);
+                }
+            }));
         }
 
         let mut dnd = 0u8;
@@ -353,6 +407,7 @@ pub fn query_notifications() -> NotificationSnapshot {
             entries: Vec::new(),
             muted: Vec::new(),
         };
+        // SAFETY: Output pointers and `ctx` outlive the synchronous C++ call; callbacks never unwind across FFI.
         let rc = unsafe {
             sys::renku_shell_query_notifications(
                 &mut dnd,
@@ -384,6 +439,7 @@ pub fn set_dnd(enabled: bool) -> bool {
 pub fn set_dnd_until(enabled: bool, dnd_until: i64) -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Pure integer parameters passed to C++ IPC helper.
         unsafe { sys::renku_shell_set_dnd(u8::from(enabled), dnd_until) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -399,6 +455,7 @@ pub fn set_app_muted(app_key: &str, muted: bool, dismiss_existing: bool) -> bool
         let Some(c) = sys::to_cstring(app_key) else {
             return false;
         };
+        // SAFETY: `c` is a valid NUL-terminated CString for the duration of the call.
         unsafe {
             sys::renku_shell_set_app_muted(
                 c.as_ptr(),
@@ -433,7 +490,8 @@ pub fn current_local_datetime() -> LocalDateTime {
         let mut wday = 0u8;
         let mut hour = 12u8;
         let mut minute = 0u8;
-        if unsafe {
+        // SAFETY: All out-pointers refer to initialized stack locals.
+        let ok = unsafe {
             sys::renku_shell_local_datetime(
                 &mut year,
                 &mut month,
@@ -442,7 +500,8 @@ pub fn current_local_datetime() -> LocalDateTime {
                 &mut hour,
                 &mut minute,
             ) == 0
-        } {
+        };
+        if ok {
             return LocalDateTime {
                 year,
                 month: u32::from(month),
@@ -473,6 +532,7 @@ pub fn current_local_hm() -> (u8, u8) {
     {
         let mut h = 12u8;
         let mut m = 0u8;
+        // SAFETY: `h` and `m` are valid writable stack pointers.
         if unsafe { sys::renku_shell_local_hm(&mut h, &mut m) == 0 } {
             return (h, m);
         }
@@ -487,6 +547,7 @@ pub fn launch_app_by_signature(sig: &str) -> bool {
         let Some(c) = sys::to_cstring(sig) else {
             return false;
         };
+        // SAFETY: `c` is a valid NUL-terminated CString for the duration of the call.
         unsafe { sys::renku_shell_launch_app_sig(c.as_ptr()) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -501,7 +562,9 @@ pub fn load_app_icon_bgra(sig: &str, dim: u32) -> Option<Vec<u8>> {
     {
         let d = dim.clamp(16, 128);
         let c = sys::to_cstring(sig)?;
-        let mut buf = vec![0u8; (d as usize) * (d as usize) * 4];
+        let len = (d as usize).checked_mul(d as usize)?.checked_mul(4)?;
+        let mut buf = vec![0u8; len];
+        // SAFETY: `buf` has exact capacity `d * d * 4` bytes and `c` is NUL-terminated.
         if unsafe { sys::renku_shell_load_app_icon_bgra(c.as_ptr(), d, buf.as_mut_ptr()) == 0 } {
             return Some(buf);
         }
@@ -516,6 +579,7 @@ pub fn load_app_icon_bgra(sig: &str, dim: u32) -> Option<Vec<u8>> {
 pub fn system_watcher_start() -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Bridge synchronizes watcher startup internally with a mutex.
         unsafe { sys::renku_shell_watcher_start() == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -527,6 +591,7 @@ pub fn system_watcher_start() -> bool {
 pub fn system_watcher_take_events() -> crate::live_sync::SystemEvents {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Atomic exchange of watcher bitmask inside bridge.
         crate::live_sync::SystemEvents(unsafe { sys::renku_shell_watcher_take_events() })
     }
     #[cfg(not(target_os = "haiku"))]
@@ -538,6 +603,7 @@ pub fn system_watcher_take_events() -> crate::live_sync::SystemEvents {
 pub fn system_watcher_stop() {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Bridge safely handles idempotent watcher teardown.
         unsafe {
             let _ = sys::renku_shell_watcher_stop();
         }
@@ -547,6 +613,7 @@ pub fn system_watcher_stop() {
 pub fn notif_observer_start() -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Bridge synchronizes notification observer startup internally.
         unsafe { sys::renku_shell_notif_observer_start() == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -558,6 +625,7 @@ pub fn notif_observer_start() -> bool {
 pub fn notif_observer_generation() -> u64 {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Lock-free atomic read inside bridge.
         unsafe { sys::renku_shell_notif_observer_generation() }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -569,6 +637,7 @@ pub fn notif_observer_generation() -> u64 {
 pub fn notif_observer_stop() {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Bridge safely handles idempotent observer teardown.
         unsafe {
             let _ = sys::renku_shell_notif_observer_stop();
         }
@@ -592,6 +661,7 @@ pub fn install_global_shortcut(
         ) else {
             return false;
         };
+        // SAFETY: All three CStrings remain alive for the duration of the synchronous FFI call.
         unsafe {
             sys::renku_shell_install_shortcut(
                 c_path.as_ptr(),
@@ -625,6 +695,7 @@ pub fn launch_path(path: &str) -> bool {
         let Some(c) = sys::to_cstring(path) else {
             return false;
         };
+        // SAFETY: `c` is a valid NUL-terminated CString for the duration of the call.
         unsafe { sys::renku_shell_launch_path(c.as_ptr()) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -641,6 +712,7 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
         let Some(c) = sys::to_cstring(text) else {
             return false;
         };
+        // SAFETY: `c` is a valid NUL-terminated CString for the duration of the call.
         unsafe { sys::renku_shell_copy_text(c.as_ptr()) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -660,25 +732,28 @@ pub fn run_plugin_bounded_nofork(
 ) -> Option<String> {
     #[cfg(target_os = "haiku")]
     {
-        let path_str = path.to_str()?;
-        let mut c_args = Vec::with_capacity(args.len() + 1);
-        c_args.push(sys::to_cstring(path_str)?);
+        let mut c_args = Vec::with_capacity(args.len().checked_add(1)?);
+        c_args.push(sys::path_to_cstring(path)?);
         for a in args {
             c_args.push(sys::to_cstring(a)?);
         }
         let mut ptrs: Vec<*const std::os::raw::c_char> =
             c_args.iter().map(|c| c.as_ptr()).collect();
-        let argc = ptrs.len() as i32;
+        let argc = i32::try_from(ptrs.len()).ok()?;
         ptrs.push(std::ptr::null());
 
         let (stdin_ptr, stdin_len) = match stdin_bytes {
-            Some(b) if !b.is_empty() => (b.as_ptr(), b.len().min(u32::MAX as usize) as u32),
+            Some(b) if b.len() > MAX_PLUGIN_STDIN_BYTES => return None,
+            Some(b) if !b.is_empty() => (b.as_ptr(), u32::try_from(b.len()).ok()?),
             _ => (std::ptr::null(), 0),
         };
-        let cap = max_stdout_bytes.clamp(1, 256 * 1024);
+        let cap = max_stdout_bytes.clamp(1, MAX_PLUGIN_STDIN_BYTES);
+        let cap_u32 = u32::try_from(cap).ok()?;
         let mut out_buf = vec![0u8; cap];
         let mut out_len: u32 = 0;
 
+        // SAFETY: `ptrs` (and backed `c_args`), `stdin_ptr` (for `stdin_len`),
+        // `out_buf` (for `cap_u32`), and `out_len` are valid for the synchronous call.
         let rc = unsafe {
             sys::renku_shell_run_plugin_nofork(
                 ptrs.as_ptr(),
@@ -687,7 +762,7 @@ pub fn run_plugin_bounded_nofork(
                 stdin_len,
                 timeout_ms,
                 out_buf.as_mut_ptr(),
-                cap as u32,
+                cap_u32,
                 &mut out_len,
             )
         };
@@ -704,9 +779,94 @@ pub fn run_plugin_bounded_nofork(
     }
 }
 
+/// Non-blocking, deadline-bounded POSIX pipe reader used by non-Haiku plugin
+/// execution so detached `setsid()` grandchildren holding stdout open cannot
+/// deadlock the host past `deadline`.
+///
+/// Returns `(bytes, timed_out)`. Reads at most `max_bytes + 1` bytes so the
+/// caller can detect truncation/overflow.
+#[cfg(all(unix, not(target_os = "haiku")))]
+pub(crate) fn read_pipe_bounded_nonblocking(
+    fd: libc::c_int,
+    max_bytes: usize,
+    deadline: std::time::Instant,
+) -> (Vec<u8>, bool) {
+    let limit = max_bytes.saturating_add(1);
+    // SAFETY: `fd` is a live pipe descriptor owned by caller's `ChildStdout`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return (Vec::new(), false);
+    }
+    // SAFETY: Setting `O_NONBLOCK` on the caller-owned pipe descriptor is sound.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return (Vec::new(), false);
+    }
+
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut timed_out = false;
+
+    while out.len() < limit {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            break;
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as libc::c_int;
+
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid stack `pollfd` array of length 1.
+        let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if prc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if prc == 0 {
+            if std::time::Instant::now() >= deadline {
+                timed_out = true;
+                break;
+            }
+            continue;
+        }
+
+        let to_read = chunk.len().min(limit - out.len());
+        // SAFETY: `chunk` is a valid writable buffer of at least `to_read` bytes.
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), to_read) };
+        if n > 0 {
+            out.extend_from_slice(&chunk[..n as usize]);
+        } else if n == 0 {
+            break;
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.kind() == std::io::ErrorKind::Interrupted
+            {
+                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    (out, timed_out)
+}
+
 pub fn dismiss_notification(id: i64) -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Pure integer parameter passed to C++ IPC helper.
         unsafe { sys::renku_shell_dismiss_notification(id) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -722,6 +882,7 @@ pub fn dismiss_group(group: &str) -> bool {
         let Some(c) = sys::to_cstring(group) else {
             return false;
         };
+        // SAFETY: `c` is a valid NUL-terminated CString for the duration of the call.
         unsafe { sys::renku_shell_dismiss_group(c.as_ptr()) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -734,6 +895,7 @@ pub fn dismiss_group(group: &str) -> bool {
 pub fn clear_notifications() -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Zero-argument IPC helper.
         unsafe { sys::renku_shell_clear_notifications() == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -745,6 +907,7 @@ pub fn clear_notifications() -> bool {
 pub fn mark_notifications_read() -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Zero-argument IPC helper.
         unsafe { sys::renku_shell_mark_notifications_read() == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -763,6 +926,7 @@ pub fn send_test_notification(group: &str, title: &str, content: &str) -> bool {
         ) else {
             return false;
         };
+        // SAFETY: All three CStrings remain alive for the synchronous FFI call.
         unsafe {
             sys::renku_shell_send_test_notification(cg.as_ptr(), ct.as_ptr(), cc.as_ptr()) == 0
         }
@@ -775,13 +939,18 @@ pub fn send_test_notification(group: &str, title: &str, content: &str) -> bool {
 }
 
 pub fn set_brightness(value: f32) -> bool {
+    if !value.is_finite() {
+        return false;
+    }
+    let clamped = value.clamp(0.0, 1.0);
     #[cfg(target_os = "haiku")]
     {
-        unsafe { sys::renku_shell_set_brightness(value) == 0 }
+        // SAFETY: Finite normalized scalar passed to C++ helper.
+        unsafe { sys::renku_shell_set_brightness(clamped) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
     {
-        let _ = value;
+        let _ = clamped;
         false
     }
 }
@@ -789,6 +958,7 @@ pub fn set_brightness(value: f32) -> bool {
 pub fn set_night_shift(enabled: bool, kelvin: u32) -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Pure integer parameters passed to C++ helper.
         unsafe { sys::renku_shell_set_night_shift(u8::from(enabled), kelvin) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -801,6 +971,7 @@ pub fn set_night_shift(enabled: bool, kelvin: u32) -> bool {
 pub fn set_appearance_mode(mode: u8) -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Pure integer parameter passed to C++ helper.
         unsafe { sys::renku_shell_set_appearance_mode(mode) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -813,6 +984,7 @@ pub fn set_appearance_mode(mode: u8) -> bool {
 pub fn set_accent_color(rgb: u32) -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Pure integer parameter passed to C++ helper.
         unsafe { sys::renku_shell_set_accent_color(rgb) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -825,6 +997,7 @@ pub fn set_accent_color(rgb: u32) -> bool {
 pub fn set_keep_awake(enabled: bool) -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Pure integer parameter passed to C++ helper.
         unsafe { sys::renku_shell_set_keep_awake(u8::from(enabled)) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -835,13 +1008,18 @@ pub fn set_keep_awake(enabled: bool) -> bool {
 }
 
 pub fn set_volume(normalized: f32, muted: bool) -> bool {
+    if !normalized.is_finite() {
+        return false;
+    }
+    let clamped = normalized.clamp(0.0, 1.0);
     #[cfg(target_os = "haiku")]
     {
-        unsafe { sys::renku_shell_set_volume(normalized, u8::from(muted)) == 0 }
+        // SAFETY: Finite normalized scalar passed to C++ helper.
+        unsafe { sys::renku_shell_set_volume(clamped, u8::from(muted)) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
     {
-        let _ = (normalized, muted);
+        let _ = (clamped, muted);
         false
     }
 }
@@ -850,31 +1028,42 @@ pub fn query_status() -> SystemStatus {
     #[cfg(target_os = "haiku")]
     {
         let mut raw = sys::RenkuShellStatusRaw::default();
+        // SAFETY: `raw` is an initialized `#[repr(C)]` struct matching C++ `RenkuShellStatusRaw`.
         if unsafe { sys::renku_shell_query_status(&mut raw) == 0 } {
             let network_kind = match raw.network_kind {
                 1 => NetworkKind::Ethernet,
                 2 => NetworkKind::Wifi,
                 _ => NetworkKind::Unknown,
             };
+            let brightness = if raw.brightness.is_finite() {
+                raw.brightness.clamp(0.0, 1.0)
+            } else {
+                0.75
+            };
+            let volume = if raw.volume.is_finite() {
+                raw.volume.clamp(0.0, 1.0)
+            } else {
+                0.65
+            };
             return SystemStatus {
                 network_kind,
                 wifi_connected: raw.wifi_connected != 0,
-                wifi_label: unsafe { sys::c_buf_to_string(&raw.wifi_label) },
-                wifi_ssid: unsafe { sys::c_buf_to_string(&raw.wifi_ssid) },
+                wifi_label: sys::c_buf_to_string(&raw.wifi_label),
+                wifi_ssid: sys::c_buf_to_string(&raw.wifi_ssid),
                 wifi_signal: (raw.wifi_signal_valid != 0).then_some(raw.wifi_signal.min(100)),
-                wifi_mac: unsafe { sys::c_buf_to_string(&raw.wifi_mac) },
-                ipv4: unsafe { sys::c_buf_to_string(&raw.ipv4) },
+                wifi_mac: sys::c_buf_to_string(&raw.wifi_mac),
+                ipv4: sys::c_buf_to_string(&raw.ipv4),
                 bluetooth_running: raw.bluetooth_running != 0,
-                brightness: raw.brightness,
+                brightness,
                 brightness_supported: raw.brightness_supported != 0,
                 night_shift_enabled: raw.night_shift_enabled != 0,
                 night_shift_kelvin: raw.night_shift_kelvin,
-                volume: raw.volume,
+                volume,
                 muted: raw.muted != 0,
                 audio_available: raw.audio_available != 0,
-                audio_device: unsafe { sys::c_buf_to_string(&raw.audio_device) },
+                audio_device: sys::c_buf_to_string(&raw.audio_device),
                 battery_present: raw.battery_present != 0,
-                battery_percent: raw.battery_percent,
+                battery_percent: raw.battery_percent.min(100),
                 battery_charging: raw.battery_charging != 0,
                 battery_capacity: raw.battery_capacity,
                 battery_full_charge: raw.battery_full_charge,
@@ -889,10 +1078,10 @@ pub fn query_status() -> SystemStatus {
                 display_refresh_hz: raw.display_refresh_hz,
                 media_player_running: raw.media_player_running != 0,
                 media_playing: raw.media_playing != 0,
-                media_title: unsafe { sys::c_buf_to_string(&raw.media_title) },
-                media_author: unsafe { sys::c_buf_to_string(&raw.media_author) },
-                media_album: unsafe { sys::c_buf_to_string(&raw.media_album) },
-                media_uri: unsafe { sys::c_buf_to_string(&raw.media_uri) },
+                media_title: sys::c_buf_to_string(&raw.media_title),
+                media_author: sys::c_buf_to_string(&raw.media_author),
+                media_album: sys::c_buf_to_string(&raw.media_album),
+                media_uri: sys::c_buf_to_string(&raw.media_uri),
                 media_position_us: raw.media_position_us,
                 media_duration_us: raw.media_duration_us,
                 dnd_enabled: raw.dnd_enabled != 0,
@@ -911,7 +1100,9 @@ pub fn decode_media_thumbnail(path: &str, position_us: i64, target_dim: u32) -> 
     {
         let dim = target_dim.clamp(16, 256);
         let cpath = sys::to_cstring(path)?;
-        let mut buf = vec![0u8; (dim as usize) * (dim as usize) * 4];
+        let len = (dim as usize).checked_mul(dim as usize)?.checked_mul(4)?;
+        let mut buf = vec![0u8; len];
+        // SAFETY: `buf` has exact length `dim * dim * 4` bytes and `cpath` is NUL-terminated.
         let rc = unsafe {
             sys::renku_shell_decode_media_thumbnail(
                 cpath.as_ptr(),
@@ -942,6 +1133,7 @@ pub enum MediaAction {
 pub fn media_control(action: MediaAction) -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Pure integer discriminant passed to C++ IPC helper.
         unsafe { sys::renku_shell_media_control(action as i32) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -954,6 +1146,7 @@ pub fn media_control(action: MediaAction) -> bool {
 pub fn media_seek(position_us: i64) -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Pure non-negative integer passed to C++ IPC helper.
         unsafe { sys::renku_shell_media_seek(position_us.max(0)) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -966,6 +1159,7 @@ pub fn media_seek(position_us: i64) -> bool {
 pub fn activate_media_player() -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Zero-argument IPC helper.
         unsafe { sys::renku_shell_activate_media_player() == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -978,6 +1172,7 @@ pub fn list_audio_outputs() -> Vec<AudioOutputDevice> {
     #[cfg(target_os = "haiku")]
     {
         use std::os::raw::{c_char, c_void};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
 
         let mut raw = Vec::new();
         unsafe extern "C" fn collect_audio(
@@ -987,17 +1182,25 @@ pub fn list_audio_outputs() -> Vec<AudioOutputDevice> {
             active: u8,
             user_data: *mut c_void,
         ) {
-            if user_data.is_null() {
-                return;
-            }
-            let out = unsafe { &mut *(user_data as *mut Vec<AudioOutputDevice>) };
-            out.push(AudioOutputDevice {
-                addon,
-                flavor_id,
-                name: unsafe { sys::c_ptr_to_string(name) },
-                active: active != 0,
-            });
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                if user_data.is_null() {
+                    return;
+                }
+                // SAFETY: `user_data` is `&mut raw` passed synchronously to `renku_shell_list_audio_outputs`.
+                let out = unsafe { &mut *(user_data as *mut Vec<AudioOutputDevice>) };
+                if out.len() >= MAX_AUDIO_CALLBACK_ITEMS {
+                    return;
+                }
+                out.push(AudioOutputDevice {
+                    addon,
+                    flavor_id,
+                    // SAFETY: Bridge passes a valid NUL-terminated C string or NULL.
+                    name: unsafe { sys::c_ptr_to_string(name) },
+                    active: active != 0,
+                });
+            }));
         }
+        // SAFETY: `raw` outlives the synchronous C++ callback invocation; callback catches panics.
         unsafe {
             sys::renku_shell_list_audio_outputs(
                 Some(collect_audio),
@@ -1015,6 +1218,7 @@ pub fn list_audio_outputs() -> Vec<AudioOutputDevice> {
 pub fn set_audio_output(addon: i32, flavor_id: i32) -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Pure integer parameters passed to C++ helper.
         unsafe { sys::renku_shell_set_audio_output(addon, flavor_id) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -1030,6 +1234,7 @@ pub fn list_wifi_networks(do_scan: bool) -> Vec<WifiNetwork> {
     #[cfg(target_os = "haiku")]
     {
         use std::os::raw::{c_char, c_void};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
 
         let mut raw = Vec::new();
         unsafe extern "C" fn collect_wifi(
@@ -1041,20 +1246,28 @@ pub fn list_wifi_networks(do_scan: bool) -> Vec<WifiNetwork> {
             auth_mode: u32,
             user_data: *mut c_void,
         ) {
-            if user_data.is_null() {
-                return;
-            }
-            let out = unsafe { &mut *(user_data as *mut Vec<WifiNetwork>) };
-            out.push(WifiNetwork {
-                ssid: unsafe { sys::c_ptr_to_string(ssid) },
-                bssid: unsafe { sys::c_ptr_to_string(bssid) },
-                signal,
-                encrypted: encrypted != 0,
-                connected: connected != 0,
-                auth_label: wifi_auth_mode_label(auth_mode).to_string(),
-            });
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                if user_data.is_null() {
+                    return;
+                }
+                // SAFETY: `user_data` is `&mut raw` passed synchronously to `renku_shell_list_wifi_networks`.
+                let out = unsafe { &mut *(user_data as *mut Vec<WifiNetwork>) };
+                if out.len() >= MAX_WIFI_CALLBACK_ITEMS {
+                    return;
+                }
+                out.push(WifiNetwork {
+                    // SAFETY: Bridge passes valid NUL-terminated C strings or NULL.
+                    ssid: unsafe { sys::c_ptr_to_string(ssid) },
+                    bssid: unsafe { sys::c_ptr_to_string(bssid) },
+                    signal: signal.min(100),
+                    encrypted: encrypted != 0,
+                    connected: connected != 0,
+                    auth_label: wifi_auth_mode_label(auth_mode).to_string(),
+                });
+            }));
         }
 
+        // SAFETY: `raw` outlives the synchronous C++ callback invocation; callback catches panics.
         unsafe {
             sys::renku_shell_list_wifi_networks(
                 u8::from(do_scan),
@@ -1074,7 +1287,7 @@ pub fn list_wifi_networks(do_scan: bool) -> Vec<WifiNetwork> {
 /// Terminates the entire process group headed by `pid` on non-Haiku Unix hosts
 /// (used when a bounded plugin exceeds its timeout so grandchildren do not leak).
 #[cfg(all(unix, not(target_os = "haiku")))]
-pub fn kill_process_group(pid: u32) {
+pub(crate) fn kill_process_group(pid: u32) {
     if let Ok(pgid) = i32::try_from(pid)
         && pgid > 1
     {
@@ -1099,6 +1312,18 @@ pub fn current_euid() -> u32 {
     }
 }
 
+#[cfg(not(target_os = "haiku"))]
+fn is_shell_team_exe_name(name: &str) -> bool {
+    let trimmed = name.trim().trim_end_matches(" (deleted)");
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "renku-control-center"
+            | "renku-notification-center"
+            | "renkucontrolcenter"
+            | "renkunotificationcenter"
+    )
+}
+
 /// Verifies whether `pid` belongs to a live RenkuShell surface process.
 pub fn is_shell_team(pid: i32) -> bool {
     if pid <= 10 {
@@ -1106,6 +1331,7 @@ pub fn is_shell_team(pid: i32) -> bool {
     }
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Pure integer PID passed to C++ `get_team_info` check.
         unsafe { sys::renku_shell_is_team_shell(pid) == 1 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -1114,16 +1340,21 @@ pub fn is_shell_team(pid: i32) -> bool {
         if unsafe { libc::kill(pid, 0) != 0 } {
             return false;
         }
-        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-        let cmdline = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        let matches_shell = |s: &str| {
-            let lower = s.to_ascii_lowercase();
-            lower.contains("renku-control-center")
-                || lower.contains("renku-notification-center")
-                || lower.contains("renkucontrolcenter")
-                || lower.contains("renkunotificationcenter")
-        };
-        matches_shell(&comm) || matches_shell(&cmdline)
+        if let Ok(exe_path) = std::fs::read_link(format!("/proc/{pid}/exe"))
+            && let Some(name) = exe_path.file_name().and_then(|n| n.to_str())
+        {
+            return is_shell_team_exe_name(name);
+        }
+        if let Ok(raw_cmdline) = std::fs::read(format!("/proc/{pid}/cmdline"))
+            && let Some(argv0_bytes) = raw_cmdline.split(|&b| b == 0).next()
+            && let Ok(argv0) = std::str::from_utf8(argv0_bytes)
+            && let Some(name) = std::path::Path::new(argv0)
+                .file_name()
+                .and_then(|n| n.to_str())
+        {
+            return is_shell_team_exe_name(name);
+        }
+        false
     }
 }
 
@@ -1134,6 +1365,7 @@ pub fn dismiss_shell_team(pid: i32) -> bool {
     }
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: `pid` was just verified as a RenkuShell team by `is_shell_team`.
         unsafe { sys::renku_shell_dismiss_team(pid) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -1146,7 +1378,7 @@ pub fn dismiss_shell_team(pid: i32) -> bool {
 fn validate_wifi_password(password: Option<&str>) -> Result<Option<&str>, ()> {
     match password {
         Some(p) if !p.is_empty() => {
-            if p.as_bytes().contains(&0) {
+            if p.len() > MAX_WIFI_PASSWORD_BYTES || p.as_bytes().contains(&0) {
                 Err(())
             } else {
                 Ok(Some(p))
@@ -1175,6 +1407,7 @@ pub fn join_wifi_network(ssid: &str, password: Option<&str>) -> bool {
             None => None,
         };
         let pw_ptr = cpw.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        // SAFETY: `cs` and optional `cpw` remain alive for the synchronous FFI call.
         unsafe { sys::renku_shell_join_wifi_network(cs.as_ptr(), pw_ptr) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -1190,6 +1423,7 @@ pub fn leave_wifi_network(ssid: &str) -> bool {
         let Some(cs) = sys::to_cstring(ssid) else {
             return false;
         };
+        // SAFETY: `cs` is a valid NUL-terminated CString for the duration of the call.
         unsafe { sys::renku_shell_leave_wifi_network(cs.as_ptr()) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -1202,6 +1436,7 @@ pub fn leave_wifi_network(ssid: &str) -> bool {
 pub fn set_bluetooth_enabled(enabled: bool) -> bool {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Pure integer parameter passed to C++ helper.
         unsafe { sys::renku_shell_set_bluetooth_enabled(u8::from(enabled)) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -1217,6 +1452,7 @@ pub fn list_bluetooth_devices(do_scan: bool) -> Vec<BluetoothDeviceInfo> {
     #[cfg(target_os = "haiku")]
     {
         use std::os::raw::{c_char, c_void};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
 
         let mut raw = Vec::new();
         unsafe extern "C" fn collect_bt(
@@ -1226,23 +1462,31 @@ pub fn list_bluetooth_devices(do_scan: bool) -> Vec<BluetoothDeviceInfo> {
             conn_state: u8,
             user_data: *mut c_void,
         ) {
-            if user_data.is_null() {
-                return;
-            }
-            let out = unsafe { &mut *(user_data as *mut Vec<BluetoothDeviceInfo>) };
-            let state = match conn_state {
-                0 => BtConnState::Connected,
-                1 => BtConnState::Connecting,
-                _ => BtConnState::Disconnected,
-            };
-            out.push(BluetoothDeviceInfo {
-                name: unsafe { sys::c_ptr_to_string(name) },
-                address: unsafe { sys::c_ptr_to_string(address) },
-                major_class,
-                state,
-            });
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                if user_data.is_null() {
+                    return;
+                }
+                // SAFETY: `user_data` is `&mut raw` passed synchronously to `renku_shell_list_bluetooth_devices`.
+                let out = unsafe { &mut *(user_data as *mut Vec<BluetoothDeviceInfo>) };
+                if out.len() >= MAX_BT_CALLBACK_ITEMS {
+                    return;
+                }
+                let state = match conn_state {
+                    0 => BtConnState::Connected,
+                    1 => BtConnState::Connecting,
+                    _ => BtConnState::Disconnected,
+                };
+                out.push(BluetoothDeviceInfo {
+                    // SAFETY: Bridge passes valid NUL-terminated C strings or NULL.
+                    name: unsafe { sys::c_ptr_to_string(name) },
+                    address: unsafe { sys::c_ptr_to_string(address) },
+                    major_class,
+                    state,
+                });
+            }));
         }
 
+        // SAFETY: `raw` outlives the synchronous C++ callback invocation; callback catches panics.
         unsafe {
             sys::renku_shell_list_bluetooth_devices(
                 u8::from(do_scan),
@@ -1265,6 +1509,7 @@ pub fn bluetooth_connect(address: &str, connect: bool) -> bool {
         let Some(ca) = sys::to_cstring(address) else {
             return false;
         };
+        // SAFETY: `ca` is a valid NUL-terminated CString for the duration of the call.
         unsafe { sys::renku_shell_bluetooth_connect(ca.as_ptr(), u8::from(connect)) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -1278,11 +1523,13 @@ pub fn install_tray(addon_path: &str) -> Result<(), String> {
     #[cfg(target_os = "haiku")]
     {
         let c = sys::to_cstring(addon_path).ok_or_else(|| "invalid tray path".to_string())?;
+        // SAFETY: `c` is a valid NUL-terminated CString for the duration of the call.
         let rc = unsafe { sys::renku_shell_install_tray(c.as_ptr()) };
         if rc == 0 {
-            return Ok(());
+            Ok(())
+        } else {
+            Err(format!("BDeskbar::AddItem failed with code {rc}"))
         }
-        return Err(format!("BDeskbar::AddItem failed with code {rc}"));
     }
     #[cfg(not(target_os = "haiku"))]
     {
@@ -1294,11 +1541,13 @@ pub fn install_tray(addon_path: &str) -> Result<(), String> {
 pub fn remove_tray() -> Result<(), String> {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: Zero-argument IPC helper.
         let rc = unsafe { sys::renku_shell_remove_tray() };
         if rc == 0 {
-            return Ok(());
+            Ok(())
+        } else {
+            Err(format!("BDeskbar::RemoveItem failed with code {rc}"))
         }
-        return Err(format!("BDeskbar::RemoveItem failed with code {rc}"));
     }
     #[cfg(not(target_os = "haiku"))]
     {
@@ -1311,10 +1560,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wifi_password_with_embedded_nul_is_rejected_not_downgraded() {
+    fn wifi_password_with_embedded_nul_or_excess_length_is_rejected() {
         assert_eq!(validate_wifi_password(None), Ok(None));
         assert_eq!(validate_wifi_password(Some("")), Ok(None));
-        assert_eq!(validate_wifi_password(Some("secret123")), Ok(Some("secret123")));
+        assert_eq!(
+            validate_wifi_password(Some("secret123")),
+            Ok(Some("secret123"))
+        );
         assert_eq!(validate_wifi_password(Some("bad\0pass")), Err(()));
+        let ok_128 = "a".repeat(MAX_WIFI_PASSWORD_BYTES);
+        assert_eq!(
+            validate_wifi_password(Some(&ok_128)),
+            Ok(Some(ok_128.as_str()))
+        );
+        let too_long = "a".repeat(MAX_WIFI_PASSWORD_BYTES + 1);
+        assert_eq!(validate_wifi_password(Some(&too_long)), Err(()));
+    }
+
+    #[test]
+    fn non_finite_brightness_and_volume_are_rejected() {
+        assert!(!set_brightness(f32::NAN));
+        assert!(!set_brightness(f32::INFINITY));
+        assert!(!set_volume(f32::NEG_INFINITY, false));
+    }
+
+    #[cfg(not(target_os = "haiku"))]
+    #[test]
+    fn shell_team_exe_matcher_rejects_unrelated_commands() {
+        assert!(is_shell_team_exe_name("renku-control-center"));
+        assert!(is_shell_team_exe_name("RenkuNotificationCenter"));
+        assert!(is_shell_team_exe_name("renku-control-center (deleted)"));
+        assert!(!is_shell_team_exe_name("grep"));
+        assert!(!is_shell_team_exe_name("vim"));
+        assert!(!is_shell_team_exe_name("grep renku-control-center"));
+    }
+
+    #[cfg(all(unix, not(target_os = "haiku")))]
+    #[test]
+    fn nonblocking_pipe_reader_respects_deadline_when_writer_stays_open() {
+        use std::time::{Duration, Instant};
+
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element stack array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let msg = b"partial-output";
+        // SAFETY: `fds[1]` is the open write end of the pipe.
+        let _ = unsafe { libc::write(fds[1], msg.as_ptr().cast(), msg.len()) };
+
+        let start = Instant::now();
+        let (bytes, timed_out) =
+            read_pipe_bounded_nonblocking(fds[0], 1024, start + Duration::from_millis(45));
+        assert!(timed_out);
+        assert_eq!(bytes, msg);
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // SAFETY: Closing pipe descriptors created above.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
     }
 }

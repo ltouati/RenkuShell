@@ -1,0 +1,592 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+use gpui::{Context, FocusHandle, KeyDownEvent, RenderImage, ScrollDelta, ScrollEvent, Window};
+use image::{Frame, RgbaImage};
+use renku_kit::{HaikuTheme, ScrollBarState};
+use renku_shell::bridge;
+use renku_shell::i18n::Catalog;
+use renku_shell::instance::{dismiss_if_running, pid_file_for};
+use renku_shell::layout::{DndPreset, compute_dnd_until};
+use renku_shell::live_sync::{self, DragGuards, SystemEvents};
+use renku_shell::notifications::{
+    NotificationFilter, NotificationItem, NotificationKind, NotificationSnapshot,
+    VisibleNotificationCard, build_visible_cards, filter_notifications,
+};
+use renku_shell::plugins::{
+    self, ControlWidget, ControlWidgetKind, CustomizedNotifications, ResolvedNotificationAction,
+};
+use renku_shell::status::{SystemStatus, current_unix_secs};
+use smallvec::smallvec;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub(crate) const BASE_DRAWER_WIDTH: f32 = 360.0;
+pub(crate) const BASE_DRAWER_MAX_HEIGHT: f32 = 560.0;
+
+pub(crate) struct NotificationCenterView {
+    pub(crate) theme: HaikuTheme,
+    pub(crate) catalog: Catalog,
+    pub(crate) snapshot: NotificationSnapshot,
+    pub(crate) customized: CustomizedNotifications,
+    pub(crate) visible_cards: Vec<VisibleNotificationCard>,
+    pub(crate) unread_total: usize,
+    pub(crate) important_total: usize,
+    pub(crate) today_widgets: Vec<ControlWidget>,
+    pub(crate) today_expanded: bool,
+    pub(crate) status: SystemStatus,
+    pub(crate) filter: NotificationFilter,
+    pub(crate) show_muted_view: bool,
+    pub(crate) show_dnd_presets: bool,
+    pub(crate) app_icons: HashMap<String, Option<Arc<RenderImage>>>,
+    pub(crate) expanded_groups: HashSet<String>,
+    pub(crate) scrollbar: ScrollBarState,
+    pub(crate) reload_gen: u64,
+    pub(crate) preview_sample: bool,
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) opened_at: Instant,
+    pub(crate) drawer_height: f32,
+    pub(crate) dismiss_on_blur: bool,
+}
+
+impl Drop for NotificationCenterView {
+    fn drop(&mut self) {
+        bridge::system_watcher_stop();
+    }
+}
+
+fn load_icon_render_image(sig: &str, dim: u32) -> Option<Arc<RenderImage>> {
+    if sig.trim().is_empty() {
+        return None;
+    }
+    let bgra = bridge::load_app_icon_bgra(sig, dim)?;
+    let img = RgbaImage::from_raw(dim, dim, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
+}
+
+fn sample_notifications() -> Vec<NotificationItem> {
+    let now = current_unix_secs();
+    vec![
+        NotificationItem {
+            id: 9001,
+            timestamp: now - 45,
+            kind: NotificationKind::Information,
+            group: "Build".to_string(),
+            title: "RenkuOS Build Succeeded".to_string(),
+            content: "x86_64 .hpkg packaged cleanly in 14s.".to_string(),
+            source_sig: "application/x-vnd.RenkuOS-Build".to_string(),
+            source_name: "Build".to_string(),
+            on_click_app: String::new(),
+            read: false,
+        },
+        NotificationItem {
+            id: 9002,
+            timestamp: now - 240,
+            kind: NotificationKind::Important,
+            group: "Mail".to_string(),
+            title: "Urgent: Release Review".to_string(),
+            content: "PR #4 and #5 are ready for sign-off.".to_string(),
+            source_sig: "application/x-vnd.Be-MAIL".to_string(),
+            source_name: "Mail".to_string(),
+            on_click_app: String::new(),
+            read: false,
+        },
+        NotificationItem {
+            id: 9003,
+            timestamp: now - 900,
+            kind: NotificationKind::Information,
+            group: "RenkuOS".to_string(),
+            title: "Welcome to RenkuShell".to_string(),
+            content: "Notification customization rules are active.".to_string(),
+            source_sig: "application/x-vnd.RenkuOS-Shell".to_string(),
+            source_name: "RenkuOS".to_string(),
+            on_click_app: String::new(),
+            read: true,
+        },
+    ]
+}
+
+impl NotificationCenterView {
+    pub(crate) fn new(
+        theme: HaikuTheme,
+        catalog: Catalog,
+        drawer_height: f32,
+        dismiss_on_blur: bool,
+        preview_sample: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let status = SystemStatus {
+            dark_mode: theme.is_dark(),
+            ..Default::default()
+        };
+
+        let mut snapshot = NotificationSnapshot {
+            server_available: true,
+            ..Default::default()
+        };
+        if preview_sample {
+            snapshot.entries = sample_notifications();
+        }
+
+        cx.observe_window_appearance(window, |this, _win, cx| {
+            this.theme = HaikuTheme::from_system();
+            this.status.dark_mode = this.theme.is_dark();
+            cx.notify();
+        })
+        .detach();
+
+        cx.observe_window_activation(window, |this, win, cx| {
+            if this.dismiss_on_blur
+                && !win.is_window_active()
+                && this.opened_at.elapsed() > Duration::from_millis(350)
+            {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        let mut view = Self {
+            theme,
+            catalog,
+            snapshot,
+            customized: CustomizedNotifications::default(),
+            visible_cards: Vec::new(),
+            unread_total: 0,
+            important_total: 0,
+            today_widgets: Vec::new(),
+            today_expanded: true,
+            status,
+            filter: NotificationFilter::All,
+            show_muted_view: false,
+            show_dnd_presets: false,
+            app_icons: HashMap::new(),
+            expanded_groups: HashSet::new(),
+            scrollbar: ScrollBarState::new(),
+            reload_gen: 0,
+            preview_sample,
+            focus_handle,
+            opened_at: Instant::now(),
+            drawer_height,
+            dismiss_on_blur,
+        };
+        view.customized.entries = view.snapshot.entries.clone();
+        view.rebuild_visible_cards();
+        // Load live notifications, plugins, Today widgets, and app icons asynchronously
+        // so opening the drawer never stalls the UI thread.
+        view.reload(cx);
+        view.start_live_sync(cx);
+        view
+    }
+
+    /// Recomputes cached filtered/grouped cards and tab badge counts whenever
+    /// underlying entries, filter, or expanded groups mutate.
+    pub(crate) fn rebuild_visible_cards(&mut self) {
+        self.unread_total = self.customized.entries.iter().filter(|e| !e.read).count();
+        self.important_total = self
+            .customized
+            .entries
+            .iter()
+            .filter(|e| matches!(e.kind, NotificationKind::Important | NotificationKind::Error))
+            .count();
+        let filtered = filter_notifications(&self.customized.entries, self.filter);
+        self.visible_cards = build_visible_cards(&filtered, &self.expanded_groups);
+    }
+
+    fn start_live_sync(&mut self, cx: &mut Context<Self>) {
+        // Subscribe to unified native RenkuOS push events (notifications, DND,
+        // ACPI AC adapter, network, audio, app lifecycle, SDK Today widgets)
+        // plus gentle active-open reconciliation for battery/Wi-Fi/clock/Today.
+        bridge::system_watcher_start();
+        cx.spawn(async move |weak, cx| {
+            let mut last_status_sync = Instant::now();
+            let mut last_widget_sync = Instant::now();
+            let init_dt = bridge::current_local_datetime();
+            let mut last_hm = (init_dt.hour, init_dt.minute, init_dt.day);
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                if weak.upgrade().is_none() {
+                    break;
+                }
+
+                let mut events = bridge::system_watcher_take_events();
+                let cur_dt = bridge::current_local_datetime();
+                let cur_hm = (cur_dt.hour, cur_dt.minute, cur_dt.day);
+                let clock_changed = cur_hm != last_hm;
+                if clock_changed {
+                    last_hm = cur_hm;
+                }
+
+                if last_status_sync.elapsed() >= Duration::from_secs(2) {
+                    events.0 |= SystemEvents::PERIODIC.0;
+                }
+                if events.is_empty() && !clock_changed {
+                    continue;
+                }
+
+                if events.intersects(SystemEvents::NOTIFICATIONS) {
+                    last_status_sync = Instant::now();
+                    last_widget_sync = Instant::now();
+                    let alive = weak
+                        .update(cx, |this, cx| {
+                            this.reload(cx);
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                    continue;
+                }
+
+                let refresh_widgets =
+                    live_sync::should_refresh_widgets(events, last_widget_sync.elapsed());
+                last_status_sync = Instant::now();
+                if refresh_widgets {
+                    last_widget_sync = Instant::now();
+                }
+
+                let existing = if events.intersects(SystemEvents::WIDGETS) {
+                    weak.read_with(cx, |this, _| (this.reload_gen, this.snapshot.entries.clone()))
+                        .ok()
+                } else {
+                    None
+                };
+
+                let bg = cx.background_executor().spawn(async move {
+                    let status = bridge::query_status();
+                    let today = if refresh_widgets {
+                        Some(plugins::load_today_widgets())
+                    } else {
+                        None
+                    };
+                    let custom = existing
+                        .as_ref()
+                        .map(|(gen_id, entries)| (*gen_id, plugins::customize_notifications(entries)));
+                    (status, today, custom)
+                });
+                let (mut incoming_status, incoming_today, incoming_custom) = bg.await;
+
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        incoming_status.dark_mode = this.theme.is_dark();
+                        let diff = live_sync::reconcile_status(
+                            &mut this.status,
+                            incoming_status,
+                            &DragGuards::default(),
+                        );
+                        let mut widgets_changed = false;
+                        if let Some(next_today) = incoming_today {
+                            widgets_changed = live_sync::reconcile_widgets(
+                                &mut this.today_widgets,
+                                next_today,
+                                &HashSet::new(),
+                            );
+                        }
+                        if let Some((gen_id, updated_custom)) = incoming_custom
+                            && this.reload_gen == gen_id
+                            && updated_custom != this.customized
+                        {
+                            this.customized = updated_custom;
+                            this.rebuild_visible_cards();
+                            widgets_changed = true;
+                        }
+                        if diff.changed || widgets_changed || clock_changed {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
+        self.reload_gen = self.reload_gen.wrapping_add(1);
+        let gen_token = self.reload_gen;
+        let preview_sample = self.preview_sample;
+        let cached_sigs: HashSet<String> = self.app_icons.keys().cloned().collect();
+        let bg = cx.background_executor().spawn(async move {
+            let mut snapshot = bridge::query_notifications();
+            if preview_sample && snapshot.entries.is_empty() {
+                snapshot.entries = sample_notifications();
+                snapshot.server_available = true;
+            }
+            let customized = plugins::customize_notifications(&snapshot.entries);
+            let today_widgets = plugins::load_today_widgets();
+            let status = bridge::query_status();
+            let mut new_icons = Vec::new();
+            let mut seen = cached_sigs;
+            for e in &snapshot.entries {
+                let sig = e.source_sig.trim();
+                if !sig.is_empty() && seen.insert(sig.to_string()) {
+                    new_icons.push((sig.to_string(), load_icon_render_image(sig, 24)));
+                }
+            }
+            if snapshot.unread_count > 0 {
+                let _ = bridge::mark_notifications_read();
+            }
+            (snapshot, customized, today_widgets, status, new_icons)
+        });
+        cx.spawn(async move |weak, cx| {
+            let (snapshot, customized, today_widgets, mut status, new_icons) = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.reload_gen != gen_token {
+                    return;
+                }
+                status.dark_mode = this.theme.is_dark();
+                this.snapshot = snapshot;
+                this.customized = customized;
+                this.today_widgets = today_widgets;
+                this.status = status;
+                for (sig, icon) in new_icons {
+                    this.app_icons.insert(sig, icon);
+                }
+                this.rebuild_visible_cards();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_dnd_preset(&mut self, preset: DndPreset, cx: &mut Context<Self>) {
+        let now = current_unix_secs();
+        let (h, m) = bridge::current_local_hm();
+        let (enabled, until) = compute_dnd_until(preset, now, h, m);
+        self.snapshot.dnd = enabled;
+        self.snapshot.dnd_until = until;
+        self.status.dnd_enabled = enabled;
+        self.status.dnd_until = until;
+        self.show_dnd_presets = false;
+        cx.notify();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = bridge::set_dnd_until(enabled, until);
+            })
+            .detach();
+    }
+
+    pub(crate) fn dismiss_group(&mut self, group: String, cx: &mut Context<Self>) {
+        self.snapshot.entries.retain(|e| e.group != group);
+        self.customized.entries.retain(|e| e.group != group);
+        self.expanded_groups.remove(&group);
+        self.reload_gen = self.reload_gen.wrapping_add(1);
+        let gen_token = self.reload_gen;
+        let entries_snapshot = self.snapshot.entries.clone();
+        self.rebuild_visible_cards();
+        cx.notify();
+        let bg = cx.background_executor().spawn(async move {
+            let _ = bridge::dismiss_group(&group);
+            plugins::customize_notifications(&entries_snapshot)
+        });
+        cx.spawn(async move |weak, cx| {
+            let customized = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.reload_gen == gen_token {
+                    this.customized = customized;
+                    this.rebuild_visible_cards();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn mute_app(&mut self, app_key: String, cx: &mut Context<Self>) {
+        if app_key.is_empty() {
+            return;
+        }
+        if !self.snapshot.muted_apps.contains(&app_key) {
+            self.snapshot.muted_apps.push(app_key.clone());
+        }
+        self.snapshot
+            .entries
+            .retain(|e| e.source_sig != app_key && e.group != app_key);
+        self.customized
+            .entries
+            .retain(|e| e.source_sig != app_key && e.group != app_key);
+        self.reload_gen = self.reload_gen.wrapping_add(1);
+        let gen_token = self.reload_gen;
+        let entries_snapshot = self.snapshot.entries.clone();
+        self.rebuild_visible_cards();
+        cx.notify();
+        let bg = cx.background_executor().spawn(async move {
+            let _ = bridge::set_app_muted(&app_key, true, true);
+            plugins::customize_notifications(&entries_snapshot)
+        });
+        cx.spawn(async move |weak, cx| {
+            let customized = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.reload_gen == gen_token {
+                    this.customized = customized;
+                    this.rebuild_visible_cards();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn unmute_app(&mut self, app_key: String, cx: &mut Context<Self>) {
+        self.snapshot.muted_apps.retain(|a| a != &app_key);
+        if self.snapshot.muted_apps.is_empty() {
+            self.show_muted_view = false;
+        }
+        cx.notify();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = bridge::set_app_muted(&app_key, false, false);
+            })
+            .detach();
+    }
+
+    pub(crate) fn launch_notification(&mut self, id: i64, sig: String, cx: &mut Context<Self>) {
+        if bridge::launch_app_by_signature(&sig) {
+            self.dismiss_entry(id, cx);
+            cx.quit();
+        }
+    }
+
+    pub(crate) fn clear_all(&mut self, cx: &mut Context<Self>) {
+        self.reload_gen = self.reload_gen.wrapping_add(1);
+        self.snapshot.entries.clear();
+        self.customized = CustomizedNotifications::default();
+        self.snapshot.unread_count = 0;
+        self.expanded_groups.clear();
+        self.scrollbar.offset = 0;
+        self.rebuild_visible_cards();
+        cx.notify();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = bridge::clear_notifications();
+            })
+            .detach();
+    }
+
+    pub(crate) fn dismiss_entry(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.reload_gen = self.reload_gen.wrapping_add(1);
+        self.snapshot.entries.retain(|e| e.id != id);
+        self.customized.entries.retain(|e| e.id != id);
+        self.customized.styles.remove(&id);
+        self.rebuild_visible_cards();
+        cx.notify();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = bridge::dismiss_notification(id);
+            })
+            .detach();
+    }
+
+    pub(crate) fn run_custom_action(
+        &mut self,
+        notif_id: i64,
+        action: ResolvedNotificationAction,
+        cx: &mut Context<Self>,
+    ) {
+        let bg = cx
+            .background_executor()
+            .spawn(async move { plugins::invoke_notification_action(&action, notif_id) });
+        cx.spawn(async move |weak, cx| {
+            let should_dismiss = bg.await;
+            if should_dismiss {
+                let _ = weak.update(cx, |this, cx| {
+                    this.dismiss_entry(notif_id, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_group(&mut self, group: String, cx: &mut Context<Self>) {
+        if !self.expanded_groups.remove(&group) {
+            self.expanded_groups.insert(group);
+        }
+        self.rebuild_visible_cards();
+        cx.notify();
+    }
+
+    pub(crate) fn set_filter(&mut self, filter: NotificationFilter, cx: &mut Context<Self>) {
+        self.show_muted_view = false;
+        self.filter = filter;
+        self.scrollbar.offset = 0;
+        self.rebuild_visible_cards();
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_today_widget(&mut self, widget_id: String, cx: &mut Context<Self>) {
+        let Some(widget) = self.today_widgets.iter().find(|w| w.id == widget_id) else {
+            return;
+        };
+        let path = widget.plugin_path.clone();
+        let surface = widget.surface;
+        let action_id = if widget.kind == ControlWidgetKind::Toggle {
+            "toggle"
+        } else {
+            "trigger"
+        };
+        let bg = cx.background_executor().spawn(async move {
+            plugins::invoke_widget_action_with_surface(&path, action_id, None, surface)
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Some(updated) = bg.await {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(slot) = this.today_widgets.iter_mut().find(|w| w.id == widget_id) {
+                        *slot = updated;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn on_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                dismiss_if_running(&pid_file_for("control-center"));
+                cx.quit();
+            }
+            "up" => {
+                self.scrollbar.scroll_by(-1);
+                cx.notify();
+            }
+            "down" => {
+                self.scrollbar.scroll_by(1);
+                cx.notify();
+            }
+            "r" if event.keystroke.modifiers.control || event.keystroke.modifiers.alt => {
+                self.reload(cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn on_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dy = match event.delta {
+            ScrollDelta::Lines(p) => -p.y.round() as isize,
+            ScrollDelta::Pixels(p) => -(f32::from(p.y) / 36.0).round() as isize,
+        };
+        if dy != 0 {
+            self.scrollbar.scroll_by(dy);
+            cx.notify();
+        }
+    }
+}

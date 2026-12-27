@@ -167,7 +167,7 @@ fn open_regular_file_nofollow(path: &Path) -> Option<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let f = opts.open(path).ok()?;
     if !f.metadata().ok()?.file_type().is_file() {
@@ -177,6 +177,21 @@ fn open_regular_file_nofollow(path: &Path) -> Option<File> {
 }
 
 fn decode_encoded_image_thumb(bytes: &[u8], target_dim: u32) -> Option<Arc<RenderImage>> {
+    // Pre-decode header dimension & RGBA pixel-budget check before allocating decode buffers.
+    let probe = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (hdr_w, hdr_h) = probe.into_dimensions().ok()?;
+    let rgba_bytes = (hdr_w as u64).checked_mul(hdr_h as u64)?.checked_mul(4)?;
+    if hdr_w == 0
+        || hdr_h == 0
+        || hdr_w > MAX_DECODE_DIM
+        || hdr_h > MAX_DECODE_DIM
+        || rgba_bytes > MAX_DECODE_ALLOC
+    {
+        return None;
+    }
+
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -186,7 +201,7 @@ fn decode_encoded_image_thumb(bytes: &[u8], target_dim: u32) -> Option<Arc<Rende
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
     reader.limits(limits);
     let dyn_img = reader.decode().ok()?;
-    let rgba = dyn_img.to_rgba8();
+    let rgba = dyn_img.into_rgba8();
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 || w > MAX_DECODE_DIM || h > MAX_DECODE_DIM {
         return None;
@@ -262,11 +277,23 @@ fn decode_id3_text(payload: &[u8]) -> Option<String> {
         }
         _ => return None,
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let clean: String = raw
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .take(128)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if clean.is_empty() {
         None
     } else {
-        Some(trimmed.to_string())
+        Some(clean)
     }
 }
 
@@ -317,11 +344,9 @@ pub fn extract_id3v2_metadata(bytes: &[u8]) -> Id3v2Metadata<'_> {
         let Some(ext_len) = (if major == 4 {
             read_synchsafe_u32(&bytes[pos..pos + 4])
         } else {
-            Some(
-                u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-                    as usize
-                    + 4,
-            )
+            (u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize)
+                .checked_add(4)
         }) else {
             return meta;
         };
@@ -415,6 +440,7 @@ fn load_embedded_audio_preview(media_path: &Path, target_dim: u32) -> MediaPrevi
     let Some(mut f) = open_regular_file_nofollow(media_path) else {
         return preview;
     };
+    let file_len = f.metadata().ok().map(|m| m.len()).unwrap_or(0);
     let mut hdr = [0u8; 10];
     if f.read_exact(&mut hdr).is_err() || &hdr[0..3] != b"ID3" {
         return preview;
@@ -422,8 +448,9 @@ fn load_embedded_audio_preview(media_path: &Path, target_dim: u32) -> MediaPrevi
     let Some(tag_size) = read_synchsafe_u32(&hdr[6..10]) else {
         return preview;
     };
-    let to_read = (tag_size as u64).min(MAX_ARTWORK_BYTES) as usize;
-    let mut buf = Vec::with_capacity(10 + to_read);
+    let available = file_len.saturating_sub(10);
+    let to_read = (tag_size as u64).min(available).min(MAX_ARTWORK_BYTES) as usize;
+    let mut buf = Vec::with_capacity(10usize.saturating_add(to_read));
     buf.extend_from_slice(&hdr);
     if f.take(to_read as u64).read_to_end(&mut buf).is_err() {
         return preview;
@@ -440,6 +467,10 @@ fn load_embedded_audio_preview(media_path: &Path, target_dim: u32) -> MediaPrevi
 
 fn load_folder_artwork(media_path: &Path, target_dim: u32) -> Option<Arc<RenderImage>> {
     let parent = media_path.parent()?;
+    let parent_meta = std::fs::symlink_metadata(parent).ok()?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return None;
+    }
     for name in FOLDER_ART_NAMES {
         let cand = parent.join(name);
         let Some(mut f) = open_regular_file_nofollow(&cand) else {
@@ -702,5 +733,44 @@ mod tests {
             assert!(dev_prev.thumbnail.is_none());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitizes_bidi_id3_text_and_rejects_oversized_rgba_and_ext_hdr_overflow() {
+        // 3000x3000 PNG fits MAX_DECODE_DIM (4096) individually, yet 3000*3000*4 = 36 MiB > MAX_DECODE_ALLOC (32 MiB)!
+        let mut bomb_png = Vec::new();
+        RgbaImage::new(3000, 3000)
+            .write_to(&mut Cursor::new(&mut bomb_png), image::ImageFormat::Png)
+            .unwrap();
+        assert!(
+            decode_encoded_image_thumb(&bomb_png, 64).is_none(),
+            "36 MiB RGBA PNG must be rejected before decode by pre-decode pixel budget"
+        );
+
+        // ID3v2.3 extended header with u32::MAX must not overflow
+        let mut overflow_tag = Vec::new();
+        overflow_tag.extend_from_slice(b"ID3\x03\x00\x40");
+        overflow_tag.extend_from_slice(&make_synchsafe(16));
+        overflow_tag.extend_from_slice(&u32::MAX.to_be_bytes());
+        overflow_tag.extend_from_slice(&[0u8; 12]);
+        assert_eq!(extract_id3v2_metadata(&overflow_tag), Id3v2Metadata::default());
+
+        // Control and BiDi chars stripped from ID3 text frames
+        let tit2 = format!("\x03Track\u{202E}\x07Name\n{}", "a".repeat(200));
+        let mut body = Vec::new();
+        body.extend_from_slice(b"TIT2");
+        body.extend_from_slice(&(tit2.len() as u32).to_be_bytes());
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(tit2.as_bytes());
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"ID3\x03\x00\x00");
+        tag.extend_from_slice(&make_synchsafe(body.len() as u32));
+        tag.extend_from_slice(&body);
+        let parsed = extract_id3v2_metadata(&tag);
+        let title = parsed.title.expect("sanitized title");
+        assert!(!title.contains('\u{202E}'));
+        assert!(!title.contains('\x07'));
+        assert!(!title.contains('\n'));
+        assert!(title.chars().count() <= 128);
     }
 }

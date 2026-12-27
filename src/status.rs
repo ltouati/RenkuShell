@@ -246,12 +246,11 @@ impl SystemStatus {
     }
 }
 
-/// Formats today's local date header naturally for the active locale without
-/// external timezone crates.
+/// Formats today's local date header naturally for the active locale using the
+/// OS local clock (falling back to UTC civil calculation on non-Haiku hosts).
 pub fn format_today_header(catalog: &Catalog) -> String {
-    let mut now: libc::time_t = 0;
-    let tm = local_tm(&mut now);
-    format_date_parts(tm.wday, tm.mon, tm.mday, catalog)
+    let dt = crate::bridge::current_local_datetime();
+    format_date_parts(dt.wday % 7, (dt.month as usize).saturating_sub(1), dt.day as i32, catalog)
 }
 
 /// Pure locale-aware calendar date formatter (`wday`: 0=Sunday..6=Saturday,
@@ -511,33 +510,6 @@ pub fn current_unix_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-struct SimpleTm {
-    wday: usize,
-    mon: usize,
-    mday: i32,
-}
-
-fn local_tm(_now: &mut libc::time_t) -> SimpleTm {
-    // Pure calendar calculation from UTC/local Unix timestamp (Howard Hinnant's
-    // civil-from-days algorithm) so this module stays `#![forbid(unsafe_code)]`.
-    let secs = current_unix_secs();
-    let days = secs.div_euclid(86_400);
-    let wday = (days + 4).rem_euclid(7) as usize;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as i32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as usize;
-    SimpleTm {
-        wday,
-        mon: m.saturating_sub(1),
-        mday: d,
-    }
 }
 
 #[cfg(test)]

@@ -671,15 +671,20 @@ pub fn dispatch_customizer<C: NotificationCustomizer>(
             }
             "--action" if i + 1 < args.len() => {
                 let action_id = &args[i + 1];
-                let mut notif_id: i64 = 0;
+                let mut notif_id: Option<i64> = None;
                 let mut j = i + 2;
                 while j + 1 < args.len() {
                     if args[j] == "--id" {
-                        notif_id = args[j + 1].parse::<i64>().unwrap_or(0);
+                        notif_id = Some(
+                            args[j + 1]
+                                .parse::<i64>()
+                                .map_err(|_| format!("invalid --id value '{}'", args[j + 1]))?,
+                        );
                         break;
                     }
                     j += 1;
                 }
+                let notif_id = notif_id.ok_or_else(|| "missing required --id argument".to_string())?;
                 let outcome = customizer.on_action(action_id, notif_id)?;
                 return Ok(outcome.to_json());
             }
@@ -692,12 +697,13 @@ pub fn dispatch_customizer<C: NotificationCustomizer>(
 /// Main entrypoint for a Notification Center customizer binary.
 pub fn run_notification_customizer<C: NotificationCustomizer>(customizer: C) {
     let args: Vec<String> = std::env::args().collect();
-    let mut stdin_buf = String::new();
+    let mut stdin_bytes = Vec::new();
     if args.iter().any(|a| a == "--customize") {
         let _ = std::io::stdin()
             .take(256 * 1024)
-            .read_to_string(&mut stdin_buf);
+            .read_to_end(&mut stdin_bytes);
     }
+    let stdin_buf = String::from_utf8_lossy(&stdin_bytes);
     match dispatch_customizer(&customizer, &args, &stdin_buf) {
         Ok(out) => {
             if !out.is_empty() {
@@ -712,8 +718,11 @@ pub fn run_notification_customizer<C: NotificationCustomizer>(customizer: C) {
 }
 
 // ---------------------------------------------------------------------------
-// Zero-dependency JSON encoder & minimal object-array parser
+// Zero-dependency RFC 8259 JSON encoder & O(N) recursive-descent parser
 // ---------------------------------------------------------------------------
+
+const MAX_JSON_DEPTH: usize = 32;
+const MAX_PARSED_RECORDS: usize = 512;
 
 fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -722,6 +731,8 @@ fn json_str(s: &str) -> String {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -733,184 +744,421 @@ fn json_str(s: &str) -> String {
     out
 }
 
-/// Parses a JSON array of notification record objects without external crates.
-pub fn parse_notification_records(input: &str) -> Vec<NotificationRecord> {
-    let mut records = Vec::new();
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'{'
-            && let Some((obj_slice, next_i)) = extract_balanced_object(input, i)
+struct JsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
         {
-            if let Some(rec) = parse_single_record(obj_slice) {
-                records.push(rec);
-            }
-            i = next_i;
-            continue;
+            self.pos += 1;
         }
-        i += 1;
     }
-    records
-}
 
-fn extract_balanced_object(s: &str, start: usize) -> Option<(&str, usize)> {
-    let bytes = s.as_bytes();
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut escape = false;
-    let mut i = start;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if escape {
-                escape = false;
-            } else if b == b'\\' {
-                escape = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn eat(&mut self, expected: u8) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
         } else {
+            false
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Option<u32> {
+        if self.pos + 4 > self.bytes.len() {
+            return None;
+        }
+        let s = self.src.get(self.pos..self.pos + 4)?;
+        let val = u32::from_str_radix(s, 16).ok()?;
+        self.pos += 4;
+        Some(val)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if !self.eat(b'"') {
+            return None;
+        }
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
             match b {
-                b'"' => in_str = true,
-                b'{' => depth += 1,
-                b'}' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Some((&s[start..=i], i + 1));
-                    }
+                b'"' => {
+                    self.pos += 1;
+                    return Some(out);
                 }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn parse_single_record(obj: &str) -> Option<NotificationRecord> {
-    let id = extract_i64_field(obj, "id")?;
-    Some(NotificationRecord {
-        id,
-        timestamp: extract_i64_field(obj, "timestamp").unwrap_or(0),
-        kind: extract_str_field(obj, "kind").unwrap_or_default(),
-        group: extract_str_field(obj, "group").unwrap_or_default(),
-        title: extract_str_field(obj, "title").unwrap_or_default(),
-        content: extract_str_field(obj, "content").unwrap_or_default(),
-        source_sig: extract_str_field(obj, "source_sig").unwrap_or_default(),
-        source_name: extract_str_field(obj, "source_name").unwrap_or_default(),
-        read: extract_bool_field(obj, "read").unwrap_or(false),
-    })
-}
-
-fn find_field_value_start(obj: &str, key: &str) -> Option<usize> {
-    let needle = format!("\"{key}\"");
-    let bytes = obj.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    let mut escape = false;
-    while i < bytes.len() {
-        if !in_str && bytes[i] == b'"' && obj[i..].starts_with(&needle) {
-            let mut j = i + needle.len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b':' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                return Some(j);
-            }
-        }
-        let b = bytes[i];
-        if in_str {
-            if escape {
-                escape = false;
-            } else if b == b'\\' {
-                escape = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-        } else if b == b'"' {
-            in_str = true;
-        }
-        i += 1;
-    }
-    None
-}
-
-fn extract_str_field(obj: &str, key: &str) -> Option<String> {
-    let start = find_field_value_start(obj, key)?;
-    let rest = &obj[start..];
-    if !rest.starts_with('"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut chars = rest[1..].chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    if hex.len() == 4
-                        && let Ok(code) = u32::from_str_radix(&hex, 16)
-                    {
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            // High surrogate: consume paired low surrogate `\uDC00..\uDFFF`.
-                            let mut clone_it = chars.clone();
-                            if clone_it.next() == Some('\\') && clone_it.next() == Some('u') {
-                                let lo_hex: String = clone_it.by_ref().take(4).collect();
-                                if lo_hex.len() == 4
-                                    && let Ok(lo) = u32::from_str_radix(&lo_hex, 16)
-                                    && (0xDC00..=0xDFFF).contains(&lo)
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0c'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.bytes.get(self.pos) == Some(&b'\\')
+                                    && self.bytes.get(self.pos + 1) == Some(&b'u')
                                 {
-                                    let combined =
-                                        0x10000 + (((code - 0xD800) << 10) | (lo - 0xDC00));
-                                    if let Some(c) = char::from_u32(combined) {
-                                        out.push(c);
-                                        chars = clone_it;
+                                    let saved = self.pos;
+                                    self.pos += 2;
+                                    if let Some(lo) = self.parse_hex4()
+                                        && (0xDC00..=0xDFFF).contains(&lo)
+                                    {
+                                        let combined =
+                                            0x10000 + (((code - 0xD800) << 10) | (lo - 0xDC00));
+                                        if let Some(c) = char::from_u32(combined) {
+                                            out.push(c);
+                                        }
+                                    } else {
+                                        self.pos = saved;
+                                        out.push(char::REPLACEMENT_CHARACTER);
                                     }
+                                } else {
+                                    out.push(char::REPLACEMENT_CHARACTER);
                                 }
+                            } else if let Some(c) = char::from_u32(code) {
+                                out.push(c);
+                            } else {
+                                out.push(char::REPLACEMENT_CHARACTER);
                             }
-                        } else if let Some(c) = char::from_u32(code) {
-                            out.push(c);
                         }
+                        _ => return None,
                     }
                 }
-                other => out.push(other),
-            },
-            c => out.push(c),
+                0x00..=0x1F => return None,
+                _ => {
+                    let start = self.pos;
+                    while self.pos < self.bytes.len()
+                        && self.bytes[self.pos] != b'"'
+                        && self.bytes[self.pos] != b'\\'
+                        && self.bytes[self.pos] >= 0x20
+                    {
+                        self.pos += 1;
+                    }
+                    out.push_str(self.src.get(start..self.pos)?);
+                }
+            }
         }
-    }
-    None
-}
-
-fn extract_i64_field(obj: &str, key: &str) -> Option<i64> {
-    let start = find_field_value_start(obj, key)?;
-    let rest = &obj[start..];
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit() && c != '-')
-        .unwrap_or(rest.len());
-    rest[..end].parse::<i64>().ok()
-}
-
-fn extract_bool_field(obj: &str, key: &str) -> Option<bool> {
-    let start = find_field_value_start(obj, key)?;
-    let rest = &obj[start..];
-    if rest.starts_with("true") {
-        Some(true)
-    } else if rest.starts_with("false") {
-        Some(false)
-    } else {
         None
     }
+
+    fn parse_i64(&mut self) -> Option<i64> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while let Some(b) = self.peek()
+            && b.is_ascii_digit()
+        {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return None;
+        }
+        self.src.get(start..self.pos)?.parse::<i64>().ok()
+    }
+
+    fn parse_bool(&mut self) -> Option<bool> {
+        if self.src.get(self.pos..)?.starts_with("true") {
+            self.pos += 4;
+            Some(true)
+        } else if self.src.get(self.pos..)?.starts_with("false") {
+            self.pos += 5;
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > MAX_JSON_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => {
+                self.parse_string()?;
+                Some(())
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.eat(b'}') {
+                    return Some(());
+                }
+                loop {
+                    self.skip_ws();
+                    self.parse_string()?;
+                    self.skip_ws();
+                    if !self.eat(b':') {
+                        return None;
+                    }
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    return self.eat(b'}').then_some(());
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.eat(b']') {
+                    return Some(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    return self.eat(b']').then_some(());
+                }
+            }
+            b't' => {
+                if self.src.get(self.pos..)?.starts_with("true") {
+                    self.pos += 4;
+                    Some(())
+                } else {
+                    None
+                }
+            }
+            b'f' => {
+                if self.src.get(self.pos..)?.starts_with("false") {
+                    self.pos += 5;
+                    Some(())
+                } else {
+                    None
+                }
+            }
+            b'n' => {
+                if self.src.get(self.pos..)?.starts_with("null") {
+                    self.pos += 4;
+                    Some(())
+                } else {
+                    None
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                if self.peek() == Some(b'-') {
+                    self.pos += 1;
+                }
+                let start = self.pos;
+                while let Some(b) = self.peek()
+                    && b.is_ascii_digit()
+                {
+                    self.pos += 1;
+                }
+                if self.pos == start {
+                    return None;
+                }
+                if self.eat(b'.') {
+                    let frac = self.pos;
+                    while let Some(b) = self.peek()
+                        && b.is_ascii_digit()
+                    {
+                        self.pos += 1;
+                    }
+                    if self.pos == frac {
+                        return None;
+                    }
+                }
+                if matches!(self.peek(), Some(b'e' | b'E')) {
+                    self.pos += 1;
+                    if matches!(self.peek(), Some(b'+' | b'-')) {
+                        self.pos += 1;
+                    }
+                    let exp = self.pos;
+                    while let Some(b) = self.peek()
+                        && b.is_ascii_digit()
+                    {
+                        self.pos += 1;
+                    }
+                    if self.pos == exp {
+                        return None;
+                    }
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_record_object(&mut self) -> Option<NotificationRecord> {
+        self.skip_ws();
+        if !self.eat(b'{') {
+            return None;
+        }
+        let mut id: Option<i64> = None;
+        let mut timestamp: i64 = 0;
+        let mut kind = String::new();
+        let mut group = String::new();
+        let mut title = String::new();
+        let mut content = String::new();
+        let mut source_sig = String::new();
+        let mut source_name = String::new();
+        let mut read = false;
+
+        self.skip_ws();
+        if !self.eat(b'}') {
+            loop {
+                self.skip_ws();
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if !self.eat(b':') {
+                    return None;
+                }
+                self.skip_ws();
+                match key.as_str() {
+                    "id" => {
+                        if let Some(v) = self.parse_i64() {
+                            id = Some(v);
+                        } else {
+                            self.skip_value(1)?;
+                        }
+                    }
+                    "timestamp" => {
+                        if let Some(v) = self.parse_i64() {
+                            timestamp = v;
+                        } else {
+                            self.skip_value(1)?;
+                        }
+                    }
+                    "kind" => {
+                        if self.peek() == Some(b'"') {
+                            kind = self.parse_string()?;
+                        } else {
+                            self.skip_value(1)?;
+                        }
+                    }
+                    "group" => {
+                        if self.peek() == Some(b'"') {
+                            group = self.parse_string()?;
+                        } else {
+                            self.skip_value(1)?;
+                        }
+                    }
+                    "title" => {
+                        if self.peek() == Some(b'"') {
+                            title = self.parse_string()?;
+                        } else {
+                            self.skip_value(1)?;
+                        }
+                    }
+                    "content" => {
+                        if self.peek() == Some(b'"') {
+                            content = self.parse_string()?;
+                        } else {
+                            self.skip_value(1)?;
+                        }
+                    }
+                    "source_sig" => {
+                        if self.peek() == Some(b'"') {
+                            source_sig = self.parse_string()?;
+                        } else {
+                            self.skip_value(1)?;
+                        }
+                    }
+                    "source_name" => {
+                        if self.peek() == Some(b'"') {
+                            source_name = self.parse_string()?;
+                        } else {
+                            self.skip_value(1)?;
+                        }
+                    }
+                    "read" => {
+                        if let Some(v) = self.parse_bool() {
+                            read = v;
+                        } else {
+                            self.skip_value(1)?;
+                        }
+                    }
+                    _ => {
+                        self.skip_value(1)?;
+                    }
+                }
+                self.skip_ws();
+                if self.eat(b',') {
+                    continue;
+                }
+                if !self.eat(b'}') {
+                    return None;
+                }
+                break;
+            }
+        }
+
+        Some(NotificationRecord {
+            id: id?,
+            timestamp,
+            kind,
+            group,
+            title,
+            content,
+            source_sig,
+            source_name,
+            read,
+        })
+    }
+
+    fn parse_records_array(&mut self) -> Vec<NotificationRecord> {
+        let mut records = Vec::new();
+        self.skip_ws();
+        if !self.eat(b'[') {
+            return records;
+        }
+        self.skip_ws();
+        if self.eat(b']') {
+            return records;
+        }
+        while records.len() < MAX_PARSED_RECORDS {
+            self.skip_ws();
+            if self.peek() == Some(b'{') {
+                let Some(rec) = self.parse_record_object() else {
+                    break;
+                };
+                records.push(rec);
+            } else if self.skip_value(1).is_none() {
+                break;
+            }
+            self.skip_ws();
+            if self.eat(b',') {
+                continue;
+            }
+            break;
+        }
+        records
+    }
+}
+
+/// Parses a JSON array of notification record objects in O(N) time without
+/// external crates.
+pub fn parse_notification_records(input: &str) -> Vec<NotificationRecord> {
+    JsonParser::new(input).parse_records_array()
 }
 
 #[cfg(test)]
@@ -1068,5 +1316,51 @@ mod tests {
         let minimal = NotificationCustomization::for_id(7).to_json();
         assert!(!minimal.contains("\"pinned\""));
         assert!(!minimal.contains("\"hidden\""));
+    }
+
+    #[test]
+    fn parser_ignores_spoofed_fields_in_strings_and_nested_objects() {
+        let stdin = r#"[{"meta":{"id":999,"title":"fake"},"content":"see \"id\":888 and {\"id\":777}","id":42,"timestamp":123,"kind":"info","group":"CI","title":"Real","source_sig":"app/ci","source_name":"CI","read":true}]"#;
+        let parsed = parse_notification_records(stdin);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, 42);
+        assert_eq!(parsed[0].title, "Real");
+        assert_eq!(parsed[0].content, "see \"id\":888 and {\"id\":777}");
+        assert!(parsed[0].read);
+    }
+
+    #[test]
+    fn parser_rejects_excessive_nesting_without_stack_overflow() {
+        let deep = format!(
+            "[{{\"extra\":{}{},\"id\":1}}]",
+            "[".repeat(128),
+            "]".repeat(128)
+        );
+        let parsed = parse_notification_records(&deep);
+        assert!(parsed.is_empty());
+    }
+
+    #[test]
+    fn customizer_action_rejects_missing_or_invalid_id() {
+        let c = DemoCustomizer;
+        let missing = dispatch_customizer(
+            &c,
+            &["bin".into(), "--action".into(), "open-log".into()],
+            "",
+        );
+        assert!(missing.is_err());
+
+        let invalid = dispatch_customizer(
+            &c,
+            &[
+                "bin".into(),
+                "--action".into(),
+                "open-log".into(),
+                "--id".into(),
+                "not-a-number".into(),
+            ],
+            "",
+        );
+        assert!(invalid.is_err());
     }
 }

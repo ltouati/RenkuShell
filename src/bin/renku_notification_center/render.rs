@@ -1,557 +1,31 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
-//! RenkuOS Persistent Notification Center — borderless floating GPUI drawer
-//! anchored cleanly to Deskbar across Bottom, Top-Right, and Top-Left layouts.
-
-#![forbid(unsafe_code)]
-
+use crate::view::NotificationCenterView;
 use gpui::{
-    App, AppContext, Application, Bounds, Context, FocusHandle, ImageSource, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, RenderImage, ScrollDelta, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, Window, WindowBounds, WindowKind,
-    WindowOptions, div, img, point, px, rgb, size,
+    Context, ImageSource, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, img, px, rgb,
 };
-use image::{Frame, RgbaImage};
-use renku_kit::{
-    B_DARKEN_2_TINT, HaikuTheme, ScrollBarState, renku_vertical_scrollbar, tint_color,
-};
-use renku_shell::anchor::{SurfaceRect, compute_drawer_rect_sized, shell_popover_window_flags};
+use renku_kit::{B_DARKEN_2_TINT, renku_vertical_scrollbar, tint_color};
 use renku_shell::bridge;
-use renku_shell::i18n::Catalog;
 use renku_shell::icons::{ShellIcon, icon_image};
-use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, toggle_acquire};
-use renku_shell::layout::{DndPreset, compute_dnd_until, format_dnd_remaining};
-use renku_shell::live_sync::{self, DragGuards, SystemEvents};
+use renku_shell::layout::{DndPreset, format_dnd_remaining};
 use renku_shell::notifications::{
-    NotificationFilter, NotificationItem, NotificationKind, NotificationSnapshot,
-    build_visible_cards, filter_notifications, format_relative_time, notification_app_key,
+    NotificationFilter, NotificationKind, format_relative_time, notification_app_key,
     notification_launch_target,
 };
-use renku_shell::plugins::{
-    self, ControlWidget, ControlWidgetKind, CustomizedNotifications, ResolvedNotificationAction,
-};
 use renku_shell::status::{
-    SystemStatus, blend_rgb, contrast_on, current_unix_secs, ensure_white_text_accent,
-    format_date_parts,
+    blend_rgb, contrast_on, current_unix_secs, ensure_white_text_accent, format_date_parts,
 };
 use renku_shell::today::build_today_calendar;
-use smallvec::smallvec;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-const BASE_DRAWER_WIDTH: f32 = 360.0;
-const BASE_DRAWER_MAX_HEIGHT: f32 = 560.0;
-
-struct NotificationCenterView {
-    theme: HaikuTheme,
-    catalog: Catalog,
-    snapshot: NotificationSnapshot,
-    customized: CustomizedNotifications,
-    today_widgets: Vec<ControlWidget>,
-    today_expanded: bool,
-    status: SystemStatus,
-    filter: NotificationFilter,
-    show_muted_view: bool,
-    show_dnd_presets: bool,
-    app_icons: HashMap<String, Option<Arc<RenderImage>>>,
-    expanded_groups: HashSet<String>,
-    scrollbar: ScrollBarState,
-    reload_gen: u64,
-    focus_handle: FocusHandle,
-    opened_at: Instant,
-    drawer_height: f32,
-    dismiss_on_blur: bool,
-}
-
-impl Drop for NotificationCenterView {
-    fn drop(&mut self) {
-        bridge::system_watcher_stop();
+trait DivExt: Sized {
+    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
+        if cond { f(self) } else { self }
     }
 }
-
-fn load_icon_render_image(sig: &str, dim: u32) -> Option<Arc<RenderImage>> {
-    if sig.trim().is_empty() {
-        return None;
-    }
-    let bgra = bridge::load_app_icon_bgra(sig, dim)?;
-    let img = RgbaImage::from_raw(dim, dim, bgra)?;
-    Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
-}
-
-impl NotificationCenterView {
-    fn new(
-        theme: HaikuTheme,
-        catalog: Catalog,
-        drawer_height: f32,
-        dismiss_on_blur: bool,
-        preview_sample: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let mut snapshot = bridge::query_notifications();
-        if preview_sample && snapshot.entries.is_empty() {
-            let now = current_unix_secs();
-            snapshot.entries = vec![
-                NotificationItem {
-                    id: 9001,
-                    timestamp: now - 45,
-                    kind: NotificationKind::Information,
-                    group: "Build".to_string(),
-                    title: "RenkuOS Build Succeeded".to_string(),
-                    content: "x86_64 .hpkg packaged cleanly in 14s.".to_string(),
-                    source_sig: "application/x-vnd.RenkuOS-Build".to_string(),
-                    source_name: "Build".to_string(),
-                    on_click_app: String::new(),
-                    read: false,
-                },
-                NotificationItem {
-                    id: 9002,
-                    timestamp: now - 240,
-                    kind: NotificationKind::Important,
-                    group: "Mail".to_string(),
-                    title: "Urgent: Release Review".to_string(),
-                    content: "PR #4 and #5 are ready for sign-off.".to_string(),
-                    source_sig: "application/x-vnd.Be-MAIL".to_string(),
-                    source_name: "Mail".to_string(),
-                    on_click_app: String::new(),
-                    read: false,
-                },
-                NotificationItem {
-                    id: 9003,
-                    timestamp: now - 900,
-                    kind: NotificationKind::Information,
-                    group: "RenkuOS".to_string(),
-                    title: "Welcome to RenkuShell".to_string(),
-                    content: "Notification customization rules are active.".to_string(),
-                    source_sig: "application/x-vnd.RenkuOS-Shell".to_string(),
-                    source_name: "RenkuOS".to_string(),
-                    on_click_app: String::new(),
-                    read: true,
-                },
-            ];
-            snapshot.server_available = true;
-        }
-        let customized = plugins::customize_notifications(&snapshot.entries);
-        let today_widgets = plugins::load_today_widgets();
-        let status = bridge::query_status();
-        // Clear unread badge on open.
-        if snapshot.unread_count > 0 {
-            let _ = bridge::mark_notifications_read();
-        }
-
-        cx.observe_window_appearance(window, |this, _win, cx| {
-            this.theme = HaikuTheme::from_system();
-            this.status.dark_mode = this.theme.is_dark();
-            cx.notify();
-        })
-        .detach();
-
-        cx.observe_window_activation(window, |this, win, cx| {
-            if this.dismiss_on_blur
-                && !win.is_window_active()
-                && this.opened_at.elapsed() > Duration::from_millis(350)
-            {
-                cx.quit();
-            }
-        })
-        .detach();
-
-        let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle, cx);
-
-        // Subscribe to unified native RenkuOS push events (notifications, DND,
-        // ACPI AC adapter, network, audio, app lifecycle, SDK Today widgets)
-        // plus gentle active-open reconciliation for battery/Wi-Fi/clock/Today.
-        bridge::system_watcher_start();
-        cx.spawn(async move |weak, cx| {
-            let mut last_status_sync = Instant::now();
-            let mut last_widget_sync = Instant::now();
-            let init_dt = bridge::current_local_datetime();
-            let mut last_hm = (init_dt.hour, init_dt.minute, init_dt.day);
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(150))
-                    .await;
-                if weak.upgrade().is_none() {
-                    break;
-                }
-
-                let mut events = bridge::system_watcher_take_events();
-                let cur_dt = bridge::current_local_datetime();
-                let cur_hm = (cur_dt.hour, cur_dt.minute, cur_dt.day);
-                let clock_changed = cur_hm != last_hm;
-                if clock_changed {
-                    last_hm = cur_hm;
-                }
-
-                if last_status_sync.elapsed() >= Duration::from_secs(2) {
-                    events.0 |= SystemEvents::PERIODIC.0;
-                }
-                if events.is_empty() && !clock_changed {
-                    continue;
-                }
-
-                if events.intersects(SystemEvents::NOTIFICATIONS) {
-                    last_status_sync = Instant::now();
-                    last_widget_sync = Instant::now();
-                    let alive = weak
-                        .update(cx, |this, cx| {
-                            this.reload(cx);
-                        })
-                        .is_ok();
-                    if !alive {
-                        break;
-                    }
-                    continue;
-                }
-
-                let refresh_widgets =
-                    live_sync::should_refresh_widgets(events, last_widget_sync.elapsed());
-                last_status_sync = Instant::now();
-                if refresh_widgets {
-                    last_widget_sync = Instant::now();
-                }
-
-                let existing_entries = if events.intersects(SystemEvents::WIDGETS) {
-                    weak.read_with(cx, |this, _| this.snapshot.entries.clone())
-                        .ok()
-                } else {
-                    None
-                };
-
-                let bg = cx.background_executor().spawn(async move {
-                    let status = bridge::query_status();
-                    let today = if refresh_widgets {
-                        Some(plugins::load_today_widgets())
-                    } else {
-                        None
-                    };
-                    let custom = existing_entries
-                        .as_deref()
-                        .map(plugins::customize_notifications);
-                    (status, today, custom)
-                });
-                let (mut incoming_status, incoming_today, incoming_custom) = bg.await;
-
-                let alive = weak
-                    .update(cx, |this, cx| {
-                        incoming_status.dark_mode = this.theme.is_dark();
-                        let diff = live_sync::reconcile_status(
-                            &mut this.status,
-                            incoming_status,
-                            &DragGuards::default(),
-                        );
-                        let mut widgets_changed = false;
-                        if let Some(next_today) = incoming_today {
-                            widgets_changed = live_sync::reconcile_widgets(
-                                &mut this.today_widgets,
-                                next_today,
-                                &HashSet::new(),
-                            );
-                        }
-                        if let Some(updated_custom) = incoming_custom
-                            && updated_custom != this.customized
-                        {
-                            this.customized = updated_custom;
-                            widgets_changed = true;
-                        }
-                        if diff.changed || widgets_changed || clock_changed {
-                            cx.notify();
-                        }
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        let mut app_icons = HashMap::new();
-        for e in &snapshot.entries {
-            let sig = e.source_sig.trim();
-            if !sig.is_empty() && !app_icons.contains_key(sig) {
-                app_icons.insert(sig.to_string(), load_icon_render_image(sig, 24));
-            }
-        }
-
-        Self {
-            theme,
-            catalog,
-            snapshot,
-            customized,
-            today_widgets,
-            today_expanded: true,
-            status,
-            filter: NotificationFilter::All,
-            show_muted_view: false,
-            show_dnd_presets: false,
-            app_icons,
-            expanded_groups: HashSet::new(),
-            scrollbar: ScrollBarState::new(),
-            reload_gen: 0,
-            focus_handle,
-            opened_at: Instant::now(),
-            drawer_height,
-            dismiss_on_blur,
-        }
-    }
-
-    fn reload(&mut self, cx: &mut Context<Self>) {
-        self.reload_gen = self.reload_gen.wrapping_add(1);
-        let gen_token = self.reload_gen;
-        let cached_sigs: HashSet<String> = self.app_icons.keys().cloned().collect();
-        let bg = cx.background_executor().spawn(async move {
-            let snapshot = bridge::query_notifications();
-            let customized = plugins::customize_notifications(&snapshot.entries);
-            let today_widgets = plugins::load_today_widgets();
-            let status = bridge::query_status();
-            let mut new_icons = Vec::new();
-            let mut seen = cached_sigs;
-            for e in &snapshot.entries {
-                let sig = e.source_sig.trim();
-                if !sig.is_empty() && seen.insert(sig.to_string()) {
-                    new_icons.push((sig.to_string(), load_icon_render_image(sig, 24)));
-                }
-            }
-            if snapshot.unread_count > 0 {
-                let _ = bridge::mark_notifications_read();
-            }
-            (snapshot, customized, today_widgets, status, new_icons)
-        });
-        cx.spawn(async move |weak, cx| {
-            let (snapshot, customized, today_widgets, mut status, new_icons) = bg.await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.reload_gen != gen_token {
-                    return;
-                }
-                status.dark_mode = this.theme.is_dark();
-                this.snapshot = snapshot;
-                this.customized = customized;
-                this.today_widgets = today_widgets;
-                this.status = status;
-                for (sig, icon) in new_icons {
-                    this.app_icons.insert(sig, icon);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn apply_dnd_preset(&mut self, preset: DndPreset, cx: &mut Context<Self>) {
-        let now = current_unix_secs();
-        let (h, m) = bridge::current_local_hm();
-        let (enabled, until) = compute_dnd_until(preset, now, h, m);
-        self.snapshot.dnd = enabled;
-        self.snapshot.dnd_until = until;
-        self.status.dnd_enabled = enabled;
-        self.status.dnd_until = until;
-        self.show_dnd_presets = false;
-        cx.notify();
-        cx.background_executor()
-            .spawn(async move {
-                let _ = bridge::set_dnd_until(enabled, until);
-            })
-            .detach();
-    }
-
-    fn dismiss_group(&mut self, group: String, cx: &mut Context<Self>) {
-        self.snapshot.entries.retain(|e| e.group != group);
-        self.customized.entries.retain(|e| e.group != group);
-        self.expanded_groups.remove(&group);
-        self.reload_gen = self.reload_gen.wrapping_add(1);
-        let gen_token = self.reload_gen;
-        let entries_snapshot = self.snapshot.entries.clone();
-        cx.notify();
-        let bg = cx.background_executor().spawn(async move {
-            let _ = bridge::dismiss_group(&group);
-            plugins::customize_notifications(&entries_snapshot)
-        });
-        cx.spawn(async move |weak, cx| {
-            let customized = bg.await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.reload_gen == gen_token {
-                    this.customized = customized;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn mute_app(&mut self, app_key: String, cx: &mut Context<Self>) {
-        if app_key.is_empty() {
-            return;
-        }
-        if !self.snapshot.muted_apps.contains(&app_key) {
-            self.snapshot.muted_apps.push(app_key.clone());
-        }
-        self.snapshot
-            .entries
-            .retain(|e| e.source_sig != app_key && e.group != app_key);
-        self.customized
-            .entries
-            .retain(|e| e.source_sig != app_key && e.group != app_key);
-        self.reload_gen = self.reload_gen.wrapping_add(1);
-        let gen_token = self.reload_gen;
-        let entries_snapshot = self.snapshot.entries.clone();
-        cx.notify();
-        let bg = cx.background_executor().spawn(async move {
-            let _ = bridge::set_app_muted(&app_key, true, true);
-            plugins::customize_notifications(&entries_snapshot)
-        });
-        cx.spawn(async move |weak, cx| {
-            let customized = bg.await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.reload_gen == gen_token {
-                    this.customized = customized;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn unmute_app(&mut self, app_key: String, cx: &mut Context<Self>) {
-        self.snapshot.muted_apps.retain(|a| a != &app_key);
-        if self.snapshot.muted_apps.is_empty() {
-            self.show_muted_view = false;
-        }
-        cx.notify();
-        cx.background_executor()
-            .spawn(async move {
-                let _ = bridge::set_app_muted(&app_key, false, false);
-            })
-            .detach();
-    }
-
-    fn launch_notification(&mut self, id: i64, sig: String, cx: &mut Context<Self>) {
-        if bridge::launch_app_by_signature(&sig) {
-            self.dismiss_entry(id, cx);
-            cx.quit();
-        }
-    }
-
-    fn clear_all(&mut self, cx: &mut Context<Self>) {
-        self.snapshot.entries.clear();
-        self.customized = CustomizedNotifications::default();
-        self.snapshot.unread_count = 0;
-        self.expanded_groups.clear();
-        self.scrollbar.offset = 0;
-        cx.notify();
-        cx.background_executor()
-            .spawn(async move {
-                let _ = bridge::clear_notifications();
-            })
-            .detach();
-    }
-
-    fn dismiss_entry(&mut self, id: i64, cx: &mut Context<Self>) {
-        self.snapshot.entries.retain(|e| e.id != id);
-        self.customized.entries.retain(|e| e.id != id);
-        self.customized.styles.remove(&id);
-        cx.notify();
-        cx.background_executor()
-            .spawn(async move {
-                let _ = bridge::dismiss_notification(id);
-            })
-            .detach();
-    }
-
-    fn run_custom_action(
-        &mut self,
-        notif_id: i64,
-        action: ResolvedNotificationAction,
-        cx: &mut Context<Self>,
-    ) {
-        let bg = cx
-            .background_executor()
-            .spawn(async move { plugins::invoke_notification_action(&action, notif_id) });
-        cx.spawn(async move |weak, cx| {
-            let should_dismiss = bg.await;
-            if should_dismiss {
-                let _ = weak.update(cx, |this, cx| {
-                    this.dismiss_entry(notif_id, cx);
-                });
-            }
-        })
-        .detach();
-    }
-
-    fn toggle_group(&mut self, group: String, cx: &mut Context<Self>) {
-        if !self.expanded_groups.remove(&group) {
-            self.expanded_groups.insert(group);
-        }
-        cx.notify();
-    }
-
-    fn trigger_today_widget(&mut self, widget_id: String, cx: &mut Context<Self>) {
-        let Some(widget) = self.today_widgets.iter().find(|w| w.id == widget_id) else {
-            return;
-        };
-        let path = widget.plugin_path.clone();
-        let surface = widget.surface;
-        let action_id = if widget.kind == ControlWidgetKind::Toggle {
-            "toggle"
-        } else {
-            "trigger"
-        };
-        let bg = cx.background_executor().spawn(async move {
-            plugins::invoke_widget_action_with_surface(&path, action_id, None, surface)
-        });
-        cx.spawn(async move |weak, cx| {
-            if let Some(updated) = bg.await {
-                let _ = weak.update(cx, |this, cx| {
-                    if let Some(slot) = this.today_widgets.iter_mut().find(|w| w.id == widget_id) {
-                        *slot = updated;
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
-    }
-
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        match event.keystroke.key.as_str() {
-            "escape" => {
-                dismiss_if_running(&pid_file_for("control-center"));
-                cx.quit();
-            }
-            "up" => {
-                self.scrollbar.scroll_by(-1);
-                cx.notify();
-            }
-            "down" => {
-                self.scrollbar.scroll_by(1);
-                cx.notify();
-            }
-            "r" if event.keystroke.modifiers.control || event.keystroke.modifiers.alt => {
-                self.reload(cx);
-            }
-            _ => {}
-        }
-    }
-
-    fn on_scroll(
-        &mut self,
-        event: &ScrollEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let dy = match event.delta {
-            ScrollDelta::Lines(p) => -p.y.round() as isize,
-            ScrollDelta::Pixels(p) => -(f32::from(p.y) / 36.0).round() as isize,
-        };
-        if dy != 0 {
-            self.scrollbar.scroll_by(dy);
-            cx.notify();
-        }
-    }
-}
+impl DivExt for gpui::Div {}
+impl DivExt for gpui::Stateful<gpui::Div> {}
 
 impl Render for NotificationCenterView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -592,15 +66,9 @@ impl Render for NotificationCenterView {
         let status_summary = self.status.summary_line(&self.catalog);
         let now_secs = current_unix_secs();
 
-        let filtered_entries = filter_notifications(&self.customized.entries, self.filter);
-        let cards = build_visible_cards(&filtered_entries, &self.expanded_groups);
-        let unread_total = self.customized.entries.iter().filter(|e| !e.read).count();
-        let important_total = self
-            .customized
-            .entries
-            .iter()
-            .filter(|e| matches!(e.kind, NotificationKind::Important | NotificationKind::Error))
-            .count();
+        let cards_len = self.visible_cards.len();
+        let unread_total = self.unread_total;
+        let important_total = self.important_total;
         let est_card_h = (m.plain_font * 6.0).max(76.0);
         let today_overhead = if self.today_expanded {
             92.0 + (self.today_widgets.len() as f32) * 58.0
@@ -609,9 +77,9 @@ impl Render for NotificationCenterView {
         };
         let list_h = (self.drawer_height - 168.0 - today_overhead).max(140.0);
         let visible_cards = ((list_h / est_card_h).floor() as usize).max(2);
-        self.scrollbar.update_bounds(cards.len(), visible_cards);
-        let start = self.scrollbar.offset.min(cards.len());
-        let end = (start + visible_cards + 1).min(cards.len());
+        self.scrollbar.update_bounds(cards_len, visible_cards);
+        let start = self.scrollbar.offset.min(cards_len);
+        let end = (start + visible_cards + 1).min(cards_len);
 
         let dnd_active = self.snapshot.dnd;
         let dnd_label = if dnd_active {
@@ -757,11 +225,7 @@ impl Render for NotificationCenterView {
                 (DndPreset::Indefinite, "On"),
                 (DndPreset::Off, "Off"),
             ];
-            let mut preset_bar = div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .gap(px(4.0));
+            let mut preset_bar = div().w_full().flex().flex_row().gap(px(4.0));
             for (p_idx, (preset, lbl)) in presets.into_iter().enumerate() {
                 preset_bar = preset_bar.child(
                     div()
@@ -836,10 +300,7 @@ impl Render for NotificationCenterView {
                     })
                     .text_color(rgb(if active { on_accent } else { panel_text }))
                     .on_click(cx.listener(move |this, _ev, _win, cx| {
-                        this.show_muted_view = false;
-                        this.filter = tab;
-                        this.scrollbar.offset = 0;
-                        cx.notify();
+                        this.set_filter(tab, cx);
                     }))
                     .child(SharedString::from(lbl)),
             );
@@ -901,11 +362,7 @@ impl Render for NotificationCenterView {
                     .child(status_summary),
             );
 
-        let mut today_section = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(6.0));
+        let mut today_section = div().w_full().flex().flex_col().gap(px(6.0));
 
         if self.today_expanded {
             let mut week_row = div()
@@ -1190,7 +647,7 @@ impl Render for NotificationCenterView {
                         ),
                 );
             }
-        } else if cards.is_empty() {
+        } else if self.visible_cards.is_empty() {
             cards_col = cards_col.justify_center().items_center().child(
                 div()
                     .w_full()
@@ -1228,7 +685,7 @@ impl Render for NotificationCenterView {
                     ),
             );
         } else {
-            for (idx, card) in cards[start..end].iter().enumerate() {
+            for (idx, card) in self.visible_cards[start..end].iter().enumerate() {
                 let id = card.item.id;
                 let group_name = card.group_name.clone();
                 let rel_time = format_relative_time(card.item.timestamp, now_secs, &self.catalog);
@@ -1567,79 +1024,4 @@ impl Render for NotificationCenterView {
                     .child(body_row),
             )
     }
-}
-
-trait DivExt: Sized {
-    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if cond { f(self) } else { self }
-    }
-}
-impl DivExt for gpui::Div {}
-impl DivExt for gpui::Stateful<gpui::Div> {}
-
-fn main() {
-    let keep_open = std::env::args().any(|a| a == "--keep-open");
-    let preview_sample = std::env::args().any(|a| a == "--preview-sample");
-    let pid_path = pid_file_for("notification-center");
-    let (action, _guard) = toggle_acquire(pid_path);
-    if action == ToggleAction::ClosedExisting {
-        return;
-    }
-    // Close Control Center if open so shell surfaces never overlap.
-    dismiss_if_running(&pid_file_for("control-center"));
-
-    let scale_factor = std::env::var("RENKU_SCALE_FACTOR")
-        .ok()
-        .and_then(|v| v.parse::<f32>().ok())
-        .filter(|s| (1.0..=4.0).contains(s))
-        .unwrap_or(1.0);
-
-    let platform = gpui_renku::RenkuPlatform::new("application/x-vnd.RenkuOS-NotificationCenter")
-        .expect("failed to initialize RenkuPlatform");
-    let platform_for_run = platform.clone();
-    let app = Application::with_platform(platform);
-    app.run(move |cx: &mut App| {
-        cx.on_app_quit(|_| async {
-            bridge::system_watcher_stop();
-        })
-        .detach();
-        let theme = HaikuTheme::from_system();
-        let catalog = Catalog::from_system_locale();
-        let layout = bridge::query_desktop_layout(scale_factor);
-        let font_scale = (theme.metrics().plain_font / 12.0).clamp(1.0, 2.0);
-        let drawer_w = (BASE_DRAWER_WIDTH * font_scale).round();
-        let drawer_max_h = (BASE_DRAWER_MAX_HEIGHT * font_scale).round();
-        let SurfaceRect {
-            x,
-            y,
-            width,
-            height,
-        } = compute_drawer_rect_sized(layout, drawer_w, drawer_max_h);
-
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                point(px(x), px(y)),
-                size(px(width), px(height)),
-            ))),
-            titlebar: None,
-            kind: WindowKind::PopUp,
-            ..Default::default()
-        };
-
-        platform_for_run
-            .open_window_with_flags(shell_popover_window_flags(), options, cx, move |window, cx| {
-                cx.new(|cx| {
-                    NotificationCenterView::new(
-                        theme,
-                        catalog,
-                        height,
-                        !keep_open,
-                        preview_sample,
-                        window,
-                        cx,
-                    )
-                })
-            })
-            .detach();
-    });
 }

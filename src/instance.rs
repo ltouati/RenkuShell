@@ -24,13 +24,20 @@ pub enum ToggleAction {
     Run,
     /// An existing instance was running and signaled to close; caller exits.
     ClosedExisting,
+    /// Security or I/O failure acquiring lock; caller must fail closed.
+    Failed,
 }
 
 pub fn pid_file_for(surface_name: &str) -> PathBuf {
     let base = if cfg!(target_os = "haiku") {
         renku_kit::user_home_dir("/boot/home").join("config/cache/RenkuShell")
+    } else if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+        && home.starts_with('/')
+    {
+        PathBuf::from(home).join(".cache/RenkuShell")
     } else {
-        renku_kit::user_home_dir("/tmp").join(".cache/RenkuShell")
+        std::env::temp_dir().join(format!("renku-shell-{}", bridge::current_euid()))
     };
     base.join(format!("{surface_name}.pid"))
 }
@@ -45,8 +52,10 @@ fn lock_path_for(pid_path: &Path) -> PathBuf {
 }
 
 fn acquire_flock(pid_path: &Path) -> Option<File> {
-    if let Some(parent) = pid_path.parent() {
-        let _ = renku_kit::create_private_dir_all(parent);
+    if let Some(parent) = pid_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        renku_kit::create_private_dir_all(parent).ok()?;
     }
     let lock_path = lock_path_for(pid_path);
     let mut opts = OpenOptions::new();
@@ -57,6 +66,9 @@ fn acquire_flock(pid_path: &Path) -> Option<File> {
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let f = opts.open(&lock_path).ok()?;
+    if !f.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
     f.lock().ok()?;
     Some(f)
 }
@@ -93,7 +105,9 @@ fn dismiss_if_running_locked(path: &Path) -> bool {
 /// opening Control Center) without acquiring its lock. Refuses to follow
 /// symlinks and verifies process identity before signaling.
 pub fn dismiss_if_running(path: &Path) -> bool {
-    let _flock = acquire_flock(path);
+    let Some(_flock) = acquire_flock(path) else {
+        return false;
+    };
     dismiss_if_running_locked(path)
 }
 
@@ -101,8 +115,11 @@ pub fn dismiss_if_running(path: &Path) -> bool {
 /// RenkuShell process already holds it, signals it to close and returns
 /// `ToggleAction::ClosedExisting`; otherwise writes our PID atomically with
 /// `0600` (`O_EXCL | O_NOFOLLOW`) permissions and returns `ToggleAction::Run`.
+/// Fails closed (`ToggleAction::Failed`) if the lock or PID path is unsafe.
 pub fn toggle_acquire(path: PathBuf) -> (ToggleAction, Option<InstanceLock>) {
-    let _flock = acquire_flock(&path);
+    let Some(_flock) = acquire_flock(&path) else {
+        return (ToggleAction::Failed, None);
+    };
     if dismiss_if_running_locked(&path) {
         return (ToggleAction::ClosedExisting, None);
     }
@@ -110,7 +127,7 @@ pub fn toggle_acquire(path: PathBuf) -> (ToggleAction, Option<InstanceLock>) {
     if write_pid_file(&path, &pid_text).is_ok() {
         (ToggleAction::Run, Some(InstanceLock { path }))
     } else {
-        (ToggleAction::Run, None)
+        (ToggleAction::Failed, None)
     }
 }
 

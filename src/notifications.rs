@@ -166,15 +166,16 @@ pub fn build_visible_cards(
                 });
             }
         } else {
-            let extra = group.items.len() - 1;
-            let first = group.items.into_iter().next().unwrap();
-            cards.push(VisibleNotificationCard {
-                item: first,
-                group_name: group.name,
-                collapsed_extra: extra,
-                is_group_head: true,
-                group_expanded: false,
-            });
+            let extra = group.items.len().saturating_sub(1);
+            if let Some(first) = group.items.into_iter().next() {
+                cards.push(VisibleNotificationCard {
+                    item: first,
+                    group_name: group.name,
+                    collapsed_extra: extra,
+                    is_group_head: true,
+                    group_expanded: false,
+                });
+            }
         }
     }
     cards

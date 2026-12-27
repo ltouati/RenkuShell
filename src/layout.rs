@@ -65,7 +65,7 @@ pub fn format_dnd_remaining(
     if rem_secs <= 0 {
         return catalog.tr("Off").to_string();
     }
-    let rem_mins = ((rem_secs + 59) / 60).max(1) as u32;
+    let rem_mins = (rem_secs.saturating_add(59) / 60).clamp(1, u32::MAX as i64) as u32;
     format!(
         "{} {}",
         crate::status::format_duration_hm(rem_mins),
@@ -205,7 +205,16 @@ impl ControlCenterLayout {
         }
         #[cfg(not(target_os = "haiku"))]
         {
-            renku_kit::user_home_dir("/tmp").join(".config/RenkuShell/layout.json")
+            if let Ok(home) = std::env::var("HOME")
+                && !home.is_empty()
+                && home.starts_with('/')
+            {
+                PathBuf::from(home).join(".config/RenkuShell/layout.json")
+            } else {
+                std::env::temp_dir()
+                    .join(format!("renku-shell-{}", crate::bridge::current_euid()))
+                    .join("layout.json")
+            }
         }
     }
 
@@ -254,6 +263,8 @@ mod tests {
         assert_eq!(format_dnd_remaining(true, 0, 1000, &en), "On");
         assert_eq!(format_dnd_remaining(true, 4_240, 1000, &en), "54m left");
         assert_eq!(format_dnd_remaining(true, 9_100, 1000, &en), "2h 15m left");
+        // Extreme timestamps must saturate cleanly without i64 overflow
+        assert!(format_dnd_remaining(true, i64::MAX, 0, &en).ends_with("left"));
     }
 
     #[test]

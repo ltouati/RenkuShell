@@ -7,11 +7,11 @@ description = "GPUI Control Center, Persistent Notification Center, and Deskbar 
 
 [[bin]]
 name = "renku-control-center"
-path = "src/bin/renku-control-center.rs"
+path = "src/bin/renku_control_center/main.rs"
 
 [[bin]]
 name = "renku-notification-center"
-path = "src/bin/renku-notification-center.rs"
+path = "src/bin/renku_notification_center/main.rs"
 
 [[bin]]
 name = "renku-shell"

@@ -649,6 +649,25 @@ struct RenkuShellStatusRaw {
 	uint8_t  dark_mode;
 };
 
+#if defined(__x86_64__)
+static_assert(sizeof(RenkuShellStatusRaw) == 1184,
+	"RenkuShellStatusRaw size must match Rust src/bridge.rs");
+static_assert(offsetof(RenkuShellStatusRaw, brightness) == 208,
+	"RenkuShellStatusRaw::brightness offset mismatch");
+static_assert(offsetof(RenkuShellStatusRaw, volume) == 220,
+	"RenkuShellStatusRaw::volume offset mismatch");
+static_assert(offsetof(RenkuShellStatusRaw, battery_capacity) == 296,
+	"RenkuShellStatusRaw::battery_capacity offset mismatch");
+static_assert(offsetof(RenkuShellStatusRaw, media_title) == 338,
+	"RenkuShellStatusRaw::media_title offset mismatch");
+static_assert(offsetof(RenkuShellStatusRaw, media_position_us) == 1144,
+	"RenkuShellStatusRaw::media_position_us offset mismatch");
+static_assert(offsetof(RenkuShellStatusRaw, dnd_until) == 1168,
+	"RenkuShellStatusRaw::dnd_until offset mismatch");
+static_assert(offsetof(RenkuShellStatusRaw, dark_mode) == 1176,
+	"RenkuShellStatusRaw::dark_mode offset mismatch");
+#endif
+
 typedef void (*RenkuNotifEntryCallback)(
 	int64_t id,
 	int64_t timestamp,

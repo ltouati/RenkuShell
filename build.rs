@@ -6,10 +6,27 @@ fn main() {
     if target_os == "haiku" {
         println!("cargo:rerun-if-changed=cpp/renku_shell_bridge.cpp");
         println!("cargo:rerun-if-env-changed=HAIKU_SYSROOT");
-        let sysroot = std::env::var("HAIKU_SYSROOT").unwrap_or_else(|_| {
-            "/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64/cross-tools-x86_64/sysroot"
-                .to_string()
-        });
+        println!("cargo:rerun-if-env-changed=RENKU_CROSS_TOOLS");
+        let sysroot = std::env::var("HAIKU_SYSROOT")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("RENKU_CROSS_TOOLS")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(|cross| format!("{cross}/sysroot"))
+            })
+            .or_else(|| {
+                let manifest = std::path::PathBuf::from(
+                    std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default(),
+                );
+                let sibling =
+                    manifest.join("../haiku-nvmm/generated.x86_64/cross-tools-x86_64/sysroot");
+                sibling
+                    .is_dir()
+                    .then(|| sibling.to_string_lossy().into_owned())
+            })
+            .expect("set HAIKU_SYSROOT or RENKU_CROSS_TOOLS when targeting Haiku");
         let inc = format!("{}/boot/system/develop/headers", sysroot);
         let inc_os = format!("{}/os", inc);
         cc::Build::new()

@@ -22,17 +22,16 @@ use crate::notifications::{NotificationItem, NotificationKind};
 use std::collections::HashMap;
 use std::fs;
 #[cfg(not(target_os = "haiku"))]
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 #[cfg(not(target_os = "haiku"))]
 use std::process::{Command, Stdio};
 #[cfg(not(target_os = "haiku"))]
 use std::thread;
-#[cfg(not(target_os = "haiku"))]
-use std::time::{Duration, Instant};
-#[cfg(target_os = "haiku")]
 use std::time::Duration;
+#[cfg(not(target_os = "haiku"))]
+use std::time::Instant;
 
 pub const CONTROL_CENTER_WIDGET_DIRS: &[&str] = &[
     "/boot/home/config/non-packaged/add-ons/RenkuShell/ControlCenter",
@@ -169,6 +168,13 @@ pub fn discover_rule_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn is_trusted_dir(dir: &Path) -> bool {
+    if !dir.is_absolute()
+        || dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return false;
+    }
     let euid = crate::bridge::current_euid();
     let Ok(dir_meta) = fs::symlink_metadata(dir) else {
         return false;
@@ -254,11 +260,52 @@ fn is_safe_executable(path: &Path) -> bool {
     (mode & 0o111) != 0 && (mode & 0o022) == 0 && (mode & 0o6000) == 0
 }
 
+fn allowed_open_app_prefixes() -> Vec<String> {
+    let home = renku_kit::user_home_dir("/boot/home");
+    let user_apps = format!("{}/config/apps/", home.to_string_lossy().trim_end_matches('/'));
+    vec![
+        "/boot/system/apps/".to_string(),
+        "/boot/system/preferences/".to_string(),
+        "/boot/home/config/apps/".to_string(),
+        user_apps,
+    ]
+}
+
+fn path_in_allowed_prefixes(candidate: &str, prefixes: &[String]) -> bool {
+    candidate == "/boot/system/Tracker"
+        || prefixes
+            .iter()
+            .any(|prefix| candidate.starts_with(prefix.as_str()) && candidate.len() > prefix.len())
+}
+
 /// Validates that an `open_app` path from declarative JSON rules or plugin
-/// output contains no traversal components, is not a symlink, and stays
-/// strictly within trusted RenkuOS application/preference directories.
+/// output contains no traversal components, stays strictly within trusted
+/// RenkuOS application/preference directories, and (whenever present on disk)
+/// is a safe regular executable owned by root or the user.
 pub fn is_allowed_open_app_path(raw: &str) -> bool {
-    if raw.is_empty() || raw.contains('\0') || !raw.starts_with('/') {
+    let prefixes = allowed_open_app_prefixes();
+    is_allowed_open_app_path_in(raw, &prefixes, cfg!(target_os = "haiku"))
+}
+
+/// Execution-time fail-closed validator for `open_app`: requires the target to
+/// exist as a regular, non-symlink, safe-permission executable inside the
+/// trusted application directories.
+pub fn is_safe_executable_open_app(raw: &str) -> bool {
+    let prefixes = allowed_open_app_prefixes();
+    is_allowed_open_app_path_in(raw, &prefixes, true)
+}
+
+fn is_allowed_open_app_path_in(
+    raw: &str,
+    allowed_prefixes: &[String],
+    require_existing_exec: bool,
+) -> bool {
+    if raw.is_empty()
+        || raw.len() > 512
+        || raw.contains('\0')
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || !raw.starts_with('/')
+    {
         return false;
     }
     let path = Path::new(raw);
@@ -267,40 +314,41 @@ pub fn is_allowed_open_app_path(raw: &str) -> bool {
             return false;
         }
     }
-    const ALLOWED_PREFIXES: &[&str] = &[
-        "/boot/system/apps/",
-        "/boot/system/preferences/",
-        "/boot/home/config/apps/",
-    ];
-    let lexically_allowed = raw == "/boot/system/Tracker"
-        || ALLOWED_PREFIXES.iter().any(|prefix| {
-            raw.starts_with(prefix) && raw.len() > prefix.len()
-        });
-    if !lexically_allowed {
+    if !path_in_allowed_prefixes(raw, allowed_prefixes) {
         return false;
     }
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return false;
-        }
-        if let Ok(canon) = fs::canonicalize(path) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return false;
+            }
+            let euid = crate::bridge::current_euid();
+            if meta.uid() != 0 && meta.uid() != euid {
+                return false;
+            }
+            let mode = meta.permissions().mode();
+            if (mode & 0o111) == 0 || (mode & 0o022) != 0 || (mode & 0o6000) != 0 {
+                return false;
+            }
+            let Ok(canon) = fs::canonicalize(path) else {
+                return false;
+            };
             let Some(cs) = canon.to_str() else {
                 return false;
             };
-            let canon_ok = cs == "/boot/system/Tracker"
-                || ALLOWED_PREFIXES
-                    .iter()
-                    .any(|prefix| cs.starts_with(prefix) && cs.len() > prefix.len());
-            if !canon_ok {
-                return false;
-            }
+            path_in_allowed_prefixes(cs, allowed_prefixes)
         }
+        Err(_) => !require_existing_exec,
     }
-    true
 }
 
 fn is_safe_action_id(id: &str) -> bool {
-    !id.is_empty() && !id.starts_with('-')
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
 }
 
 /// Parses `#RRGGBB` into a 24-bit `0xRRGGBB` integer.
@@ -421,13 +469,44 @@ fn sort_widgets(widgets: &mut [ControlWidget]) {
     });
 }
 
+fn resolved_cc_widget_dirs() -> Vec<PathBuf> {
+    let home = renku_kit::user_home_dir("/boot/home");
+    vec![
+        home.join("config/non-packaged/add-ons/RenkuShell/ControlCenter"),
+        home.join("config/add-ons/RenkuShell/ControlCenter"),
+        PathBuf::from("/boot/system/add-ons/RenkuShell/ControlCenter"),
+    ]
+}
+
+fn resolved_today_widget_dirs() -> Vec<PathBuf> {
+    let home = renku_kit::user_home_dir("/boot/home");
+    vec![
+        home.join("config/non-packaged/add-ons/RenkuShell/Today"),
+        home.join("config/add-ons/RenkuShell/Today"),
+        PathBuf::from("/boot/system/add-ons/RenkuShell/Today"),
+    ]
+}
+
+fn resolved_notif_plugin_dirs() -> Vec<PathBuf> {
+    let home = renku_kit::user_home_dir("/boot/home");
+    vec![
+        home.join("config/non-packaged/add-ons/RenkuShell/Notifications"),
+        home.join("config/add-ons/RenkuShell/Notifications"),
+        PathBuf::from("/boot/system/add-ons/RenkuShell/Notifications"),
+    ]
+}
+
+fn resolved_notif_rule_dirs() -> Vec<PathBuf> {
+    let home = renku_kit::user_home_dir("/boot/home");
+    vec![
+        home.join("config/settings/RenkuShell/notifications.d"),
+        PathBuf::from("/boot/system/settings/RenkuShell/notifications.d"),
+    ]
+}
+
 /// Loads all Control Center widgets from the standard RenkuOS add-on folders.
 pub fn load_control_center_widgets() -> Vec<ControlWidget> {
-    let dirs: Vec<PathBuf> = CONTROL_CENTER_WIDGET_DIRS
-        .iter()
-        .map(PathBuf::from)
-        .collect();
-    load_control_center_widgets_from(&dirs)
+    load_control_center_widgets_from(&resolved_cc_widget_dirs())
 }
 
 /// Loads all Control Center widgets from explicit directories (used in tests).
@@ -451,12 +530,7 @@ pub fn load_control_center_widgets_from(dirs: &[PathBuf]) -> Vec<ControlWidget> 
 /// `Today/` add-on folders plus any Control Center plugins opting into
 /// `"surface": "today"` or `"surface": "both"`.
 pub fn load_today_widgets() -> Vec<ControlWidget> {
-    let today_dirs: Vec<PathBuf> = TODAY_WIDGET_DIRS.iter().map(PathBuf::from).collect();
-    let cc_dirs: Vec<PathBuf> = CONTROL_CENTER_WIDGET_DIRS
-        .iter()
-        .map(PathBuf::from)
-        .collect();
-    load_today_widgets_from(&today_dirs, &cc_dirs)
+    load_today_widgets_from(&resolved_today_widget_dirs(), &resolved_cc_widget_dirs())
 }
 
 /// Loads all Today widgets from explicit directories (used in tests).
@@ -514,7 +588,9 @@ pub fn invoke_widget_action_with_surface(
     if !is_safe_executable(plugin_path) || !is_safe_action_id(action_id) {
         return None;
     }
-    let val_str = value.map(|v| format!("{:.4}", v.clamp(0.0, 1.0)));
+    let val_str = value
+        .filter(|v| v.is_finite())
+        .map(|v| format!("{:.4}", v.clamp(0.0, 1.0)));
     let mut args = vec!["--action", action_id];
     if let Some(ref vs) = val_str {
         args.push("--value");
@@ -832,30 +908,44 @@ pub fn load_notification_rules_from(dirs: &[PathBuf]) -> Vec<NotificationRuleSpe
     all
 }
 
+const MAX_PLUGIN_STDIN_BYTES: usize = 240 * 1024;
+
 fn serialize_notifications_for_plugins(entries: &[NotificationItem]) -> Vec<u8> {
-    let vals: Vec<serde_json::Value> = entries
-        .iter()
-        .map(|e| {
-            let kind = match e.kind {
-                NotificationKind::Information => "information",
-                NotificationKind::Important => "important",
-                NotificationKind::Error => "error",
-                NotificationKind::Progress => "progress",
-            };
-            serde_json::json!({
-                "id": e.id,
-                "timestamp": e.timestamp,
-                "kind": kind,
-                "group": e.group,
-                "title": e.title,
-                "content": e.content,
-                "source_sig": e.source_sig,
-                "source_name": e.source_name,
-                "read": e.read,
-            })
-        })
-        .collect();
-    serde_json::to_vec(&vals).unwrap_or_else(|_| b"[]".to_vec())
+    let mut out = Vec::with_capacity(4096);
+    out.push(b'[');
+    let mut count = 0usize;
+    for e in entries {
+        let kind = match e.kind {
+            NotificationKind::Information => "information",
+            NotificationKind::Important => "important",
+            NotificationKind::Error => "error",
+            NotificationKind::Progress => "progress",
+        };
+        let Ok(item_bytes) = serde_json::to_vec(&serde_json::json!({
+            "id": e.id,
+            "timestamp": e.timestamp,
+            "kind": kind,
+            "group": e.group,
+            "title": e.title,
+            "content": e.content,
+            "source_sig": e.source_sig,
+            "source_name": e.source_name,
+            "read": e.read,
+        })) else {
+            continue;
+        };
+        let extra = item_bytes.len() + usize::from(count > 0) + 1;
+        if out.len().saturating_add(extra) > MAX_PLUGIN_STDIN_BYTES {
+            break;
+        }
+        if count > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(&item_bytes);
+        count += 1;
+    }
+    out.push(b']');
+    out
 }
 
 /// Pure composition engine: applies static JSON rules first, then dynamic
@@ -958,9 +1048,11 @@ pub fn apply_notification_customizations(
 /// Runs all discovered declarative rules and executable Notification customizers
 /// across the standard RenkuOS directories.
 pub fn customize_notifications(entries: &[NotificationItem]) -> CustomizedNotifications {
-    let rule_dirs: Vec<PathBuf> = NOTIFICATION_RULES_DIRS.iter().map(PathBuf::from).collect();
-    let plugin_dirs: Vec<PathBuf> = NOTIFICATION_PLUGIN_DIRS.iter().map(PathBuf::from).collect();
-    customize_notifications_from(entries, &rule_dirs, &plugin_dirs)
+    customize_notifications_from(
+        entries,
+        &resolved_notif_rule_dirs(),
+        &resolved_notif_plugin_dirs(),
+    )
 }
 
 pub fn customize_notifications_from(
@@ -996,7 +1088,7 @@ pub fn invoke_notification_action(action: &ResolvedNotificationAction, notif_id:
     let mut should_dismiss = action.dismiss_after;
     match &action.target {
         NotificationActionTarget::OpenApp(path) => {
-            if is_allowed_open_app_path(path) {
+            if is_safe_executable_open_app(path) {
                 let _ = crate::bridge::launch_path(path);
             }
         }
@@ -1038,25 +1130,34 @@ fn run_plugin_bounded(
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
 ) -> Option<String> {
+    // Re-verify executable trust right before exec (closes discovery-to-exec window).
+    if !is_safe_executable(path) {
+        return None;
+    }
+
     #[cfg(target_os = "haiku")]
     {
         let timeout_ms = timeout.as_millis().clamp(50, 30_000) as u32;
-        return crate::bridge::run_plugin_bounded_nofork(
+        crate::bridge::run_plugin_bounded_nofork(
             path,
             args,
             stdin_bytes,
             timeout_ms,
             MAX_STDOUT_BYTES as usize,
-        );
+        )
     }
 
     #[cfg(not(target_os = "haiku"))]
     {
         #[cfg(unix)]
+        use std::os::unix::io::AsRawFd;
+        #[cfg(unix)]
         use std::os::unix::process::CommandExt;
 
         let mut cmd = Command::new(path);
         cmd.args(args)
+            .current_dir("/")
+            .env_clear()
             .stdin(if stdin_bytes.is_some() {
                 Stdio::piped()
             } else {
@@ -1064,6 +1165,20 @@ fn run_plugin_bounded(
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        for var in [
+            "PATH",
+            "HOME",
+            "USER",
+            "LANG",
+            "LC_ALL",
+            "LC_MESSAGES",
+            "TERM",
+            "TZ",
+        ] {
+            if let Ok(val) = std::env::var(var) {
+                cmd.env(var, val);
+            }
+        }
         #[cfg(unix)]
         cmd.process_group(0);
 
@@ -1079,32 +1194,38 @@ fn run_plugin_bounded(
         };
 
         let stdout_pipe = child.stdout.take()?;
-        let reader = thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout_pipe.take(MAX_STDOUT_BYTES + 1).read_to_end(&mut buf);
-            buf
-        });
-
         let deadline = Instant::now() + timeout;
-        let exited_ok = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.success(),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        #[cfg(unix)]
-                        crate::bridge::kill_process_group(child_pid);
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break false;
+        #[cfg(unix)]
+        let (bytes, timed_out_read) = crate::bridge::read_pipe_bounded_nonblocking(
+            stdout_pipe.as_raw_fd(),
+            MAX_STDOUT_BYTES as usize,
+            deadline,
+        );
+        #[cfg(not(unix))]
+        let (bytes, timed_out_read) = (Vec::new(), false);
+        drop(stdout_pipe);
+
+        let exited_ok = if timed_out_read {
+            #[cfg(unix)]
+            crate::bridge::kill_process_group(child_pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            false
+        } else {
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status.success(),
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            #[cfg(unix)]
+                            crate::bridge::kill_process_group(child_pid);
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break false;
+                        }
+                        thread::sleep(Duration::from_millis(8));
                     }
-                    thread::sleep(Duration::from_millis(8));
-                }
-                Err(_) => {
-                    #[cfg(unix)]
-                    crate::bridge::kill_process_group(child_pid);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break false;
+                    Err(_) => break false,
                 }
             }
         };
@@ -1112,7 +1233,6 @@ fn run_plugin_bounded(
         if let Some(w) = writer {
             let _ = w.join();
         }
-        let bytes = reader.join().ok()?;
         if !exited_ok || (bytes.len() as u64) > MAX_STDOUT_BYTES {
             return None;
         }
@@ -1408,5 +1528,53 @@ echo '{"id":"desk","kind":"action","title":"Desk Lamp","subtitle":"Off","icon":"
 
         let _ = fs::remove_dir_all(&safe_dir);
         let _ = fs::remove_dir_all(&writable_dir);
+    }
+
+    #[test]
+    fn open_app_execution_check_fails_closed_on_missing_symlink_and_writable_binaries() {
+        let dir = temp_dir("open-app-exec");
+        let prefixes = vec![format!("{}/", dir.display())];
+
+        let ok_bin = dir.join("SafeApp");
+        write_exec(&ok_bin, "#!/bin/sh\n", 0o755);
+        assert!(is_allowed_open_app_path_in(
+            &ok_bin.to_string_lossy(),
+            &prefixes,
+            true
+        ));
+
+        // Missing file must fail closed when require_existing_exec=true
+        let missing = dir.join("MissingApp");
+        assert!(!is_allowed_open_app_path_in(
+            &missing.to_string_lossy(),
+            &prefixes,
+            true
+        ));
+
+        // World-writable binary must fail closed
+        let ww = dir.join("WritableApp");
+        write_exec(&ww, "#!/bin/sh\n", 0o777);
+        assert!(!is_allowed_open_app_path_in(
+            &ww.to_string_lossy(),
+            &prefixes,
+            true
+        ));
+
+        // Symlink inside trusted dir must fail closed
+        let sym = dir.join("SymApp");
+        std::os::unix::fs::symlink(&ok_bin, &sym).unwrap();
+        assert!(!is_allowed_open_app_path_in(
+            &sym.to_string_lossy(),
+            &prefixes,
+            true
+        ));
+
+        // Relative dir must never be trusted
+        assert!(!is_trusted_dir(Path::new("relative/plugins")));
+        // Action IDs must be strictly alphanumeric/safe charset
+        assert!(is_safe_action_id("toggle:1.0_a-b"));
+        assert!(!is_safe_action_id("bad id; rm -rf"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

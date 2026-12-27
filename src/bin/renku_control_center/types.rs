@@ -1,0 +1,169 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+use gpui::{FocusHandle, RenderImage};
+use renku_kit::{HaikuTheme, SliderState, TextInputState};
+use renku_shell::bridge;
+use renku_shell::devices::{AudioOutputDevice, BluetoothDeviceInfo, WifiNetwork};
+use renku_shell::i18n::Catalog;
+use renku_shell::layout::ControlCenterLayout;
+use renku_shell::plugins::ControlWidget;
+use renku_shell::status::SystemStatus;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub(crate) const BASE_POPOVER_WIDTH: f32 = 396.0;
+pub(crate) const BASE_POPOVER_HEIGHT: f32 = 446.0;
+pub(crate) const SLIDER_THUMB_DIAMETER: f32 = 18.0;
+pub(crate) const MAX_WIFI_PASSWORD_CHARS: usize = 128;
+
+pub(crate) fn extra_widgets_height(widgets: &[ControlWidget], font_scale: f32) -> f32 {
+    if widgets.is_empty() {
+        return 0.0;
+    }
+    let gap = (10.0 * font_scale).round();
+    let compact_row_h = (56.0 * font_scale).round();
+    let full_row_h = (64.0 * font_scale).round();
+    let mut extra = 0.0;
+    let mut compact_pending = 0usize;
+    for w in widgets {
+        if w.kind.is_compact() {
+            compact_pending += 1;
+            if compact_pending == 2 {
+                extra += compact_row_h + gap;
+                compact_pending = 0;
+            }
+        } else {
+            if compact_pending > 0 {
+                extra += compact_row_h + gap;
+                compact_pending = 0;
+            }
+            extra += full_row_h + gap;
+        }
+    }
+    if compact_pending > 0 {
+        extra += compact_row_h + gap;
+    }
+    extra
+}
+
+pub(crate) fn popover_dimensions(
+    theme: &HaikuTheme,
+    widgets: &[ControlWidget],
+    max_h: f32,
+) -> (f32, f32, f32) {
+    let font_scale = (theme.metrics().plain_font / 12.0).clamp(1.0, 2.0);
+    let w = (BASE_POPOVER_WIDTH * font_scale).round();
+    let base_h = (BASE_POPOVER_HEIGHT * font_scale).round();
+    let desired_h = base_h + extra_widgets_height(widgets, font_scale);
+    let h = desired_h.min(max_h.max(base_h));
+    (w, h, font_scale)
+}
+
+pub(crate) fn slider_track_metrics(popover_width: f32, font_scale: f32) -> (f32, f32) {
+    let outer_pad = (12.0 * font_scale).round();
+    let card_pad = (10.0 * font_scale).round();
+    // Root border (1) + inner left bevel (1) + outer_pad + card border (1) + card_pad
+    let track_left = 3.0 + outer_pad + card_pad;
+    let right_inset = 2.0 + outer_pad + card_pad;
+    let track_width = (popover_width - track_left - right_inset).max(120.0);
+    (track_left, track_width)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActivePane {
+    Main,
+    Wifi,
+    Bluetooth,
+    Sound,
+    Display,
+    Battery,
+    Dnd,
+    Customize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PaneStyle {
+    pub(crate) font_scale: f32,
+    pub(crate) plain_font: f32,
+    pub(crate) sub_font: f32,
+    pub(crate) card_pad: f32,
+    pub(crate) gap_sm: f32,
+    pub(crate) gap_md: f32,
+    pub(crate) circle_sm: f32,
+    pub(crate) icon_sm: u32,
+    pub(crate) panel_text: u32,
+    pub(crate) muted: u32,
+    pub(crate) card_bg: u32,
+    pub(crate) card_border: u32,
+    pub(crate) circle_off: u32,
+    pub(crate) accent: u32,
+    pub(crate) on_accent: u32,
+    pub(crate) btn_bg: u32,
+    pub(crate) btn_hover: u32,
+    pub(crate) row_hover: u32,
+}
+
+pub(crate) struct ControlCenterConfig {
+    pub(crate) dismiss_on_blur: bool,
+    pub(crate) popover_width: f32,
+    pub(crate) initial_pane: ActivePane,
+}
+
+pub(crate) struct ControlCenterView {
+    pub(crate) theme: HaikuTheme,
+    pub(crate) catalog: Catalog,
+    pub(crate) status: SystemStatus,
+    pub(crate) active_pane: ActivePane,
+    pub(crate) wifi_networks: Vec<WifiNetwork>,
+    pub(crate) wifi_scanning: bool,
+    pub(crate) wifi_scan_started: Option<Instant>,
+    pub(crate) wifi_connecting_ssid: Option<String>,
+    pub(crate) wifi_password_ssid: Option<String>,
+    pub(crate) wifi_password_input: TextInputState,
+    pub(crate) wifi_password_reveal: bool,
+    pub(crate) wifi_auth_error: Option<String>,
+    pub(crate) wifi_gen: u64,
+    pub(crate) bt_devices: Vec<BluetoothDeviceInfo>,
+    pub(crate) bt_scanning: bool,
+    pub(crate) bt_scan_started: Option<Instant>,
+    pub(crate) bt_connecting_addr: Option<String>,
+    pub(crate) bt_gen: u64,
+    pub(crate) audio_outputs: Vec<AudioOutputDevice>,
+    pub(crate) audio_gen: u64,
+    pub(crate) scan_animating: bool,
+    pub(crate) layout: ControlCenterLayout,
+    pub(crate) custom_widgets: Vec<ControlWidget>,
+    pub(crate) widget_sliders: HashMap<String, SliderState>,
+    pub(crate) brightness_slider: SliderState,
+    pub(crate) kelvin_slider: SliderState,
+    pub(crate) volume_slider: SliderState,
+    pub(crate) last_sent_brightness: f32,
+    pub(crate) last_sent_kelvin: u32,
+    pub(crate) last_sent_volume: f32,
+    pub(crate) pending_brightness: Option<f32>,
+    pub(crate) brightness_ipc_active: bool,
+    pub(crate) pending_night_shift: Option<(bool, u32)>,
+    pub(crate) night_shift_ipc_active: bool,
+    pub(crate) pending_volume: Option<(f32, bool)>,
+    pub(crate) volume_ipc_active: bool,
+    pub(crate) pending_layout_save: Option<ControlCenterLayout>,
+    pub(crate) layout_save_active: bool,
+    pub(crate) media_thumb: Option<Arc<RenderImage>>,
+    pub(crate) media_thumb_uri: String,
+    pub(crate) media_synced_at: Instant,
+    pub(crate) eq_animating: bool,
+    pub(crate) eq_started_at: Instant,
+    pub(crate) pane_sync_gen: u64,
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) opened_at: Instant,
+    pub(crate) dismiss_on_blur: bool,
+    pub(crate) popover_width: f32,
+}
+
+impl Drop for ControlCenterView {
+    fn drop(&mut self) {
+        bridge::system_watcher_stop();
+    }
+}

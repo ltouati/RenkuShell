@@ -71,19 +71,32 @@ pub fn default_shell_shortcuts(cc_bin: &str, nc_bin: &str) -> [ShortcutBinding; 
 /// Installs both `Alt+Shift+C` (Control Center) and `Alt+Shift+N`
 /// (Notification Center) idempotently into `shortcuts_settings`.
 pub fn install_shell_shortcuts() -> Result<Vec<String>, String> {
+    let home = renku_kit::user_home_dir("/boot/home");
+    let shortcuts_path = home.join("config/settings/shortcuts_settings");
+    if let Ok(meta) = std::fs::symlink_metadata(&shortcuts_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "Refusing to modify symlinked shortcuts file {}",
+            shortcuts_path.display()
+        ));
+    }
+    let shortcuts_path_str = shortcuts_path.to_string_lossy().into_owned();
+    let cc_user = home.join("config/apps/RenkuControlCenter");
+    let nc_user = home.join("config/apps/RenkuNotificationCenter");
     let cc = resolve_shell_binary(
         "/boot/system/apps/RenkuControlCenter",
-        "/boot/home/config/apps/RenkuControlCenter",
+        &cc_user.to_string_lossy(),
     );
     let nc = resolve_shell_binary(
         "/boot/system/apps/RenkuNotificationCenter",
-        "/boot/home/config/apps/RenkuNotificationCenter",
+        &nc_user.to_string_lossy(),
     );
     let bindings = default_shell_shortcuts(&cc, &nc);
     let mut messages = Vec::with_capacity(bindings.len());
     for b in bindings {
         if bridge::install_global_shortcut(
-            DEFAULT_SHORTCUTS_PATH,
+            &shortcuts_path_str,
             &b.command,
             b.match_substr,
             b.key_code,
@@ -92,7 +105,7 @@ pub fn install_shell_shortcuts() -> Result<Vec<String>, String> {
         ) {
             messages.push(format!(
                 "Installed {} -> {} in {}",
-                b.display_keys, b.command, DEFAULT_SHORTCUTS_PATH
+                b.display_keys, b.command, shortcuts_path_str
             ));
         } else if cfg!(not(target_os = "haiku")) {
             messages.push(format!(
@@ -102,7 +115,7 @@ pub fn install_shell_shortcuts() -> Result<Vec<String>, String> {
         } else {
             return Err(format!(
                 "Failed to register {} -> {} in {}",
-                b.display_keys, b.command, DEFAULT_SHORTCUTS_PATH
+                b.display_keys, b.command, shortcuts_path_str
             ));
         }
     }
