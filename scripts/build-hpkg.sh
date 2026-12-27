@@ -11,13 +11,18 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="${VERSION:-0.1.0}"
-if [[ ! "$VERSION" =~ ^[0-9A-Za-z._~-]+$ ]]; then
-  echo "Error: invalid VERSION '$VERSION'" >&2
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([~-][A-Za-z0-9.+]+)?$ ]]; then
+  echo "Error: invalid VERSION '$VERSION' (expected semver like 0.1.0)" >&2
   exit 1
 fi
 HAIKU_BUILD="${HAIKU_BUILD:-/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64}"
-SYSROOT="${HAIKU_SYSROOT:-$HAIKU_BUILD/cross-tools-x86_64/sysroot}"
-CROSS_CXX="${CROSS_CXX:-$HAIKU_BUILD/cross-tools-x86_64/bin/x86_64-unknown-haiku-g++}"
+CROSS_ROOT="${RENKU_CROSS_TOOLS:-$HAIKU_BUILD/cross-tools-x86_64}"
+SYSROOT="${HAIKU_SYSROOT:-$CROSS_ROOT/sysroot}"
+CROSS_CXX="${CROSS_CXX:-$CROSS_ROOT/bin/x86_64-unknown-haiku-g++}"
+NM_TOOL="${NM_TOOL:-$CROSS_ROOT/bin/x86_64-unknown-haiku-nm}"
+if [[ ! -x "$NM_TOOL" ]] && command -v nm >/dev/null 2>&1; then
+  NM_TOOL="$(command -v nm)"
+fi
 TOOLS_DIR="$HAIKU_BUILD/objects/linux/x86_64/release/tools"
 
 CC_BIN="${CC_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-control-center}"
@@ -25,13 +30,26 @@ NC_BIN="${NC_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-notificati
 CLI_BIN="${CLI_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-shell}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
 
-PACKAGE_TOOL="${PACKAGE_TOOL:-$TOOLS_DIR/package/package}"
+PACKAGE_TOOL="${PACKAGE_TOOL:-}"
+if [[ -z "$PACKAGE_TOOL" ]]; then
+  if [[ -x "$TOOLS_DIR/package/package" ]]; then
+    PACKAGE_TOOL="$TOOLS_DIR/package/package"
+  elif command -v package >/dev/null 2>&1; then
+    PACKAGE_TOOL="$(command -v package)"
+  else
+    echo "Error: Haiku 'package' tool not found (set PACKAGE_TOOL or HAIKU_BUILD)." >&2
+    exit 1
+  fi
+fi
+
 RC_TOOL="${RC_TOOL:-$TOOLS_DIR/rc/rc}"
 XRES_TOOL="${XRES_TOOL:-$TOOLS_DIR/xres}"
 RESATTR_TOOL="${RESATTR_TOOL:-$TOOLS_DIR/resattr/resattr}"
 SETTYPE_TOOL="${SETTYPE_TOOL:-$TOOLS_DIR/settype}"
 
-export LD_LIBRARY_PATH="$HAIKU_BUILD/objects/linux/lib:${LD_LIBRARY_PATH:-}"
+if [[ -d "$HAIKU_BUILD/objects/linux/lib" ]]; then
+  export LD_LIBRARY_PATH="$HAIKU_BUILD/objects/linux/lib:${LD_LIBRARY_PATH:-}"
+fi
 
 for bin in "$CC_BIN" "$NC_BIN" "$CLI_BIN"; do
   if [[ ! -f "$bin" ]]; then
@@ -66,17 +84,30 @@ chmod 0755 "$STAGE_DIR/bin/renku-shell"
 
 # 2. Cross-compile native Deskbar tray replicant add-on (`RenkuShellTray`)
 INC="$SYSROOT/boot/system/develop/headers"
+LIB_FLAGS=("-L$SYSROOT/boot/system/develop/lib")
+if [[ -d "$SYSROOT/boot/system/lib" ]]; then
+  LIB_FLAGS+=("-L$SYSROOT/boot/system/lib" "-Wl,-rpath-link,$SYSROOT/boot/system/lib")
+fi
+if [[ -d "/system/develop/lib" ]]; then
+  LIB_FLAGS+=("-L/system/develop/lib")
+fi
+if [[ -d "/system/lib" ]]; then
+  LIB_FLAGS+=("-L/system/lib" "-Wl,-rpath-link,/system/lib")
+fi
 "$CROSS_CXX" \
   --sysroot="$SYSROOT" \
   -shared -fPIC -O2 -Wall -Wextra -Werror -fno-exceptions -Wl,--no-undefined \
   -I"$INC" -I"$INC/os" -I"$INC/os/app" -I"$INC/os/interface" \
   -I"$INC/os/kernel" -I"$INC/os/net" -I"$INC/os/storage" -I"$INC/os/support" \
   "$ROOT_DIR/tray/RenkuShellTray.cpp" \
-  -L"$SYSROOT/boot/system/develop/lib" \
+  "${LIB_FLAGS[@]}" \
   -lbe -lbnetapi -lnetwork -lroot \
   -o "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray"
 chmod 0755 "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray"
-NM_TOOL="$HAIKU_BUILD/cross-tools-x86_64/bin/x86_64-unknown-haiku-nm"
+if command -v readelf >/dev/null 2>&1 && readelf -rW "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray" | grep -q "R_X86_64_TPOFF"; then
+  echo "Error: RenkuShellTray contains R_X86_64_TPOFF relocations unsupported by Haiku runtime_loader" >&2
+  exit 1
+fi
 DYNSYM="$("$NM_TOOL" -D "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray")"
 if ! grep -q "RenkuShellTrayView11Instantiate" <<<"$DYNSYM"; then
   echo "Error: RenkuShellTrayView::Instantiate is not exported in .dynsym!" >&2
@@ -104,10 +135,14 @@ embed_rdef() {
   rm -f "$rsrc_tmp"
 }
 
-embed_rdef "$STAGE_DIR/apps/RenkuControlCenter" "$ROOT_DIR/packaging/RenkuControlCenter.rdef"
-embed_rdef "$STAGE_DIR/apps/RenkuNotificationCenter" "$ROOT_DIR/packaging/RenkuNotificationCenter.rdef"
-embed_rdef "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray" "$ROOT_DIR/packaging/RenkuShellTray.rdef"
-echo "[OK] Embedded HVIF icons + app_signature + BFS attributes"
+if [[ -x "$RC_TOOL" && -x "$XRES_TOOL" ]]; then
+  embed_rdef "$STAGE_DIR/apps/RenkuControlCenter" "$ROOT_DIR/packaging/RenkuControlCenter.rdef"
+  embed_rdef "$STAGE_DIR/apps/RenkuNotificationCenter" "$ROOT_DIR/packaging/RenkuNotificationCenter.rdef"
+  embed_rdef "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray" "$ROOT_DIR/packaging/RenkuShellTray.rdef"
+  echo "[OK] Embedded HVIF icons + app_signature + BFS attributes"
+else
+  echo "[INFO] Host rc/xres tools unavailable; packaging ELF binaries without host-compiled .rsrc"
+fi
 
 # 4. Deskbar menu entries, license, and .catkeys locales
 ln -sf "../../../../apps/RenkuControlCenter" "$STAGE_DIR/data/deskbar/menu/Applications/Control Center"

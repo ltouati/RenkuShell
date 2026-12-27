@@ -5,6 +5,7 @@ fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "haiku" {
         println!("cargo:rerun-if-changed=cpp/renku_shell_bridge.cpp");
+        println!("cargo:rerun-if-env-changed=HAIKU_SYSROOT");
         let sysroot = std::env::var("HAIKU_SYSROOT").unwrap_or_else(|_| {
             "/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64/cross-tools-x86_64/sysroot"
                 .to_string()
