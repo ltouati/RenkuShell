@@ -1,0 +1,120 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+#![forbid(unsafe_code)]
+
+use std::time::Instant;
+
+use gpui::{AbsoluteLength, DefiniteLength, Length, Styled, div};
+use renku_kit::animation::{Animated, MotionKind};
+use renku_shell::shell_anim::{
+    PaneNavDirection, PaneNavState, drawer_appear_motion, drawer_appear_transition,
+    meter_fill_motion, pane_motion, pane_transition, popover_appear_transition,
+    section_reveal_motion, section_reveal_transition, toggle_bg_motion,
+};
+
+#[test]
+fn pane_nav_state_tracks_initial_forward_back_and_ignores_noop() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DemoPane {
+        Root,
+        Wifi,
+        Bluetooth,
+    }
+
+    let mut nav = PaneNavState::new(DemoPane::Root, DemoPane::Root);
+    assert_eq!(nav.current(), DemoPane::Root);
+    assert_eq!(nav.generation(), 0);
+    assert_eq!(nav.direction(), PaneNavDirection::Initial);
+
+    // Navigating to the same pane is a no-op (does not replay transition)
+    assert!(!nav.navigate(DemoPane::Root));
+    assert_eq!(nav.generation(), 0);
+
+    // Pushing into a sub-pane bumps generation with Forward direction
+    assert!(nav.navigate(DemoPane::Wifi));
+    assert_eq!(nav.current(), DemoPane::Wifi);
+    assert_eq!(nav.generation(), 1);
+    assert_eq!(nav.direction(), PaneNavDirection::Forward);
+
+    // Switching sibling sub-pane also pushes Forward
+    assert!(nav.navigate(DemoPane::Bluetooth));
+    assert_eq!(nav.generation(), 2);
+    assert_eq!(nav.direction(), PaneNavDirection::Forward);
+
+    // Returning to root bumps generation with Back direction
+    assert!(nav.navigate(DemoPane::Root));
+    assert_eq!(nav.current(), DemoPane::Root);
+    assert_eq!(nav.generation(), 3);
+    assert_eq!(nav.direction(), PaneNavDirection::Back);
+
+    // Launching directly on a non-root pane (e.g. `--pane=wifi`) starts Initial and pops Back
+    let mut direct = PaneNavState::new(DemoPane::Root, DemoPane::Wifi);
+    assert_eq!(direct.direction(), PaneNavDirection::Initial);
+    assert_eq!(direct.generation(), 0);
+    assert!(!direct.navigate(DemoPane::Wifi));
+    assert_eq!(direct.generation(), 0);
+    assert!(direct.navigate(DemoPane::Root));
+    assert_eq!(direct.direction(), PaneNavDirection::Back);
+    assert_eq!(direct.generation(), 1);
+}
+
+#[test]
+fn pane_and_surface_transitions_apply_expected_directional_offsets() {
+    let px_val = |len: Option<Length>| -> f32 {
+        match len {
+            Some(Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Pixels(p)))) => {
+                p.as_f32()
+            }
+            _ => 0.0,
+        }
+    };
+
+    // Initial Control Center popover drops slightly from above (negative top at progress 0)
+    let mut init_el = pane_transition(PaneNavDirection::Initial).apply(div(), 0.0, true);
+    assert!(px_val(init_el.style().inset.top) < 0.0);
+    assert_eq!(init_el.style().opacity, Some(0.0));
+    assert!(pane_motion(PaneNavDirection::Initial).warmup_frame_count() >= 1);
+
+    // Forward push into sub-pane enters from trailing edge (positive left at progress 0)
+    let mut fwd_el = pane_transition(PaneNavDirection::Forward).apply(div(), 0.0, true);
+    assert!(px_val(fwd_el.style().inset.left) > 0.0);
+    assert_eq!(fwd_el.style().opacity, Some(0.0));
+
+    // Back pop to Main enters from leading edge (negative left at progress 0)
+    let mut back_el = pane_transition(PaneNavDirection::Back).apply(div(), 0.0, true);
+    assert!(px_val(back_el.style().inset.left) < 0.0);
+    assert_eq!(back_el.style().opacity, Some(0.0));
+
+    // Notification Center drawer enters from trailing edge (positive left at progress 0)
+    let mut drawer_el = drawer_appear_transition().apply(div(), 0.0, true);
+    assert!(px_val(drawer_el.style().inset.left) > 0.0);
+    assert_eq!(drawer_el.style().opacity, Some(0.0));
+    assert!(drawer_appear_motion().warmup_frame_count() >= 1);
+
+    // Section reveal & popover appear helpers settle cleanly to identity at progress 1.0
+    let mut sec_done = section_reveal_transition().apply(div(), 1.0, true);
+    assert_eq!(sec_done.style().opacity, Some(1.0));
+    assert!(sec_done.style().inset.top.is_none());
+
+    let mut pop_done = popover_appear_transition().apply(div(), 1.0, true);
+    assert_eq!(pop_done.style().opacity, Some(1.0));
+
+    // All preset motions are non-instant and settle immediately under reduce_motion = true
+    let now = Instant::now();
+    for motion in [
+        pane_motion(PaneNavDirection::Initial),
+        pane_motion(PaneNavDirection::Forward),
+        pane_motion(PaneNavDirection::Back),
+        drawer_appear_motion(),
+        section_reveal_motion(),
+        toggle_bg_motion(),
+        meter_fill_motion(),
+    ] {
+        assert_ne!(motion.kind(), MotionKind::Instant);
+        let mut anim = Animated::new(0.0_f32);
+        anim.animate_to(1.0, motion);
+        assert_eq!(anim.sample_at(now, true), 1.0);
+        assert!(anim.is_settled());
+    }
+}

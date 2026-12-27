@@ -13,6 +13,7 @@ use renku_shell::layout::{ControlCenterLayout, DndPreset, compute_dnd_until};
 use renku_shell::live_sync::{self, DragGuards, SystemEvents};
 use renku_shell::media_thumb::{load_media_preview, parse_file_uri};
 use renku_shell::plugins::{self, ControlWidget, ControlWidgetKind};
+use renku_shell::shell_anim::PaneNavState;
 use renku_shell::status::{
     SystemStatus, current_unix_secs, kelvin_to_slider, slider_to_kelvin,
 };
@@ -94,7 +95,7 @@ impl ControlCenterView {
             theme,
             catalog,
             status,
-            active_pane: initial_pane,
+            pane_nav: PaneNavState::new(ActivePane::Main, initial_pane),
             wifi_networks: Vec::new(),
             wifi_scanning: false,
             wifi_scan_started: None,
@@ -330,19 +331,19 @@ impl ControlCenterView {
                         }
 
                         if events.intersects(SystemEvents::AUDIO)
-                            && this.active_pane == ActivePane::Sound
+                            && this.active_pane() == ActivePane::Sound
                         {
                             this.load_audio_outputs(cx);
                         }
                         if events.intersects(SystemEvents::NETWORK)
-                            && this.active_pane == ActivePane::Wifi
+                            && this.active_pane() == ActivePane::Wifi
                             && !this.wifi_scanning
                             && this.wifi_password_ssid.is_none()
                         {
                             this.load_wifi_networks(false, cx);
                         }
                         if events.intersects(SystemEvents::APPS)
-                            && this.active_pane == ActivePane::Bluetooth
+                            && this.active_pane() == ActivePane::Bluetooth
                             && !this.bt_scanning
                         {
                             if this.status.bluetooth_running {
@@ -400,8 +401,17 @@ impl ControlCenterView {
         .detach();
     }
 
+    #[inline]
+    pub(crate) fn active_pane(&self) -> ActivePane {
+        self.pane_nav.current()
+    }
+
+    pub(crate) fn navigate_pane(&mut self, next: ActivePane) {
+        self.pane_nav.navigate(next);
+    }
+
     pub(crate) fn open_wifi_pane(&mut self, cx: &mut Context<Self>) {
-        self.active_pane = ActivePane::Wifi;
+        self.navigate_pane(ActivePane::Wifi);
         self.wifi_password_ssid = None;
         self.wifi_auth_error = None;
         self.load_wifi_networks(false, cx);
@@ -409,7 +419,7 @@ impl ControlCenterView {
     }
 
     pub(crate) fn open_bluetooth_pane(&mut self, cx: &mut Context<Self>) {
-        self.active_pane = ActivePane::Bluetooth;
+        self.navigate_pane(ActivePane::Bluetooth);
         if self.status.bluetooth_running {
             self.load_bluetooth_devices(false, cx);
         } else {
@@ -419,13 +429,13 @@ impl ControlCenterView {
     }
 
     pub(crate) fn open_sound_pane(&mut self, cx: &mut Context<Self>) {
-        self.active_pane = ActivePane::Sound;
+        self.navigate_pane(ActivePane::Sound);
         self.load_audio_outputs(cx);
         cx.notify();
     }
 
     pub(crate) fn open_display_pane(&mut self, cx: &mut Context<Self>) {
-        self.active_pane = ActivePane::Display;
+        self.navigate_pane(ActivePane::Display);
         self.pane_sync_gen = self.pane_sync_gen.wrapping_add(1);
         let gen_token = self.pane_sync_gen;
         cx.notify();
@@ -455,7 +465,7 @@ impl ControlCenterView {
     }
 
     pub(crate) fn open_battery_pane(&mut self, cx: &mut Context<Self>) {
-        self.active_pane = ActivePane::Battery;
+        self.navigate_pane(ActivePane::Battery);
         self.pane_sync_gen = self.pane_sync_gen.wrapping_add(1);
         let gen_token = self.pane_sync_gen;
         cx.notify();
@@ -652,7 +662,7 @@ impl ControlCenterView {
     }
 
     pub(crate) fn go_back_main(&mut self, cx: &mut Context<Self>) {
-        self.active_pane = ActivePane::Main;
+        self.navigate_pane(ActivePane::Main);
         self.wifi_password_ssid = None;
         self.wifi_password_input.zeroize_clear();
         self.wifi_auth_error = None;
@@ -1062,7 +1072,7 @@ impl ControlCenterView {
         let (enabled, until) = compute_dnd_until(preset, now, h, m);
         self.status.dnd_enabled = enabled;
         self.status.dnd_until = until;
-        self.active_pane = ActivePane::Main;
+        self.navigate_pane(ActivePane::Main);
         cx.notify();
         cx.background_executor()
             .spawn(async move {
@@ -1287,7 +1297,7 @@ impl ControlCenterView {
                             this.eq_animating = false;
                             return false;
                         }
-                        if this.active_pane == ActivePane::Main {
+                        if this.active_pane() == ActivePane::Main {
                             cx.notify();
                         }
                         true

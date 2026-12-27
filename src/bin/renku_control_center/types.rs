@@ -8,6 +8,7 @@ use renku_shell::devices::{AudioOutputDevice, BluetoothDeviceInfo, WifiNetwork};
 use renku_shell::i18n::Catalog;
 use renku_shell::layout::ControlCenterLayout;
 use renku_shell::plugins::ControlWidget;
+use renku_shell::shell_anim::PaneNavState;
 use renku_shell::status::SystemStatus;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -119,7 +120,7 @@ pub(crate) struct ControlCenterView {
     pub(crate) theme: HaikuTheme,
     pub(crate) catalog: Catalog,
     pub(crate) status: SystemStatus,
-    pub(crate) active_pane: ActivePane,
+    pub(crate) pane_nav: PaneNavState<ActivePane>,
     pub(crate) wifi_networks: Vec<WifiNetwork>,
     pub(crate) wifi_scanning: bool,
     pub(crate) wifi_scan_started: Option<Instant>,

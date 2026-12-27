@@ -73,10 +73,12 @@ jobs:
             src/notification_anim.rs \
             src/notifications.rs \
             src/plugins.rs \
+            src/shell_anim.rs \
             src/shortcuts.rs \
             src/status.rs \
             src/today.rs \
             tests/post_install.rs \
+            tests/shell_anim_transitions.rs \
             sdk/renku-shell-sdk/src/lib.rs; do
             grep -q '^#!\[forbid(unsafe_code)\]' "$f" || { echo "Missing forbid(unsafe_code): $f"; exit 1; }
           done

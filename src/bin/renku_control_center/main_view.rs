@@ -9,6 +9,7 @@ use gpui::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, img, px,
     rgb,
 };
+use renku_kit::animation::RenkuAnimateExt;
 use renku_kit::{
     B_DARKEN_2_TINT, ControlState, SliderState, renku_smooth_slider, tint_color,
 };
@@ -21,6 +22,9 @@ use renku_shell::icons::{
 use renku_shell::layout::format_dnd_remaining;
 use renku_shell::media_thumb::{is_video_path, parse_file_uri};
 use renku_shell::plugins::{ControlWidget, ControlWidgetKind};
+use renku_shell::shell_anim::{
+    meter_fill_motion, pane_motion, pane_transition, toggle_bg_motion,
+};
 use renku_shell::status::{
     NetworkKind, blend_rgb, contrast_on, current_unix_secs, ensure_white_text_accent,
     format_media_time, media_progress_fraction,
@@ -65,7 +69,10 @@ impl Render for ControlCenterView {
         let row_hover = if is_dark { 0x414141 } else { 0xeaeaea };
         let inner_bevel = if is_dark { 0x3b3b3b } else { 0xffffff };
 
-        if self.active_pane != ActivePane::Main {
+        let pane_gen = self.pane_nav.generation();
+        let pane_dir = self.pane_nav.direction();
+
+        if self.active_pane() != ActivePane::Main {
             let pane_style = PaneStyle {
                 font_scale,
                 plain_font: m.plain_font,
@@ -86,7 +93,7 @@ impl Render for ControlCenterView {
                 btn_hover,
                 row_hover,
             };
-            let content = match self.active_pane {
+            let content = match self.active_pane() {
                 ActivePane::Wifi => self.render_wifi_pane(pane_style, cx),
                 ActivePane::Bluetooth => self.render_bluetooth_pane(pane_style, cx),
                 ActivePane::Sound => self.render_sound_pane(pane_style, cx),
@@ -96,25 +103,16 @@ impl Render for ControlCenterView {
                 ActivePane::Customize => self.render_customize_pane(pane_style, cx),
                 ActivePane::Main => unreachable!(),
             };
-            return div()
-                .id("renku-control-center-root")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .bg(rgb(panel_bg))
-                .border_1()
-                .border_color(rgb(outer_border))
-                .on_key_down(cx.listener(Self::on_key_down))
-                .on_mouse_move(cx.listener(Self::on_mouse_move))
-                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-                .child(
-                    div()
-                        .size_full()
-                        .border_t_1()
-                        .border_l_1()
-                        .border_color(rgb(inner_bevel))
-                        .p(px(outer_pad))
-                        .child(content),
-                );
+            return self.wrap_popover_pane(
+                content,
+                pane_gen,
+                pane_dir,
+                panel_bg,
+                outer_border,
+                inner_bevel,
+                outer_pad,
+                cx,
+            );
         }
 
         let (track_left, track_width) = slider_track_metrics(self.popover_width, font_scale);
@@ -225,7 +223,6 @@ impl Render for ControlCenterView {
                     .h(px(circle_lg))
                     .rounded(px(circle_lg * 0.5))
                     .flex_shrink_0()
-                    .bg(rgb(wifi_circle_bg))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -238,7 +235,8 @@ impl Render for ControlCenterView {
                         ))
                         .w(px(icon_lg as f32))
                         .h(px(icon_lg as f32)),
-                    ),
+                    )
+                    .animate_bg("cc-wifi-circle-bg", wifi_circle_bg, toggle_bg_motion()),
             )
             .child(
                 div()
@@ -319,7 +317,6 @@ impl Render for ControlCenterView {
                             .h(px(circle_lg))
                             .rounded(px(circle_lg * 0.5))
                             .flex_shrink_0()
-                            .bg(rgb(bt_circle_bg))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -339,7 +336,8 @@ impl Render for ControlCenterView {
                                 ))
                                 .w(px(icon_lg as f32))
                                 .h(px(icon_lg as f32)),
-                            ),
+                            )
+                            .animate_bg("cc-bt-circle-bg", bt_circle_bg, toggle_bg_motion()),
                     )
                     .child(
                         div()
@@ -445,9 +443,7 @@ impl Render for ControlCenterView {
             .w_full()
             .p(px(gap_sm))
             .rounded(px(4.0))
-            .bg(rgb(if dnd_on { accent } else { card_bg }))
             .border_1()
-            .border_color(rgb(if dnd_on { accent } else { card_border }))
             .flex()
             .flex_row()
             .items_center()
@@ -456,7 +452,7 @@ impl Render for ControlCenterView {
                 MouseButton::Left,
                 cx.listener(|this, _ev, _win, cx| {
                     cx.stop_propagation();
-                    this.active_pane = ActivePane::Dnd;
+                    this.navigate_pane(ActivePane::Dnd);
                     cx.notify();
                 }),
             )
@@ -499,7 +495,10 @@ impl Render for ControlCenterView {
                 ))
                 .w(px(chevron_sz as f32))
                 .h(px(chevron_sz as f32)),
-            );
+            )
+            .animated("cc-dnd-tile-anim", toggle_bg_motion())
+            .bg(if dnd_on { accent } else { card_bg })
+            .border_color(if dnd_on { accent } else { card_border });
 
         let dark_on = self.status.dark_mode;
         let dark_tile_bg = if dark_on { accent } else { card_bg };
@@ -525,9 +524,7 @@ impl Render for ControlCenterView {
                     .px(px(4.0))
                     .py(px(7.0))
                     .rounded(px(4.0))
-                    .bg(rgb(dark_tile_bg))
                     .border_1()
-                    .border_color(rgb(if dark_on { accent } else { card_border }))
                     .flex()
                     .flex_col()
                     .justify_center()
@@ -556,7 +553,10 @@ impl Render for ControlCenterView {
                             .child(SharedString::from(
                                 self.catalog.tr("Dark Mode").to_string(),
                             )),
-                    ),
+                    )
+                    .animated("cc-dark-tile-anim", toggle_bg_motion())
+                    .bg(dark_tile_bg)
+                    .border_color(if dark_on { accent } else { card_border }),
             )
             .child(
                 div()
@@ -567,9 +567,7 @@ impl Render for ControlCenterView {
                     .px(px(4.0))
                     .py(px(7.0))
                     .rounded(px(4.0))
-                    .bg(rgb(ns_tile_bg))
                     .border_1()
-                    .border_color(rgb(if ns_on { night_amber } else { card_border }))
                     .flex()
                     .flex_col()
                     .justify_center()
@@ -598,7 +596,10 @@ impl Render for ControlCenterView {
                             .child(SharedString::from(
                                 self.catalog.tr("Night Shift").to_string(),
                             )),
-                    ),
+                    )
+                    .animated("cc-night-tile-anim", toggle_bg_motion())
+                    .bg(ns_tile_bg)
+                    .border_color(if ns_on { night_amber } else { card_border }),
             );
 
         let top_grid = div()
@@ -1328,7 +1329,7 @@ impl Render for ControlCenterView {
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _win, cx| {
                                     cx.stop_propagation();
-                                    this.active_pane = ActivePane::Customize;
+                                    this.navigate_pane(ActivePane::Customize);
                                     cx.notify();
                                 }),
                             )
@@ -1361,8 +1362,6 @@ impl Render for ControlCenterView {
                             )),
                     ),
             );
-
-        let inner_bevel = if is_dark { 0x3b3b3b } else { 0xffffff };
 
         // Render built-in modules and SDK Custom Widgets together in the user's
         // unified `self.layout.order`, pairing adjacent compact SDK widgets 2-up.
@@ -1601,8 +1600,10 @@ impl Render for ControlCenterView {
                     let fill_w = (track_width * pct)
                         .round()
                         .max(if pct > 0.01 { 4.0 } else { 0.0 });
+                    let meter_card_id = SharedString::from(format!("cc-sdk-meter:{}", w.id));
+                    let meter_fill_id = SharedString::from(format!("cc-sdk-meter-fill:{}", w.id));
                     let mut meter_card = div()
-                        .id(("cc-sdk-meter", w_idx))
+                        .id(meter_card_id)
                         .cursor_pointer()
                         .w_full()
                         .p(px(card_pad))
@@ -1679,9 +1680,13 @@ impl Render for ControlCenterView {
                                 .child(
                                     div()
                                         .h_full()
-                                        .w(px(fill_w))
                                         .rounded(px(3.0))
-                                        .bg(rgb(w_accent)),
+                                        .bg(rgb(w_accent))
+                                        .animate_width(
+                                            meter_fill_id,
+                                            fill_w,
+                                            meter_fill_motion(),
+                                        ),
                                 ),
                         );
                     }
@@ -1706,27 +1711,64 @@ impl Render for ControlCenterView {
 
         let main_col = div()
             .size_full()
-            .border_t_1()
-            .border_l_1()
-            .border_color(rgb(inner_bevel))
-            .p(px(outer_pad))
             .flex()
             .flex_col()
             .justify_between()
             .gap(px(gap_md))
             .child(body_col)
-            .child(footer);
+            .child(footer)
+            .into_any_element();
 
+        self.wrap_popover_pane(
+            main_col,
+            pane_gen,
+            pane_dir,
+            panel_bg,
+            outer_border,
+            inner_bevel,
+            outer_pad,
+            cx,
+        )
+    }
+}
+
+impl ControlCenterView {
+    #[allow(clippy::too_many_arguments)]
+    fn wrap_popover_pane(
+        &self,
+        content: gpui::AnyElement,
+        pane_gen: u64,
+        pane_dir: renku_shell::shell_anim::PaneNavDirection,
+        panel_bg: u32,
+        outer_border: u32,
+        inner_bevel: u32,
+        outer_pad: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         div()
             .id("renku-control-center-root")
             .track_focus(&self.focus_handle)
             .size_full()
+            .overflow_hidden()
             .bg(rgb(panel_bg))
             .border_1()
             .border_color(rgb(outer_border))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .child(main_col)
+            .child(
+                div()
+                    .size_full()
+                    .overflow_hidden()
+                    .border_t_1()
+                    .border_l_1()
+                    .border_color(rgb(inner_bevel))
+                    .p(px(outer_pad))
+                    .child(div().size_full().child(content).with_appear_transition(
+                        ("cc-pane-anim", pane_gen),
+                        pane_transition(pane_dir),
+                        pane_motion(pane_dir),
+                    )),
+            )
     }
 }

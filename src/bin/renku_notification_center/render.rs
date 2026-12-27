@@ -6,6 +6,7 @@ use gpui::{
     Context, ImageSource, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, div, img, px, rgb,
 };
+use renku_kit::animation::RenkuAnimateExt;
 use renku_kit::{B_DARKEN_2_TINT, renku_vertical_scrollbar, tint_color};
 use renku_shell::bridge;
 use renku_shell::icons::{ShellIcon, icon_image};
@@ -14,6 +15,10 @@ use renku_shell::notification_anim::{CARD_GAP_PX, ExitPhase};
 use renku_shell::notifications::{
     NotificationFilter, NotificationKind, format_relative_time, notification_app_key,
     notification_launch_target,
+};
+use renku_shell::shell_anim::{
+    drawer_appear_motion, drawer_appear_transition, section_reveal_motion,
+    section_reveal_transition, toggle_bg_motion,
 };
 use renku_shell::status::{
     blend_rgb, contrast_on, current_unix_secs, ensure_white_text_accent, format_date_parts,
@@ -118,16 +123,17 @@ impl Render for NotificationCenterView {
             .px(px(9.0))
             .py(px(4.0))
             .rounded(px(3.0))
-            .bg(rgb(if dnd_active { accent } else { btn_bg }))
             .border_1()
-            .border_color(rgb(if dnd_active { accent } else { card_border }))
             .text_size(px(m.sub_font))
             .text_color(rgb(if dnd_active { on_accent } else { panel_text }))
             .on_click(cx.listener(|this, _ev, _win, cx| {
                 this.show_dnd_presets = !this.show_dnd_presets;
                 cx.notify();
             }))
-            .child(SharedString::from(dnd_label));
+            .child(SharedString::from(dnd_label))
+            .animated("nc-dnd-toggle-anim", toggle_bg_motion())
+            .bg(if dnd_active { accent } else { btn_bg })
+            .border_color(if dnd_active { accent } else { card_border });
 
         let clear_btn = div()
             .id("nc-clear-all")
@@ -164,6 +170,7 @@ impl Render for NotificationCenterView {
             .text_color(rgb(panel_text))
             .on_click(cx.listener(|this, _ev, _win, cx| {
                 this.today_expanded = !this.today_expanded;
+                this.today_user_toggled = true;
                 cx.notify();
             }))
             .child(SharedString::from(self.catalog.tr("Today").to_string()))
@@ -265,7 +272,13 @@ impl Render for NotificationCenterView {
                         .child(SharedString::from(self.catalog.tr(lbl).to_string())),
                 );
             }
-            header = header.child(preset_bar);
+            header = header.child(div().w_full().overflow_hidden().child(
+                preset_bar.with_appear_transition(
+                    "nc-dnd-presets-in",
+                    section_reveal_transition(),
+                    section_reveal_motion(),
+                ),
+            ));
         }
 
         // Filter pills: All | Unread | Important | Muted (when any muted)
@@ -306,9 +319,7 @@ impl Render for NotificationCenterView {
                     .px(px(8.0))
                     .py(px(2.5))
                     .rounded(px(3.0))
-                    .bg(rgb(if active { accent } else { btn_bg }))
                     .border_1()
-                    .border_color(rgb(if active { accent } else { card_border }))
                     .text_size(px((m.sub_font - 1.0).max(9.5)))
                     .font_weight(if active {
                         gpui::FontWeight::SEMIBOLD
@@ -319,7 +330,10 @@ impl Render for NotificationCenterView {
                     .on_click(cx.listener(move |this, _ev, _win, cx| {
                         this.set_filter(tab, cx);
                     }))
-                    .child(SharedString::from(lbl)),
+                    .child(SharedString::from(lbl))
+                    .animated(("nc-filter-tab-anim", t_idx), toggle_bg_motion())
+                    .bg(if active { accent } else { btn_bg })
+                    .border_color(if active { accent } else { card_border }),
             );
         }
         if !self.snapshot.muted_apps.is_empty() {
@@ -331,9 +345,7 @@ impl Render for NotificationCenterView {
                     .px(px(8.0))
                     .py(px(2.5))
                     .rounded(px(3.0))
-                    .bg(rgb(if active { accent } else { btn_bg }))
                     .border_1()
-                    .border_color(rgb(if active { accent } else { card_border }))
                     .text_size(px((m.sub_font - 1.0).max(9.5)))
                     .text_color(rgb(if active { on_accent } else { panel_text }))
                     .on_click(cx.listener(|this, _ev, _win, cx| {
@@ -343,7 +355,10 @@ impl Render for NotificationCenterView {
                         "{} ({})",
                         self.catalog.tr("Muted"),
                         self.snapshot.muted_apps.len()
-                    )),
+                    ))
+                    .animated("nc-filter-muted-anim", toggle_bg_motion())
+                    .bg(if active { accent } else { btn_bg })
+                    .border_color(if active { accent } else { card_border }),
             );
         }
 
@@ -377,7 +392,12 @@ impl Render for NotificationCenterView {
                     .child(status_summary),
             );
 
-        let mut today_section = div().w_full().flex().flex_col().gap(px(6.0));
+        let mut today_section = div()
+            .w_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(6.0));
 
         if self.today_expanded {
             let mut week_row = div()
@@ -423,7 +443,7 @@ impl Render for NotificationCenterView {
                 );
             }
 
-            today_section = today_section.child(
+            let mut today_content = div().w_full().flex().flex_col().gap(px(6.0)).child(
                 div()
                     .w_full()
                     .px(px(10.0))
@@ -552,7 +572,16 @@ impl Render for NotificationCenterView {
                     );
                 }
 
-                today_section = today_section.child(widget_card);
+                today_content = today_content.child(widget_card);
+            }
+            if self.today_user_toggled {
+                today_section = today_section.child(today_content.with_appear_transition(
+                    "nc-today-in",
+                    section_reveal_transition(),
+                    section_reveal_motion(),
+                ));
+            } else {
+                today_section = today_section.child(today_content);
             }
         } else {
             today_section = today_section.child(
@@ -1084,6 +1113,7 @@ impl Render for NotificationCenterView {
             .id("renku-notification-center-root")
             .track_focus(&self.focus_handle)
             .size_full()
+            .overflow_hidden()
             .bg(rgb(panel_bg))
             .border_1()
             .border_color(rgb(outer_border))
@@ -1092,17 +1122,27 @@ impl Render for NotificationCenterView {
             .child(
                 div()
                     .size_full()
+                    .overflow_hidden()
                     .border_t_1()
                     .border_l_1()
                     .border_color(rgb(inner_bevel))
                     .p(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(header)
-                    .child(today_section)
-                    .child(filter_bar)
-                    .child(body_row),
+                    .child(
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(header)
+                            .child(today_section)
+                            .child(filter_bar)
+                            .child(body_row)
+                            .with_appear_transition(
+                                "nc-drawer-appear",
+                                drawer_appear_transition(),
+                                drawer_appear_motion(),
+                            ),
+                    ),
             )
     }
 }
