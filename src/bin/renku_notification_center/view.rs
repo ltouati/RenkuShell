@@ -1,7 +1,10 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
-use gpui::{Context, FocusHandle, KeyDownEvent, RenderImage, ScrollDelta, ScrollEvent, Window};
+use gpui::{
+    Bounds, Context, FocusHandle, KeyDownEvent, Pixels, RenderImage, ScrollDelta, ScrollEvent,
+    Window,
+};
 use image::{Frame, RgbaImage};
 use renku_kit::{HaikuTheme, ScrollBarState};
 use renku_shell::bridge;
@@ -9,6 +12,9 @@ use renku_shell::i18n::Catalog;
 use renku_shell::instance::{dismiss_if_running, pid_file_for};
 use renku_shell::layout::{DndPreset, compute_dnd_until};
 use renku_shell::live_sync::{self, DragGuards, SystemEvents};
+use renku_shell::notification_anim::{
+    NotificationExitQueue, PendingExitAction, item_matches_exit_action, select_exit_targets,
+};
 use renku_shell::notifications::{
     NotificationFilter, NotificationItem, NotificationKind, NotificationSnapshot,
     VisibleNotificationCard, build_visible_cards, filter_notifications,
@@ -45,6 +51,10 @@ pub(crate) struct NotificationCenterView {
     pub(crate) app_icon_order: VecDeque<String>,
     pub(crate) stale_images: Vec<Arc<RenderImage>>,
     pub(crate) expanded_groups: HashSet<String>,
+    pub(crate) exit_queue: NotificationExitQueue,
+    pub(crate) measured_card_heights: HashMap<i64, f32>,
+    pub(crate) measured_list_width: f32,
+    pub(crate) pending_reload: bool,
     pub(crate) scrollbar: ScrollBarState,
     pub(crate) reload_gen: u64,
     pub(crate) preview_sample: bool,
@@ -173,6 +183,10 @@ impl NotificationCenterView {
             app_icon_order: VecDeque::new(),
             stale_images: Vec::new(),
             expanded_groups: HashSet::new(),
+            exit_queue: NotificationExitQueue::new(),
+            measured_card_heights: HashMap::new(),
+            measured_list_width: BASE_DRAWER_WIDTH - 24.0,
+            pending_reload: false,
             scrollbar: ScrollBarState::new(),
             reload_gen: 0,
             preview_sample,
@@ -202,6 +216,31 @@ impl NotificationCenterView {
             .count();
         let filtered = filter_notifications(&self.customized.entries, self.filter);
         self.visible_cards = build_visible_cards(&filtered, &self.expanded_groups);
+        let active_ids: HashSet<i64> = self.visible_cards.iter().map(|c| c.item.id).collect();
+        self.measured_card_heights
+            .retain(|&id, _| active_ids.contains(&id) || self.exit_queue.is_card_exiting(id));
+    }
+
+    pub(crate) fn estimated_card_height(&self) -> f32 {
+        (self.theme.metrics().plain_font * 6.0).max(76.0)
+    }
+
+    pub(crate) fn record_card_bounds(&mut self, ids: &[i64], bounds: &[Bounds<Pixels>]) {
+        if let Some(first) = bounds.first() {
+            let w = f32::from(first.size.width);
+            if w.is_finite() && w >= 64.0 {
+                self.measured_list_width = w;
+            }
+        }
+        for (&id, rect) in ids.iter().zip(bounds.iter()) {
+            if self.exit_queue.is_card_exiting(id) {
+                continue;
+            }
+            let h = f32::from(rect.size.height);
+            if h.is_finite() && h > 0.0 {
+                self.measured_card_heights.insert(id, h);
+            }
+        }
     }
 
     fn start_live_sync(&mut self, cx: &mut Context<Self>) {
@@ -233,6 +272,21 @@ impl NotificationCenterView {
                 if last_status_sync.elapsed() >= Duration::from_secs(2) {
                     events.0 |= SystemEvents::PERIODIC.0;
                 }
+                let has_exits = weak
+                    .read_with(cx, |this, _| this.exit_queue.has_active())
+                    .unwrap_or(false);
+                if has_exits {
+                    let alive = weak
+                        .update(cx, |this, cx| {
+                            if this.advance_exit_animations(Instant::now(), cx) {
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
                 if events.is_empty() && !clock_changed {
                     continue;
                 }
@@ -242,7 +296,14 @@ impl NotificationCenterView {
                     last_widget_sync = Instant::now();
                     let alive = weak
                         .update(cx, |this, cx| {
-                            this.reload(cx);
+                            if this.exit_queue.has_active() {
+                                this.pending_reload = true;
+                                if this.advance_exit_animations(Instant::now(), cx) {
+                                    cx.notify();
+                                }
+                            } else {
+                                this.reload(cx);
+                            }
                         })
                         .is_ok();
                     if !alive {
@@ -297,6 +358,7 @@ impl NotificationCenterView {
                         }
                         if let Some((gen_id, updated_custom)) = incoming_custom
                             && this.reload_gen == gen_id
+                            && !this.exit_queue.has_active()
                             && updated_custom != this.customized
                         {
                             this.customized = updated_custom;
@@ -317,6 +379,8 @@ impl NotificationCenterView {
     }
 
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
+        let _ = self.flush_exit_animations_local();
+        self.pending_reload = false;
         self.reload_gen = self.reload_gen.wrapping_add(1);
         let gen_token = self.reload_gen;
         let preview_sample = self.preview_sample;
@@ -400,23 +464,62 @@ impl NotificationCenterView {
             .detach();
     }
 
-    pub(crate) fn dismiss_group(&mut self, group: String, cx: &mut Context<Self>) {
-        self.snapshot.entries.retain(|e| e.group != group);
-        self.customized.entries.retain(|e| e.group != group);
-        self.expanded_groups.remove(&group);
+    fn dispatch_backend_exit(action: PendingExitAction, cx: &mut Context<Self>) {
+        cx.background_executor()
+            .spawn(async move {
+                match action {
+                    PendingExitAction::MuteApp { app_key } => {
+                        let _ = bridge::set_app_muted(&app_key, true, true);
+                    }
+                    PendingExitAction::DismissGroup { group } => {
+                        let _ = bridge::dismiss_group(&group);
+                    }
+                    PendingExitAction::DismissEntry { id } => {
+                        let _ = bridge::dismiss_notification(id);
+                    }
+                }
+            })
+            .detach();
+    }
+
+    fn apply_exit_action_local(&mut self, action: PendingExitAction) -> bool {
+        let mut recustomize = false;
+        match &action {
+            PendingExitAction::MuteApp { app_key } => {
+                if !self.snapshot.muted_apps.contains(app_key) {
+                    self.snapshot.muted_apps.push(app_key.clone());
+                }
+                recustomize = true;
+            }
+            PendingExitAction::DismissGroup { group } => {
+                self.expanded_groups.remove(group);
+                recustomize = true;
+            }
+            PendingExitAction::DismissEntry { id } => {
+                self.customized.styles.remove(id);
+            }
+        }
+        self.snapshot
+            .entries
+            .retain(|e| !item_matches_exit_action(e, &action));
+        self.customized
+            .entries
+            .retain(|e| !item_matches_exit_action(e, &action));
         self.reload_gen = self.reload_gen.wrapping_add(1);
+        self.rebuild_visible_cards();
+        recustomize
+    }
+
+    fn spawn_recustomize(&self, cx: &mut Context<Self>) {
         let gen_token = self.reload_gen;
         let entries_snapshot = self.snapshot.entries.clone();
-        self.rebuild_visible_cards();
-        cx.notify();
-        let bg = cx.background_executor().spawn(async move {
-            let _ = bridge::dismiss_group(&group);
-            plugins::customize_notifications(&entries_snapshot)
-        });
+        let bg = cx
+            .background_executor()
+            .spawn(async move { plugins::customize_notifications(&entries_snapshot) });
         cx.spawn(async move |weak, cx| {
             let customized = bg.await;
             let _ = weak.update(cx, |this, cx| {
-                if this.reload_gen == gen_token {
+                if this.reload_gen == gen_token && !this.exit_queue.has_active() {
                     this.customized = customized;
                     this.rebuild_visible_cards();
                     cx.notify();
@@ -426,39 +529,83 @@ impl NotificationCenterView {
         .detach();
     }
 
+    fn begin_exit_action(&mut self, action: PendingExitAction, cx: &mut Context<Self>) {
+        let (card_ids, collapse_slot) = select_exit_targets(&self.visible_cards, &action);
+        if card_ids.is_empty() {
+            Self::dispatch_backend_exit(action.clone(), cx);
+            if self.apply_exit_action_local(action) {
+                self.spawn_recustomize(cx);
+            }
+            cx.notify();
+            return;
+        }
+        let fallback_h = self.estimated_card_height();
+        if !self.exit_queue.start_exit(
+            action.clone(),
+            card_ids,
+            self.measured_card_heights.clone(),
+            fallback_h,
+            collapse_slot,
+            Instant::now(),
+        ) {
+            return;
+        }
+        self.reload_gen = self.reload_gen.wrapping_add(1);
+        Self::dispatch_backend_exit(action, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn advance_exit_animations(&mut self, now: Instant, cx: &mut Context<Self>) -> bool {
+        let completed = self.exit_queue.take_completed(now);
+        if completed.is_empty() {
+            return false;
+        }
+        let mut needs_recustomize = false;
+        for action in completed {
+            needs_recustomize |= self.apply_exit_action_local(action);
+        }
+        if self.exit_queue.is_empty() {
+            if self.pending_reload {
+                self.pending_reload = false;
+                self.reload(cx);
+            } else if needs_recustomize {
+                self.spawn_recustomize(cx);
+            }
+        }
+        true
+    }
+
+    fn flush_exit_animations_local(&mut self) -> bool {
+        let pending = self.exit_queue.drain_all();
+        let mut needs_recustomize = false;
+        for action in pending {
+            needs_recustomize |= self.apply_exit_action_local(action);
+        }
+        needs_recustomize
+    }
+
+    pub(crate) fn flush_exit_animations(&mut self, cx: &mut Context<Self>) {
+        if self.flush_exit_animations_local() {
+            self.spawn_recustomize(cx);
+        }
+    }
+
+    pub(crate) fn dismiss_group(&mut self, group: String, cx: &mut Context<Self>) {
+        self.begin_exit_action(PendingExitAction::DismissGroup { group }, cx);
+    }
+
     pub(crate) fn mute_app(&mut self, app_key: String, cx: &mut Context<Self>) {
         if app_key.is_empty() {
             return;
         }
-        if !self.snapshot.muted_apps.contains(&app_key) {
-            self.snapshot.muted_apps.push(app_key.clone());
-        }
-        self.snapshot
-            .entries
-            .retain(|e| e.source_sig != app_key && e.group != app_key);
-        self.customized
-            .entries
-            .retain(|e| e.source_sig != app_key && e.group != app_key);
-        self.reload_gen = self.reload_gen.wrapping_add(1);
-        let gen_token = self.reload_gen;
-        let entries_snapshot = self.snapshot.entries.clone();
-        self.rebuild_visible_cards();
+        self.begin_exit_action(PendingExitAction::MuteApp { app_key }, cx);
+    }
+
+    pub(crate) fn toggle_muted_view(&mut self, cx: &mut Context<Self>) {
+        self.flush_exit_animations(cx);
+        self.show_muted_view = !self.show_muted_view;
+        self.scrollbar.offset = 0;
         cx.notify();
-        let bg = cx.background_executor().spawn(async move {
-            let _ = bridge::set_app_muted(&app_key, true, true);
-            plugins::customize_notifications(&entries_snapshot)
-        });
-        cx.spawn(async move |weak, cx| {
-            let customized = bg.await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.reload_gen == gen_token {
-                    this.customized = customized;
-                    this.rebuild_visible_cards();
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     pub(crate) fn unmute_app(&mut self, app_key: String, cx: &mut Context<Self>) {
@@ -499,6 +646,9 @@ impl NotificationCenterView {
     }
 
     pub(crate) fn clear_all(&mut self, cx: &mut Context<Self>) {
+        self.exit_queue.drain_all();
+        self.pending_reload = false;
+        self.measured_card_heights.clear();
         self.reload_gen = self.reload_gen.wrapping_add(1);
         self.snapshot.entries.clear();
         self.customized = CustomizedNotifications::default();
@@ -515,17 +665,7 @@ impl NotificationCenterView {
     }
 
     pub(crate) fn dismiss_entry(&mut self, id: i64, cx: &mut Context<Self>) {
-        self.reload_gen = self.reload_gen.wrapping_add(1);
-        self.snapshot.entries.retain(|e| e.id != id);
-        self.customized.entries.retain(|e| e.id != id);
-        self.customized.styles.remove(&id);
-        self.rebuild_visible_cards();
-        cx.notify();
-        cx.background_executor()
-            .spawn(async move {
-                let _ = bridge::dismiss_notification(id);
-            })
-            .detach();
+        self.begin_exit_action(PendingExitAction::DismissEntry { id }, cx);
     }
 
     pub(crate) fn run_custom_action(
@@ -549,6 +689,7 @@ impl NotificationCenterView {
     }
 
     pub(crate) fn toggle_group(&mut self, group: String, cx: &mut Context<Self>) {
+        self.flush_exit_animations(cx);
         if !self.expanded_groups.remove(&group) {
             self.expanded_groups.insert(group);
         }
@@ -557,6 +698,7 @@ impl NotificationCenterView {
     }
 
     pub(crate) fn set_filter(&mut self, filter: NotificationFilter, cx: &mut Context<Self>) {
+        self.flush_exit_animations(cx);
         self.show_muted_view = false;
         self.filter = filter;
         self.scrollbar.offset = 0;

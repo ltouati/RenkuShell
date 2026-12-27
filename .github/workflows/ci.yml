@@ -70,6 +70,7 @@ jobs:
             src/layout.rs \
             src/live_sync.rs \
             src/media_thumb.rs \
+            src/notification_anim.rs \
             src/notifications.rs \
             src/plugins.rs \
             src/shortcuts.rs \

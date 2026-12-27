@@ -14,6 +14,7 @@ pub mod instance;
 pub mod layout;
 pub mod live_sync;
 pub mod media_thumb;
+pub mod notification_anim;
 pub mod notifications;
 pub mod plugins;
 pub mod shortcuts;
