@@ -109,7 +109,6 @@ static const uint32 kMsgRemoveFromDeskbar = 'rsrm';
 static const uint32 kMsgControlTipReady = 'rstp';
 
 static const bigtime_t kTrayIpcTimeout = 50000; // 50 ms bounded non-blocking timeout
-static std::atomic<bool> gTipRefreshInFlight{false};
 
 
 class _EXPORT RenkuShellTrayView : public BView {
@@ -126,7 +125,9 @@ public:
 		fControlIcon(NULL),
 		fNotifIcon(NULL),
 		fCachedControlTip("Control Center"),
-		fLastTipRefresh(0)
+		fLastTipRefresh(0),
+		fTipThread(-1),
+		fTipInFlight(false)
 	{
 	}
 
@@ -141,12 +142,15 @@ public:
 		fControlIcon(NULL),
 		fNotifIcon(NULL),
 		fCachedControlTip("Control Center"),
-		fLastTipRefresh(0)
+		fLastTipRefresh(0),
+		fTipThread(-1),
+		fTipInFlight(false)
 	{
 	}
 
 	virtual ~RenkuShellTrayView()
 	{
+		_JoinTipThread();
 		delete fControlIcon;
 		delete fNotifIcon;
 	}
@@ -176,6 +180,7 @@ public:
 	virtual void DetachedFromWindow()
 	{
 		_SubscribeNotifications(false);
+		_JoinTipThread();
 		BView::DetachedFromWindow();
 	}
 
@@ -466,7 +471,7 @@ private:
 				continue;
 			BString path("/dev/power/acpi_ac/");
 			path << ent->d_name;
-			int fd = open(path.String(), O_RDONLY);
+			int fd = open(path.String(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 			if (fd >= 0) {
 				uint8 byte = 0;
 				if (read(fd, &byte, 1) == 1) {
@@ -495,7 +500,7 @@ private:
 				continue;
 			BString path("/dev/power/acpi_battery/");
 			path << ent->d_name;
-			int fd = open(path.String(), O_RDONLY);
+			int fd = open(path.String(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 			if (fd < 0)
 				continue;
 			renku_tray_acpi_bat_info info;
@@ -551,10 +556,15 @@ private:
 		return false;
 	}
 
+	struct TipWorkerArg {
+		BMessenger target;
+		std::atomic<bool>* inFlight;
+	};
+
 	static int32 _ControlTipWorker(void* raw)
 	{
-		BMessenger* target = static_cast<BMessenger*>(raw);
-		if (target != NULL) {
+		TipWorkerArg* arg = static_cast<TipWorkerArg*>(raw);
+		if (arg != NULL) {
 			BString tip("Control Center\n");
 			BString net;
 			_ReadNetworkSummary(net);
@@ -564,12 +574,23 @@ private:
 				tip << " · " << bat;
 			BMessage reply(kMsgControlTipReady);
 			reply.AddString("tip", tip);
-			if (target->IsValid())
-				target->SendMessage(&reply, static_cast<BHandler*>(NULL), kTrayIpcTimeout);
-			delete target;
+			if (arg->target.IsValid())
+				arg->target.SendMessage(&reply, static_cast<BHandler*>(NULL), kTrayIpcTimeout);
+			if (arg->inFlight != NULL)
+				arg->inFlight->store(false, std::memory_order_release);
+			delete arg;
 		}
-		gTipRefreshInFlight.store(false, std::memory_order_release);
 		return 0;
+	}
+
+	void _JoinTipThread()
+	{
+		if (fTipThread >= 0 && fTipThread != find_thread(NULL)) {
+			status_t dummy = B_OK;
+			while (wait_for_thread(fTipThread, &dummy) == B_INTERRUPTED) {
+			}
+		}
+		fTipThread = -1;
 	}
 
 	void _TriggerAsyncControlTipRefresh()
@@ -577,25 +598,31 @@ private:
 		bigtime_t now = system_time();
 		if (fLastTipRefresh > 0 && (now - fLastTipRefresh) < 5000000LL)
 			return;
+		if (fTipInFlight.load(std::memory_order_acquire))
+			return;
+		if (fTipThread >= 0)
+			_JoinTipThread();
 		bool expected = false;
-		if (!gTipRefreshInFlight.compare_exchange_strong(expected, true,
+		if (!fTipInFlight.compare_exchange_strong(expected, true,
 				std::memory_order_acq_rel)) {
 			return;
 		}
-		BMessenger* target = new(std::nothrow) BMessenger(this);
-		if (target == NULL || !target->IsValid()) {
-			delete target;
-			gTipRefreshInFlight.store(false, std::memory_order_release);
+		TipWorkerArg* arg = new(std::nothrow) TipWorkerArg{ BMessenger(this), &fTipInFlight };
+		if (arg == NULL || !arg->target.IsValid()) {
+			delete arg;
+			fTipInFlight.store(false, std::memory_order_release);
 			return;
 		}
 		thread_id tid = spawn_thread(_ControlTipWorker, "renku_tray_tip",
-			B_LOW_PRIORITY, target);
+			B_LOW_PRIORITY, arg);
 		if (tid < 0 || resume_thread(tid) != B_OK) {
 			if (tid >= 0)
 				kill_thread(tid);
-			delete target;
-			gTipRefreshInFlight.store(false, std::memory_order_release);
+			delete arg;
+			fTipInFlight.store(false, std::memory_order_release);
+			return;
 		}
+		fTipThread = tid;
 	}
 
 	void _UpdateToolTip(int hoverHalf)
@@ -607,14 +634,22 @@ private:
 			BString tip("Notification Center\n");
 			if (fDnd) {
 				if (fDndUntil > 0) {
-					int64 rem = fDndUntil - static_cast<int64>(time(NULL));
-					if (rem > 60) {
-						int mins = static_cast<int>((rem + 59) / 60);
-						if (mins >= 60) {
-							tip << "Do Not Disturb (" << (mins / 60) << "h "
-								<< (mins % 60) << "m left)";
+					int64 nowSec = static_cast<int64>(time(NULL));
+					if (fDndUntil > nowSec) {
+						int64 rem = fDndUntil - nowSec;
+						if (rem > 60) {
+							static const int64 kMaxDisplayRemSecs = 365LL * 24LL * 3600LL;
+							if (rem > kMaxDisplayRemSecs)
+								rem = kMaxDisplayRemSecs;
+							int mins = static_cast<int>((rem + 59) / 60);
+							if (mins >= 60) {
+								tip << "Do Not Disturb (" << (mins / 60) << "h "
+									<< (mins % 60) << "m left)";
+							} else {
+								tip << "Do Not Disturb (" << mins << "m left)";
+							}
 						} else {
-							tip << "Do Not Disturb (" << mins << "m left)";
+							tip << "Do Not Disturb";
 						}
 					} else {
 						tip << "Do Not Disturb";
@@ -679,18 +714,61 @@ private:
 		}
 	}
 
+	static bool _IsSafeExecutable(const char* path)
+	{
+		if (path == NULL || path[0] != '/')
+			return false;
+		const char* lastSlash = strrchr(path, '/');
+		if (lastSlash == NULL || lastSlash == path)
+			return false;
+		BString parentDir(path, static_cast<int32>(lastSlash - path));
+		struct stat pSt;
+		memset(&pSt, 0, sizeof(pSt));
+		uid_t euid = geteuid();
+		if (lstat(parentDir.String(), &pSt) != 0
+			|| S_ISLNK(pSt.st_mode) || !S_ISDIR(pSt.st_mode)
+			|| (pSt.st_uid != 0 && pSt.st_uid != euid)
+			|| (pSt.st_mode & 0022) != 0) {
+			return false;
+		}
+		struct stat st;
+		memset(&st, 0, sizeof(st));
+		if (lstat(path, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))
+			return false;
+		if (st.st_uid != 0 && st.st_uid != euid)
+			return false;
+		return (st.st_mode & 0111) != 0
+			&& (st.st_mode & 0022) == 0
+			&& (st.st_mode & 06000) == 0;
+	}
+
 	void _LaunchApp(const char* appName, const char* optArg)
 	{
-		if (be_roster == NULL || appName == NULL)
+		if (be_roster == NULL || appName == NULL || appName[0] == '\0'
+			|| strchr(appName, '/') != NULL) {
 			return;
-		BString userPath("/boot/home/config/apps/");
-		userPath << appName;
+		}
 		BString sysPath("/boot/system/apps/");
 		sysPath << appName;
 
-		const char* target = (access(userPath.String(), X_OK) == 0)
-			? userPath.String()
-			: sysPath.String();
+		BString userPath;
+		BPath userAppsDir;
+		if (find_directory(B_USER_APPS_DIRECTORY, &userAppsDir) == B_OK
+			&& userAppsDir.Append(appName) == B_OK) {
+			userPath.SetTo(userAppsDir.Path());
+		} else {
+			userPath.SetTo("/boot/home/config/apps/");
+			userPath << appName;
+		}
+
+		const char* target = NULL;
+		if (_IsSafeExecutable(sysPath.String()))
+			target = sysPath.String();
+		else if (_IsSafeExecutable(userPath.String()))
+			target = userPath.String();
+		else
+			return;
+
 		entry_ref ref;
 		if (get_ref_for_path(target, &ref) != B_OK)
 			return;
@@ -791,6 +869,8 @@ private:
 	BBitmap*	fNotifIcon;
 	BString		fCachedControlTip;
 	bigtime_t	fLastTipRefresh;
+	thread_id	fTipThread;
+	std::atomic<bool> fTipInFlight;
 };
 
 

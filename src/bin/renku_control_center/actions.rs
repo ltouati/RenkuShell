@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::types::{
-    ActivePane, ControlCenterConfig, ControlCenterView, MAX_WIFI_PASSWORD_CHARS,
+    ActivePane, ControlCenterConfig, ControlCenterView, cap_wifi_password_append,
 };
 use gpui::{Context, KeyDownEvent, MouseMoveEvent, MouseUpEvent, Window};
 use renku_kit::{HaikuTheme, SliderState, TextInputState};
@@ -84,7 +84,9 @@ impl ControlCenterView {
         })
         .detach();
 
-        let layout = ControlCenterLayout::load_from(&ControlCenterLayout::default_path(), &[]);
+        let raw_saved = ControlCenterLayout::load_raw(&ControlCenterLayout::default_path());
+        let mut layout = raw_saved.clone();
+        layout.reconcile_with(&[]);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
@@ -111,8 +113,12 @@ impl ControlCenterView {
             audio_gen: 0,
             scan_animating: false,
             layout,
+            raw_saved_layout: Some(raw_saved),
             custom_widgets: Vec::new(),
             widget_sliders: HashMap::new(),
+            widget_action_gen: HashMap::new(),
+            appearance_gen: 0,
+            stale_images: Vec::new(),
             brightness_slider: SliderState::with_limits(initial_brightness, 0.05, 1.0),
             kelvin_slider: SliderState::new(kelvin_to_slider(initial_kelvin)),
             volume_slider: SliderState::new(initial_volume),
@@ -191,6 +197,12 @@ impl ControlCenterView {
             let _ = weak.update(cx, |this, cx| {
                 let guards = this.current_drag_guards();
                 this.reconcile_incoming_widgets(widgets, &guards.widget_ids);
+                if let Some(mut saved) = this.raw_saved_layout.take() {
+                    let ids_vec: Vec<String> =
+                        this.custom_widgets.iter().map(|w| w.id.clone()).collect();
+                    saved.reconcile_with(&ids_vec);
+                    this.layout = saved;
+                }
                 cx.notify();
             });
         })
@@ -237,7 +249,12 @@ impl ControlCenterView {
                 }
             }
             let ids_vec: Vec<String> = self.custom_widgets.iter().map(|w| w.id.clone()).collect();
-            self.layout.reconcile_with(&ids_vec);
+            if let Some(mut saved) = self.raw_saved_layout.take() {
+                saved.reconcile_with(&ids_vec);
+                self.layout = saved;
+            } else {
+                self.layout.reconcile_with(&ids_vec);
+            }
         }
         changed
     }
@@ -468,15 +485,24 @@ impl ControlCenterView {
     }
 
     pub(crate) fn apply_appearance_mode(&mut self, mode: u8, cx: &mut Context<Self>) {
+        if mode > 2 {
+            return;
+        }
+        self.appearance_gen = self.appearance_gen.wrapping_add(1);
+        let gen_token = self.appearance_gen;
         self.status.appearance_mode = mode;
         cx.notify();
-        let bg = cx
-            .background_executor()
-            .spawn(async move { bridge::set_appearance_mode(mode) });
+        let bg = cx.background_executor().spawn(async move {
+            let _ = bridge::set_appearance_mode(mode);
+            HaikuTheme::from_system()
+        });
         cx.spawn(async move |weak, cx| {
-            let _ = bg.await;
+            let next_theme = bg.await;
             let _ = weak.update(cx, |this, cx| {
-                this.theme = HaikuTheme::from_system();
+                if this.appearance_gen != gen_token {
+                    return;
+                }
+                this.theme = next_theme;
                 this.status.dark_mode = this.theme.is_dark();
                 cx.notify();
             });
@@ -485,13 +511,19 @@ impl ControlCenterView {
     }
 
     pub(crate) fn apply_accent_color(&mut self, rgb_val: u32, cx: &mut Context<Self>) {
-        let bg = cx
-            .background_executor()
-            .spawn(async move { bridge::set_accent_color(rgb_val) });
+        self.appearance_gen = self.appearance_gen.wrapping_add(1);
+        let gen_token = self.appearance_gen;
+        let bg = cx.background_executor().spawn(async move {
+            let _ = bridge::set_accent_color(rgb_val);
+            HaikuTheme::from_system()
+        });
         cx.spawn(async move |weak, cx| {
-            let _ = bg.await;
+            let next_theme = bg.await;
             let _ = weak.update(cx, |this, cx| {
-                this.theme = HaikuTheme::from_system();
+                if this.appearance_gen != gen_token {
+                    return;
+                }
+                this.theme = next_theme;
                 cx.notify();
             });
         })
@@ -622,7 +654,7 @@ impl ControlCenterView {
     pub(crate) fn go_back_main(&mut self, cx: &mut Context<Self>) {
         self.active_pane = ActivePane::Main;
         self.wifi_password_ssid = None;
-        self.wifi_password_input.clear();
+        self.wifi_password_input.zeroize_clear();
         self.wifi_auth_error = None;
         self.pane_sync_gen = self.pane_sync_gen.wrapping_add(1);
         let gen_token = self.pane_sync_gen;
@@ -696,7 +728,7 @@ impl ControlCenterView {
         self.wifi_auth_error = None;
         if encrypted {
             self.wifi_password_ssid = Some(ssid);
-            self.wifi_password_input.clear();
+            self.wifi_password_input.zeroize_clear();
             self.wifi_password_reveal = false;
             cx.notify();
         } else {
@@ -709,7 +741,7 @@ impl ControlCenterView {
             return;
         };
         let pw_text = self.wifi_password_input.text().to_string();
-        self.wifi_password_input.clear();
+        self.wifi_password_input.zeroize_clear();
         self.wifi_password_reveal = false;
         let pw = if pw_text.is_empty() {
             None
@@ -923,7 +955,9 @@ impl ControlCenterView {
 
     pub(crate) fn refresh_media_thumbnail(&mut self, cx: &mut Context<Self>) {
         if !self.status.media_player_running || self.status.media_uri.trim().is_empty() {
-            self.media_thumb = None;
+            if let Some(old) = self.media_thumb.take() {
+                self.stale_images.push(old);
+            }
             self.media_thumb_uri.clear();
             return;
         }
@@ -931,7 +965,9 @@ impl ControlCenterView {
         if uri == self.media_thumb_uri && self.media_thumb.is_some() {
             return;
         }
-        self.media_thumb = None;
+        if let Some(old) = self.media_thumb.take() {
+            self.stale_images.push(old);
+        }
         self.media_thumb_uri = uri.clone();
         let pos_us = self.status.media_position_us;
 
@@ -943,7 +979,9 @@ impl ControlCenterView {
             let preview = bg_task.await;
             let _ = weak.update(cx, |this, cx| {
                 if this.media_thumb_uri == expected_uri {
-                    this.media_thumb = preview.thumbnail;
+                    if let Some(old) = std::mem::replace(&mut this.media_thumb, preview.thumbnail) {
+                        this.stale_images.push(old);
+                    }
                     if let Some(tag_title) = preview.title {
                         let leaf = parse_file_uri(&expected_uri)
                             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
@@ -971,9 +1009,26 @@ impl ControlCenterView {
     }
 
     pub(crate) fn toggle_dark_mode(&mut self, cx: &mut Context<Self>) {
-        self.theme = HaikuTheme::toggle_system_light_dark(self.theme.is_dark());
-        self.status.dark_mode = self.theme.is_dark();
+        self.appearance_gen = self.appearance_gen.wrapping_add(1);
+        let gen_token = self.appearance_gen;
+        let was_dark = self.theme.is_dark();
+        self.status.dark_mode = !was_dark;
         cx.notify();
+        let bg = cx
+            .background_executor()
+            .spawn(async move { HaikuTheme::toggle_system_light_dark(was_dark) });
+        cx.spawn(async move |weak, cx| {
+            let next_theme = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.appearance_gen != gen_token {
+                    return;
+                }
+                this.theme = next_theme;
+                this.status.dark_mode = this.theme.is_dark();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_night_shift(&mut self, cx: &mut Context<Self>) {
@@ -1017,6 +1072,7 @@ impl ControlCenterView {
     }
 
     pub(crate) fn save_layout(&mut self, cx: &mut Context<Self>) {
+        self.raw_saved_layout = None;
         self.pending_layout_save = Some(self.layout.clone());
         if self.layout_save_active {
             return;
@@ -1302,12 +1358,21 @@ impl ControlCenterView {
         else {
             return;
         };
+        let gen_entry = self
+            .widget_action_gen
+            .entry(widget_id.clone())
+            .or_insert(0);
+        *gen_entry = gen_entry.wrapping_add(1);
+        let gen_token = *gen_entry;
         let bg = cx
             .background_executor()
             .spawn(async move { plugins::invoke_widget_action(&path, action_id, value) });
         cx.spawn(async move |weak, cx| {
             if let Some(updated) = bg.await {
                 let _ = weak.update(cx, |this, cx| {
+                    if this.widget_action_gen.get(&widget_id).copied() != Some(gen_token) {
+                        return;
+                    }
                     if let Some(slot) = this.custom_widgets.iter_mut().find(|w| w.id == widget_id) {
                         if updated.kind == ControlWidgetKind::Slider {
                             let val = updated.value.unwrap_or(0.5);
@@ -1326,16 +1391,7 @@ impl ControlCenterView {
     }
 
     fn append_wifi_password(&mut self, text: &str) {
-        let current_chars = self.wifi_password_input.text().chars().count();
-        let remaining = MAX_WIFI_PASSWORD_CHARS.saturating_sub(current_chars);
-        if remaining == 0 {
-            return;
-        }
-        let capped: String = text
-            .chars()
-            .filter(|&c| !c.is_control())
-            .take(remaining)
-            .collect();
+        let capped = cap_wifi_password_append(self.wifi_password_input.text().len(), text);
         if !capped.is_empty() {
             self.wifi_password_input
                 .insert_sanitized_single_line(&capped);
@@ -1353,7 +1409,7 @@ impl ControlCenterView {
             match key {
                 "escape" => {
                     self.wifi_password_ssid = None;
-                    self.wifi_password_input.clear();
+                    self.wifi_password_input.zeroize_clear();
                     self.wifi_password_reveal = false;
                     cx.notify();
                     return;

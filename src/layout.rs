@@ -218,15 +218,42 @@ impl ControlCenterLayout {
         }
     }
 
-    pub fn load_from(path: &Path, widget_ids: &[String]) -> Self {
-        let mut layout = renku_kit::read_bounded_file_nofollow(path, 64 * 1024)
+    /// Reads and parses the saved layout JSON without discarding unknown SDK
+    /// widget IDs, so async startup can preserve custom widget ordering and
+    /// hidden state until plugin discovery finishes.
+    pub fn load_raw(path: &Path) -> Self {
+        renku_kit::read_bounded_file_nofollow(path, 64 * 1024)
             .map(|s| Self::from_json(&s))
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    pub fn load_from(path: &Path, widget_ids: &[String]) -> Self {
+        let mut layout = Self::load_raw(path);
         layout.reconcile_with(widget_ids);
         layout
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            renku_kit::create_private_dir_all(parent).map_err(std::io::Error::other)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let md = std::fs::symlink_metadata(parent)?;
+                if !md.is_dir()
+                    || md.file_type().is_symlink()
+                    || md.uid() != crate::bridge::current_euid()
+                    || (md.permissions().mode() & 0o077) != 0
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "layout settings directory is not private to current user",
+                    ));
+                }
+            }
+        }
         renku_kit::atomic_write_private(path, self.to_json().as_bytes())
             .map_err(std::io::Error::other)
     }
@@ -326,6 +353,18 @@ mod tests {
         assert_eq!(reloaded.order, saved.order);
         assert!(!reloaded.is_visible("sdk.cpu"));
         assert!(reloaded.is_visible("sdk.vpn"));
+
+        // Simulate async widget startup (SH-H5): initial frame reconciles a clone
+        // against &[], while preserving the raw saved layout until discovery completes.
+        let mut raw_saved = ControlCenterLayout::load_raw(&path);
+        let mut initial = raw_saved.clone();
+        initial.reconcile_with(&[]);
+        assert_eq!(initial.order.len(), BUILTIN_MODULES.len());
+
+        raw_saved.reconcile_with(&widgets);
+        assert_eq!(raw_saved.order, saved.order);
+        assert!(!raw_saved.is_visible("sdk.cpu"));
+        assert!(raw_saved.is_visible("sdk.vpn"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

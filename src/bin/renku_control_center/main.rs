@@ -25,7 +25,6 @@ use renku_shell::bridge;
 use renku_shell::i18n::Catalog;
 use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, toggle_acquire};
 use renku_shell::plugins;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -88,10 +87,7 @@ fn main() -> ExitCode {
         // Estimate initial height via fast stat-only plugin discovery (zero
         // subprocess spawns on the UI thread); SDK widgets render asynchronously
         // inside `ControlCenterView::new`.
-        let plugin_dirs: Vec<PathBuf> = plugins::CONTROL_CENTER_WIDGET_DIRS
-            .iter()
-            .map(PathBuf::from)
-            .collect();
+        let plugin_dirs = plugins::resolved_cc_widget_dirs();
         let discovered_widget_count = plugins::discover_executables(&plugin_dirs).len();
         let (pop_w, pop_h, _) =
             popover_dimensions_for_count(&theme, discovered_widget_count, max_h);

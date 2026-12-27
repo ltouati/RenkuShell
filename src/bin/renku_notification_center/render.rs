@@ -28,7 +28,11 @@ impl DivExt for gpui::Div {}
 impl DivExt for gpui::Stateful<gpui::Div> {}
 
 impl Render for NotificationCenterView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for stale in self.stale_images.drain(..) {
+            let _ = window.drop_image(stale);
+        }
+        renku_kit::flush_evicted_kit_images(window, cx);
         let is_dark = self.theme.is_dark();
         let m = self.theme.metrics();
         let panel_bg = self.theme.panel_bg;

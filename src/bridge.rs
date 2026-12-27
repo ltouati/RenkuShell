@@ -31,10 +31,9 @@ const MAX_WIFI_CALLBACK_ITEMS: usize = 128;
 #[cfg(target_os = "haiku")]
 const MAX_BT_CALLBACK_ITEMS: usize = 128;
 
-#[cfg(target_os = "haiku")]
-mod sys {
-    use std::ffi::{CStr, CString};
-    use std::os::raw::{c_char, c_void};
+#[cfg_attr(not(target_os = "haiku"), allow(dead_code))]
+mod abi {
+    use std::os::raw::c_char;
 
     #[repr(C)]
     pub struct RenkuShellStatusRaw {
@@ -142,6 +141,13 @@ mod sys {
             }
         }
     }
+}
+
+#[cfg(target_os = "haiku")]
+mod sys {
+    pub use super::abi::RenkuShellStatusRaw;
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_void};
 
     pub type RenkuNotifEntryCallback = unsafe extern "C" fn(
         id: i64,
@@ -863,6 +869,85 @@ pub(crate) fn read_pipe_bounded_nonblocking(
     (out, timed_out)
 }
 
+/// Non-blocking, deadline-bounded POSIX pipe writer used by non-Haiku plugin
+/// execution so detached `setsid()` grandchildren holding stdin open without
+/// reading cannot deadlock the host past `deadline` on >64 KiB payloads.
+///
+/// Returns `true` iff the entire `payload` was written before `deadline`.
+#[cfg(all(unix, not(target_os = "haiku")))]
+pub(crate) fn write_pipe_bounded_nonblocking(
+    fd: libc::c_int,
+    payload: &[u8],
+    deadline: std::time::Instant,
+) -> bool {
+    if payload.is_empty() {
+        return true;
+    }
+    // SAFETY: `fd` is a live pipe descriptor owned by caller's `ChildStdin`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return false;
+    }
+    // SAFETY: Setting `O_NONBLOCK` on the caller-owned pipe descriptor is sound.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return false;
+    }
+
+    let mut written = 0usize;
+    while written < payload.len() {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as libc::c_int;
+
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid stack `pollfd` array of length 1.
+        let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if prc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if prc == 0 {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            continue;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            return false;
+        }
+
+        let slice = &payload[written..];
+        // SAFETY: `slice` is a valid readable buffer of `slice.len()` bytes.
+        let n = unsafe { libc::write(fd, slice.as_ptr().cast(), slice.len()) };
+        if n > 0 {
+            written += n as usize;
+        } else if n == 0 {
+            return false;
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            return false;
+        }
+    }
+    true
+}
+
 pub fn dismiss_notification(id: i64) -> bool {
     #[cfg(target_os = "haiku")]
     {
@@ -968,10 +1053,17 @@ pub fn set_night_shift(enabled: bool, kelvin: u32) -> bool {
     }
 }
 
+pub(crate) fn is_valid_appearance_mode(mode: u8) -> bool {
+    mode <= 2
+}
+
 pub fn set_appearance_mode(mode: u8) -> bool {
+    if !is_valid_appearance_mode(mode) {
+        return false;
+    }
     #[cfg(target_os = "haiku")]
     {
-        // SAFETY: Pure integer parameter passed to C++ helper.
+        // SAFETY: Validated appearance mode (0 = Light, 1 = Dark, 2 = Auto).
         unsafe { sys::renku_shell_set_appearance_mode(mode) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -1408,7 +1500,13 @@ pub fn join_wifi_network(ssid: &str, password: Option<&str>) -> bool {
         };
         let pw_ptr = cpw.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
         // SAFETY: `cs` and optional `cpw` remain alive for the synchronous FFI call.
-        unsafe { sys::renku_shell_join_wifi_network(cs.as_ptr(), pw_ptr) == 0 }
+        let ok = unsafe { sys::renku_shell_join_wifi_network(cs.as_ptr(), pw_ptr) == 0 };
+        if let Some(c) = cpw {
+            let mut bytes = c.into_bytes_with_nul();
+            bytes.fill(0);
+            std::hint::black_box(&bytes);
+        }
+        ok
     }
     #[cfg(not(target_os = "haiku"))]
     {
@@ -1582,6 +1680,12 @@ mod tests {
         assert!(!set_brightness(f32::NAN));
         assert!(!set_brightness(f32::INFINITY));
         assert!(!set_volume(f32::NEG_INFINITY, false));
+        assert!(is_valid_appearance_mode(0));
+        assert!(is_valid_appearance_mode(1));
+        assert!(is_valid_appearance_mode(2));
+        assert!(!is_valid_appearance_mode(3));
+        assert!(!set_appearance_mode(3));
+        assert!(!set_appearance_mode(u8::MAX));
     }
 
     #[cfg(not(target_os = "haiku"))]
@@ -1612,6 +1716,30 @@ mod tests {
             read_pipe_bounded_nonblocking(fds[0], 1024, start + Duration::from_millis(45));
         assert!(timed_out);
         assert_eq!(bytes, msg);
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // SAFETY: Closing pipe descriptors created above.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "haiku")))]
+    #[test]
+    fn nonblocking_pipe_writer_respects_deadline_when_reader_never_drains() {
+        use std::time::{Duration, Instant};
+
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element stack array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // 256 KiB exceeds the kernel pipe buffer so a blocking write would hang forever.
+        let payload = vec![b'A'; 256 * 1024];
+
+        let start = Instant::now();
+        let completed =
+            write_pipe_bounded_nonblocking(fds[1], &payload, start + Duration::from_millis(60));
+        assert!(!completed);
         assert!(start.elapsed() < Duration::from_secs(2));
 
         // SAFETY: Closing pipe descriptors created above.

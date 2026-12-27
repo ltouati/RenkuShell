@@ -11,12 +11,16 @@ use renku_shell::plugins;
 use renku_shell::shortcuts;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::process::{Command, ExitCode};
 
 const DEFAULT_TRAY_ADDON: &str = "/boot/system/add-ons/RenkuShell/RenkuShellTray";
 
 fn validate_tray_addon_path(raw: &str) -> Result<(), String> {
+    validate_tray_addon_path_inner(raw, cfg!(target_os = "haiku"))
+}
+
+fn validate_tray_addon_path_inner(raw: &str, check_fs: bool) -> Result<(), String> {
     if raw.is_empty() || raw.len() > 512 || raw.contains('\0') {
         return Err("tray add-on path is invalid".to_string());
     }
@@ -28,7 +32,13 @@ fn validate_tray_addon_path(raw: &str) -> Result<(), String> {
     {
         return Err("tray add-on path must be a clean absolute path".to_string());
     }
-    if cfg!(target_os = "haiku") {
+    if check_fs {
+        let Some(parent) = path.parent() else {
+            return Err("tray add-on must reside in a trusted directory".to_string());
+        };
+        if !plugins::is_trusted_dir(parent) {
+            return Err("tray add-on parent directory is not trusted".to_string());
+        }
         let meta = fs::symlink_metadata(path)
             .map_err(|e| format!("cannot inspect tray add-on '{raw}': {e}"))?;
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -43,6 +53,11 @@ fn validate_tray_addon_path(raw: &str) -> Result<(), String> {
             return Err(
                 "tray add-on must not be group/world-writable or SUID/SGID".to_string(),
             );
+        }
+        let canon = fs::canonicalize(path)
+            .map_err(|e| format!("cannot canonicalize tray add-on '{raw}': {e}"))?;
+        if !canon.parent().is_some_and(plugins::is_trusted_dir) {
+            return Err("canonical tray add-on parent directory is not trusted".to_string());
         }
     }
     Ok(())
@@ -133,20 +148,20 @@ fn main() -> ExitCode {
         }
         Some("--sdk-dirs") => {
             println!("Control Center widgets:");
-            for d in plugins::CONTROL_CENTER_WIDGET_DIRS {
-                println!("  {d}");
+            for d in plugins::resolved_cc_widget_dirs() {
+                println!("  {}", d.display());
             }
             println!("Today widgets (Notification Center):");
-            for d in plugins::TODAY_WIDGET_DIRS {
-                println!("  {d}");
+            for d in plugins::resolved_today_widget_dirs() {
+                println!("  {}", d.display());
             }
             println!("Notification customizer plugins:");
-            for d in plugins::NOTIFICATION_PLUGIN_DIRS {
-                println!("  {d}");
+            for d in plugins::resolved_notif_plugin_dirs() {
+                println!("  {}", d.display());
             }
             println!("Declarative notification rules (*.json):");
-            for d in plugins::NOTIFICATION_RULES_DIRS {
-                println!("  {d}");
+            for d in plugins::resolved_notif_rule_dirs() {
+                println!("  {}", d.display());
             }
             ExitCode::SUCCESS
         }
@@ -173,19 +188,13 @@ fn main() -> ExitCode {
                     w.plugin_path.display()
                 );
             }
-            let notif_dirs: Vec<PathBuf> = plugins::NOTIFICATION_PLUGIN_DIRS
-                .iter()
-                .map(PathBuf::from)
-                .collect();
+            let notif_dirs = plugins::resolved_notif_plugin_dirs();
             let notif_plugins = plugins::discover_executables(&notif_dirs);
             println!("Notification customizers ({}):", notif_plugins.len());
             for p in &notif_plugins {
                 println!("  - {}", p.display());
             }
-            let rule_dirs: Vec<PathBuf> = plugins::NOTIFICATION_RULES_DIRS
-                .iter()
-                .map(PathBuf::from)
-                .collect();
+            let rule_dirs = plugins::resolved_notif_rule_dirs();
             let rules = plugins::discover_rule_files(&rule_dirs);
             println!("Notification rule files ({}):", rules.len());
             for r in &rules {
@@ -217,5 +226,27 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_addon_validator_rejects_untrusted_parent_dir() {
+        let dir = std::env::temp_dir().join(format!("renku-shell-tray-val-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let addon = dir.join("RenkuShellTray");
+        fs::write(&addon, b"elf").unwrap();
+        fs::set_permissions(&addon, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_tray_addon_path_inner(&addon.to_string_lossy(), true).is_ok());
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_tray_addon_path_inner(&addon.to_string_lossy(), true).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -334,7 +334,7 @@ impl ControlCenterView {
                                         cx.listener(|this, _ev, _win, cx| {
                                             cx.stop_propagation();
                                             this.wifi_password_ssid = None;
-                                            this.wifi_password_input.clear();
+                                            this.wifi_password_input.zeroize_clear();
                                             this.wifi_password_reveal = false;
                                             cx.notify();
                                         }),

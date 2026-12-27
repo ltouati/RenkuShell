@@ -18,12 +18,13 @@ use renku_shell::plugins::{
 };
 use renku_shell::status::{SystemStatus, current_unix_secs};
 use smallvec::smallvec;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const BASE_DRAWER_WIDTH: f32 = 360.0;
 pub(crate) const BASE_DRAWER_MAX_HEIGHT: f32 = 560.0;
+const MAX_APP_ICONS: usize = 128;
 
 pub(crate) struct NotificationCenterView {
     pub(crate) theme: HaikuTheme,
@@ -34,12 +35,15 @@ pub(crate) struct NotificationCenterView {
     pub(crate) unread_total: usize,
     pub(crate) important_total: usize,
     pub(crate) today_widgets: Vec<ControlWidget>,
+    pub(crate) today_widget_gen: HashMap<String, u64>,
     pub(crate) today_expanded: bool,
     pub(crate) status: SystemStatus,
     pub(crate) filter: NotificationFilter,
     pub(crate) show_muted_view: bool,
     pub(crate) show_dnd_presets: bool,
     pub(crate) app_icons: HashMap<String, Option<Arc<RenderImage>>>,
+    pub(crate) app_icon_order: VecDeque<String>,
+    pub(crate) stale_images: Vec<Arc<RenderImage>>,
     pub(crate) expanded_groups: HashSet<String>,
     pub(crate) scrollbar: ScrollBarState,
     pub(crate) reload_gen: u64,
@@ -159,12 +163,15 @@ impl NotificationCenterView {
             unread_total: 0,
             important_total: 0,
             today_widgets: Vec::new(),
+            today_widget_gen: HashMap::new(),
             today_expanded: true,
             status,
             filter: NotificationFilter::All,
             show_muted_view: false,
             show_dnd_presets: false,
             app_icons: HashMap::new(),
+            app_icon_order: VecDeque::new(),
+            stale_images: Vec::new(),
             expanded_groups: HashSet::new(),
             scrollbar: ScrollBarState::new(),
             reload_gen: 0,
@@ -348,7 +355,7 @@ impl NotificationCenterView {
                 this.today_widgets = today_widgets;
                 this.status = status;
                 for (sig, icon) in new_icons {
-                    this.app_icons.insert(sig, icon);
+                    this.insert_app_icon(sig, icon);
                 }
                 this.rebuild_visible_cards();
                 cx.notify();
@@ -357,7 +364,26 @@ impl NotificationCenterView {
         .detach();
     }
 
+    fn insert_app_icon(&mut self, sig: String, icon: Option<Arc<RenderImage>>) {
+        if let Some(prev) = self.app_icons.insert(sig.clone(), icon) {
+            if let Some(old_img) = prev {
+                self.stale_images.push(old_img);
+            }
+            return;
+        }
+        self.app_icon_order.push_back(sig);
+        while self.app_icons.len() > MAX_APP_ICONS {
+            let Some(evicted_key) = self.app_icon_order.pop_front() else {
+                break;
+            };
+            if let Some(Some(old_img)) = self.app_icons.remove(&evicted_key) {
+                self.stale_images.push(old_img);
+            }
+        }
+    }
+
     pub(crate) fn apply_dnd_preset(&mut self, preset: DndPreset, cx: &mut Context<Self>) {
+        self.reload_gen = self.reload_gen.wrapping_add(1);
         let now = current_unix_secs();
         let (h, m) = bridge::current_local_hm();
         let (enabled, until) = compute_dnd_until(preset, now, h, m);
@@ -436,6 +462,7 @@ impl NotificationCenterView {
     }
 
     pub(crate) fn unmute_app(&mut self, app_key: String, cx: &mut Context<Self>) {
+        self.reload_gen = self.reload_gen.wrapping_add(1);
         self.snapshot.muted_apps.retain(|a| a != &app_key);
         if self.snapshot.muted_apps.is_empty() {
             self.show_muted_view = false;
@@ -449,10 +476,26 @@ impl NotificationCenterView {
     }
 
     pub(crate) fn launch_notification(&mut self, id: i64, sig: String, cx: &mut Context<Self>) {
-        if bridge::launch_app_by_signature(&sig) {
-            self.dismiss_entry(id, cx);
-            cx.quit();
-        }
+        let bg = cx.background_executor().spawn(async move {
+            let launched = bridge::launch_app_by_signature(&sig);
+            if launched {
+                let _ = bridge::dismiss_notification(id);
+            }
+            launched
+        });
+        cx.spawn(async move |weak, cx| {
+            if bg.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.reload_gen = this.reload_gen.wrapping_add(1);
+                    this.snapshot.entries.retain(|e| e.id != id);
+                    this.customized.entries.retain(|e| e.id != id);
+                    this.customized.styles.remove(&id);
+                    this.rebuild_visible_cards();
+                    cx.quit();
+                });
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn clear_all(&mut self, cx: &mut Context<Self>) {
@@ -532,12 +575,21 @@ impl NotificationCenterView {
         } else {
             "trigger"
         };
+        let gen_entry = self
+            .today_widget_gen
+            .entry(widget_id.clone())
+            .or_insert(0);
+        *gen_entry = gen_entry.wrapping_add(1);
+        let gen_token = *gen_entry;
         let bg = cx.background_executor().spawn(async move {
             plugins::invoke_widget_action_with_surface(&path, action_id, None, surface)
         });
         cx.spawn(async move |weak, cx| {
             if let Some(updated) = bg.await {
                 let _ = weak.update(cx, |this, cx| {
+                    if this.today_widget_gen.get(&widget_id).copied() != Some(gen_token) {
+                        return;
+                    }
                     if let Some(slot) = this.today_widgets.iter_mut().find(|w| w.id == widget_id) {
                         *slot = updated;
                         cx.notify();

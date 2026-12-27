@@ -312,8 +312,10 @@ pub fn dispatch_widget<W: ControlCenterWidget>(
     while i < args.len() {
         match args[i].as_str() {
             "--render" => return Ok(widget.render().to_json()),
-            "--action" if i + 1 < args.len() => {
-                let action_id = &args[i + 1];
+            "--action" => {
+                let Some(action_id) = args.get(i + 1) else {
+                    return Err("missing action id after --action".to_string());
+                };
                 let mut val: Option<f32> = None;
                 let mut j = i + 2;
                 while j + 1 < args.len() {
@@ -669,8 +671,10 @@ pub fn dispatch_customizer<C: NotificationCustomizer>(
                     .collect();
                 return Ok(format!("[{}]", parts.join(",")));
             }
-            "--action" if i + 1 < args.len() => {
-                let action_id = &args[i + 1];
+            "--action" => {
+                let Some(action_id) = args.get(i + 1) else {
+                    return Err("missing action id after --action".to_string());
+                };
                 let mut notif_id: Option<i64> = None;
                 let mut j = i + 2;
                 while j + 1 < args.len() {
@@ -876,9 +880,22 @@ impl<'a> JsonParser<'a> {
             self.pos += 1;
         }
         if self.pos == digits_start {
+            self.pos = start;
             return None;
         }
-        self.src.get(start..self.pos)?.parse::<i64>().ok()
+        // Floats / scientific notation are not integers; rewind so skip_value()
+        // consumes the entire JSON number cleanly.
+        if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
+            self.pos = start;
+            return None;
+        }
+        match self.src.get(start..self.pos).and_then(|s| s.parse::<i64>().ok()) {
+            Some(v) => Some(v),
+            None => {
+                self.pos = start;
+                None
+            }
+        }
     }
 
     fn parse_bool(&mut self) -> Option<bool> {
@@ -1008,10 +1025,10 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_record_object(&mut self) -> Option<NotificationRecord> {
+    fn parse_record_object(&mut self) -> Result<Option<NotificationRecord>, ()> {
         self.skip_ws();
         if !self.eat(b'{') {
-            return None;
+            return Err(());
         }
         let mut id: Option<i64> = None;
         let mut timestamp: i64 = 0;
@@ -1027,10 +1044,10 @@ impl<'a> JsonParser<'a> {
         if !self.eat(b'}') {
             loop {
                 self.skip_ws();
-                let key = self.parse_string()?;
+                let key = self.parse_string().ok_or(())?;
                 self.skip_ws();
                 if !self.eat(b':') {
-                    return None;
+                    return Err(());
                 }
                 self.skip_ws();
                 match key.as_str() {
@@ -1038,67 +1055,67 @@ impl<'a> JsonParser<'a> {
                         if let Some(v) = self.parse_i64() {
                             id = Some(v);
                         } else {
-                            self.skip_value(1)?;
+                            self.skip_value(1).ok_or(())?;
                         }
                     }
                     "timestamp" => {
                         if let Some(v) = self.parse_i64() {
                             timestamp = v;
                         } else {
-                            self.skip_value(1)?;
+                            self.skip_value(1).ok_or(())?;
                         }
                     }
                     "kind" => {
                         if self.peek() == Some(b'"') {
-                            kind = self.parse_string()?;
+                            kind = self.parse_string().ok_or(())?;
                         } else {
-                            self.skip_value(1)?;
+                            self.skip_value(1).ok_or(())?;
                         }
                     }
                     "group" => {
                         if self.peek() == Some(b'"') {
-                            group = self.parse_string()?;
+                            group = self.parse_string().ok_or(())?;
                         } else {
-                            self.skip_value(1)?;
+                            self.skip_value(1).ok_or(())?;
                         }
                     }
                     "title" => {
                         if self.peek() == Some(b'"') {
-                            title = self.parse_string()?;
+                            title = self.parse_string().ok_or(())?;
                         } else {
-                            self.skip_value(1)?;
+                            self.skip_value(1).ok_or(())?;
                         }
                     }
                     "content" => {
                         if self.peek() == Some(b'"') {
-                            content = self.parse_string()?;
+                            content = self.parse_string().ok_or(())?;
                         } else {
-                            self.skip_value(1)?;
+                            self.skip_value(1).ok_or(())?;
                         }
                     }
                     "source_sig" => {
                         if self.peek() == Some(b'"') {
-                            source_sig = self.parse_string()?;
+                            source_sig = self.parse_string().ok_or(())?;
                         } else {
-                            self.skip_value(1)?;
+                            self.skip_value(1).ok_or(())?;
                         }
                     }
                     "source_name" => {
                         if self.peek() == Some(b'"') {
-                            source_name = self.parse_string()?;
+                            source_name = self.parse_string().ok_or(())?;
                         } else {
-                            self.skip_value(1)?;
+                            self.skip_value(1).ok_or(())?;
                         }
                     }
                     "read" => {
                         if let Some(v) = self.parse_bool() {
                             read = v;
                         } else {
-                            self.skip_value(1)?;
+                            self.skip_value(1).ok_or(())?;
                         }
                     }
                     _ => {
-                        self.skip_value(1)?;
+                        self.skip_value(1).ok_or(())?;
                     }
                 }
                 self.skip_ws();
@@ -1106,14 +1123,17 @@ impl<'a> JsonParser<'a> {
                     continue;
                 }
                 if !self.eat(b'}') {
-                    return None;
+                    return Err(());
                 }
                 break;
             }
         }
 
-        Some(NotificationRecord {
-            id: id?,
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        Ok(Some(NotificationRecord {
+            id,
             timestamp,
             kind,
             group,
@@ -1122,7 +1142,7 @@ impl<'a> JsonParser<'a> {
             source_sig,
             source_name,
             read,
-        })
+        }))
     }
 
     fn parse_records_array(&mut self) -> Vec<NotificationRecord> {
@@ -1138,10 +1158,11 @@ impl<'a> JsonParser<'a> {
         while records.len() < MAX_PARSED_RECORDS {
             self.skip_ws();
             if self.peek() == Some(b'{') {
-                let Some(rec) = self.parse_record_object() else {
-                    break;
-                };
-                records.push(rec);
+                match self.parse_record_object() {
+                    Ok(Some(rec)) => records.push(rec),
+                    Ok(None) => {}
+                    Err(()) => break,
+                }
             } else if self.skip_value(1).is_none() {
                 break;
             }
@@ -1362,5 +1383,29 @@ mod tests {
             "",
         );
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn parser_skips_objects_with_missing_float_or_overflow_id_without_truncating() {
+        let stdin = r#"[
+            {"id": 1.5, "timestamp": 100, "title": "float-id"},
+            {"id": 99999999999999999999999, "timestamp": 1e5, "title": "overflow-id"},
+            {"title": "missing-id", "group": "Sys"},
+            {"id": 42, "timestamp": 1700000.5, "kind": "info", "group": "CI", "title": "Kept", "content": "OK", "source_sig": "app/ci", "source_name": "CI", "read": false}
+        ]"#;
+        let parsed = parse_notification_records(stdin);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, 42);
+        assert_eq!(parsed[0].timestamp, 0);
+        assert_eq!(parsed[0].title, "Kept");
+    }
+
+    #[test]
+    fn trailing_action_flag_without_argument_returns_error() {
+        let w = DemoWidget;
+        assert!(dispatch_widget(&w, &["bin".into(), "--action".into()]).is_err());
+
+        let c = DemoCustomizer;
+        assert!(dispatch_customizer(&c, &["bin".into(), "--action".into()], "").is_err());
     }
 }

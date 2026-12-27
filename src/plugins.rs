@@ -21,8 +21,6 @@ use crate::icons::ShellIcon;
 use crate::notifications::{NotificationItem, NotificationKind};
 use std::collections::HashMap;
 use std::fs;
-#[cfg(not(target_os = "haiku"))]
-use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 #[cfg(not(target_os = "haiku"))]
@@ -167,7 +165,7 @@ pub fn discover_rule_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
     found
 }
 
-fn is_trusted_dir(dir: &Path) -> bool {
+pub fn is_trusted_dir(dir: &Path) -> bool {
     if !dir.is_absolute()
         || dir
             .components()
@@ -333,6 +331,9 @@ fn is_allowed_open_app_path_in(
             let Ok(canon) = fs::canonicalize(path) else {
                 return false;
             };
+            if !canon.parent().is_some_and(is_trusted_dir) {
+                return false;
+            }
             let Some(cs) = canon.to_str() else {
                 return false;
             };
@@ -362,7 +363,13 @@ pub fn parse_hex_rgb(raw: &str) -> Option<u32> {
 
 fn sanitize_text(raw: &str, max_chars: usize) -> String {
     raw.chars()
-        .filter(|&c| c == ' ' || !c.is_control())
+        .filter(|&c| {
+            (c == ' ' || !c.is_control())
+                && !matches!(
+                    c,
+                    '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                )
+        })
         .take(max_chars)
         .collect::<String>()
         .trim()
@@ -469,7 +476,7 @@ fn sort_widgets(widgets: &mut [ControlWidget]) {
     });
 }
 
-fn resolved_cc_widget_dirs() -> Vec<PathBuf> {
+pub fn resolved_cc_widget_dirs() -> Vec<PathBuf> {
     let home = renku_kit::user_home_dir("/boot/home");
     vec![
         home.join("config/non-packaged/add-ons/RenkuShell/ControlCenter"),
@@ -478,7 +485,7 @@ fn resolved_cc_widget_dirs() -> Vec<PathBuf> {
     ]
 }
 
-fn resolved_today_widget_dirs() -> Vec<PathBuf> {
+pub fn resolved_today_widget_dirs() -> Vec<PathBuf> {
     let home = renku_kit::user_home_dir("/boot/home");
     vec![
         home.join("config/non-packaged/add-ons/RenkuShell/Today"),
@@ -487,7 +494,7 @@ fn resolved_today_widget_dirs() -> Vec<PathBuf> {
     ]
 }
 
-fn resolved_notif_plugin_dirs() -> Vec<PathBuf> {
+pub fn resolved_notif_plugin_dirs() -> Vec<PathBuf> {
     let home = renku_kit::user_home_dir("/boot/home");
     vec![
         home.join("config/non-packaged/add-ons/RenkuShell/Notifications"),
@@ -496,7 +503,7 @@ fn resolved_notif_plugin_dirs() -> Vec<PathBuf> {
     ]
 }
 
-fn resolved_notif_rule_dirs() -> Vec<PathBuf> {
+pub fn resolved_notif_rule_dirs() -> Vec<PathBuf> {
     let home = renku_kit::user_home_dir("/boot/home");
     vec![
         home.join("config/settings/RenkuShell/notifications.d"),
@@ -1184,17 +1191,29 @@ fn run_plugin_bounded(
 
         let mut child = cmd.spawn().ok()?;
         let child_pid = child.id();
-        let writer = if let (Some(bytes), Some(mut stdin)) = (stdin_bytes, child.stdin.take()) {
+        let deadline = Instant::now() + timeout;
+        let writer = if let (Some(bytes), Some(stdin)) = (stdin_bytes, child.stdin.take()) {
             let payload = bytes.to_vec();
             Some(thread::spawn(move || {
-                let _ = stdin.write_all(&payload);
+                #[cfg(unix)]
+                let completed = crate::bridge::write_pipe_bounded_nonblocking(
+                    stdin.as_raw_fd(),
+                    &payload,
+                    deadline,
+                );
+                #[cfg(not(unix))]
+                let completed = {
+                    let mut stdin = stdin;
+                    std::io::Write::write_all(&mut stdin, &payload).is_ok()
+                };
+                drop(stdin);
+                completed
             }))
         } else {
             None
         };
 
         let stdout_pipe = child.stdout.take()?;
-        let deadline = Instant::now() + timeout;
         #[cfg(unix)]
         let (bytes, timed_out_read) = crate::bridge::read_pipe_bounded_nonblocking(
             stdout_pipe.as_raw_fd(),
@@ -1205,7 +1224,8 @@ fn run_plugin_bounded(
         let (bytes, timed_out_read) = (Vec::new(), false);
         drop(stdout_pipe);
 
-        let exited_ok = if timed_out_read {
+        let exceeded_stdout = (bytes.len() as u64) > MAX_STDOUT_BYTES;
+        let exited_ok = if timed_out_read || exceeded_stdout {
             #[cfg(unix)]
             crate::bridge::kill_process_group(child_pid);
             let _ = child.kill();
@@ -1230,10 +1250,11 @@ fn run_plugin_bounded(
             }
         };
 
-        if let Some(w) = writer {
-            let _ = w.join();
-        }
-        if !exited_ok || (bytes.len() as u64) > MAX_STDOUT_BYTES {
+        let stdin_ok = match writer {
+            Some(w) => w.join().unwrap_or(false),
+            None => true,
+        };
+        if !exited_ok || !stdin_ok || exceeded_stdout {
             return None;
         }
         String::from_utf8(bytes).ok()
@@ -1576,5 +1597,76 @@ echo '{"id":"desk","kind":"action","title":"Desk Lamp","subtitle":"Off","icon":"
         assert!(!is_safe_action_id("bad id; rm -rf"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_text_strips_bidi_override_and_alm_characters() {
+        let raw = "Hello\u{202E}World\u{061C}\u{2066}!\u{2069}\x07";
+        let clean = sanitize_text(raw, 64);
+        assert_eq!(clean, "HelloWorld!");
+    }
+
+    #[test]
+    fn open_app_rejects_executable_in_world_writable_directory() {
+        let dir = temp_dir("open-app-ww-dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let bin = dir.join("SafeApp");
+        write_exec(&bin, "#!/bin/sh\n", 0o755);
+        let prefixes = vec![format!("{}/", dir.display())];
+        assert!(
+            !is_allowed_open_app_path_in(&bin.to_string_lossy(), &prefixes, true),
+            "executable inside a world-writable directory must be rejected"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(unix, not(target_os = "haiku")))]
+    #[test]
+    fn plugin_with_setsid_grandchild_and_large_stdin_does_not_deadlock() {
+        let dir = temp_dir("setsid-stdin");
+        let script = dir.join("grandchild.sh");
+        write_exec(
+            &script,
+            "#!/bin/sh\nsetsid sleep 5 <&0 >/dev/null 2>&1 &\nexit 0\n",
+            0o755,
+        );
+        // 128 KiB exceeds Linux's 64 KiB default pipe buffer so a blocking write_all
+        // deadlocks until the detached setsid grandchild exits.
+        let large_stdin = vec![b'x'; 128 * 1024];
+        let start = Instant::now();
+        let out = run_plugin_bounded(
+            &script,
+            &["--customize"],
+            Some(&large_stdin),
+            Duration::from_millis(150),
+        );
+        let elapsed = start.elapsed();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(out.is_none());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded stdin writer must not deadlock on detached grandchild (took {elapsed:?})"
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "haiku")))]
+    #[test]
+    fn plugin_exceeding_stdout_cap_is_killed_promptly() {
+        let dir = temp_dir("stdout-cap");
+        let script = dir.join("flood.sh");
+        write_exec(
+            &script,
+            "#!/bin/sh\ndd if=/dev/zero bs=1024 count=80 2>/dev/null | tr '\\0' 'A'\nsleep 5\n",
+            0o755,
+        );
+        let start = Instant::now();
+        let out = run_plugin_bounded(&script, &["--render"], None, Duration::from_secs(4));
+        let elapsed = start.elapsed();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(out.is_none());
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "stdout cap overflow must kill plugin immediately instead of waiting for timeout (took {elapsed:?})"
+        );
     }
 }

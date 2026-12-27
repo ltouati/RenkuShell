@@ -15,7 +15,7 @@ if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([~-][A-Za-z0-9.+]+)?$ ]]; then
   echo "Error: invalid VERSION '$VERSION' (expected semver like 0.1.0)" >&2
   exit 1
 fi
-HAIKU_BUILD="${HAIKU_BUILD:-/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64}"
+HAIKU_BUILD="${HAIKU_BUILD:-$ROOT_DIR/../haiku-nvmm/generated.x86_64}"
 CROSS_ROOT="${RENKU_CROSS_TOOLS:-$HAIKU_BUILD/cross-tools-x86_64}"
 SYSROOT="${HAIKU_SYSROOT:-$CROSS_ROOT/sysroot}"
 CROSS_CXX="${CROSS_CXX:-$CROSS_ROOT/bin/x86_64-unknown-haiku-g++}"

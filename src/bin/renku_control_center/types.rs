@@ -16,7 +16,29 @@ use std::time::Instant;
 pub(crate) const BASE_POPOVER_WIDTH: f32 = 396.0;
 pub(crate) const BASE_POPOVER_HEIGHT: f32 = 446.0;
 pub(crate) const SLIDER_THUMB_DIAMETER: f32 = 18.0;
-pub(crate) const MAX_WIFI_PASSWORD_CHARS: usize = 128;
+pub(crate) const MAX_WIFI_PASSWORD_BYTES: usize = 128;
+
+/// Filters control characters from `text` and truncates cleanly on a UTF-8
+/// character boundary so `current_bytes + returned.len() <= MAX_WIFI_PASSWORD_BYTES`.
+pub(crate) fn cap_wifi_password_append(current_bytes: usize, text: &str) -> String {
+    let mut rem_bytes = MAX_WIFI_PASSWORD_BYTES.saturating_sub(current_bytes);
+    if rem_bytes == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let clen = ch.len_utf8();
+        if clen > rem_bytes {
+            break;
+        }
+        out.push(ch);
+        rem_bytes -= clen;
+    }
+    out
+}
 
 pub(crate) fn estimated_widgets_height(widget_count: usize, font_scale: f32) -> f32 {
     if widget_count == 0 {
@@ -116,8 +138,12 @@ pub(crate) struct ControlCenterView {
     pub(crate) audio_gen: u64,
     pub(crate) scan_animating: bool,
     pub(crate) layout: ControlCenterLayout,
+    pub(crate) raw_saved_layout: Option<ControlCenterLayout>,
     pub(crate) custom_widgets: Vec<ControlWidget>,
     pub(crate) widget_sliders: HashMap<String, SliderState>,
+    pub(crate) widget_action_gen: HashMap<String, u64>,
+    pub(crate) appearance_gen: u64,
+    pub(crate) stale_images: Vec<Arc<RenderImage>>,
     pub(crate) brightness_slider: SliderState,
     pub(crate) kelvin_slider: SliderState,
     pub(crate) volume_slider: SliderState,
@@ -146,6 +172,7 @@ pub(crate) struct ControlCenterView {
 
 impl Drop for ControlCenterView {
     fn drop(&mut self) {
+        self.wifi_password_input.zeroize_clear();
         bridge::system_watcher_stop();
     }
 }
@@ -161,5 +188,22 @@ mod tests {
         assert_eq!(estimated_widgets_height(2, 1.0), 66.0);
         assert_eq!(estimated_widgets_height(5, 1.0), 206.0);
         assert!(estimated_widgets_height(5, 1.5) > 280.0);
+    }
+
+    #[test]
+    fn wifi_password_append_enforces_utf8_byte_budget() {
+        // 'é' is 2 UTF-8 bytes; 64 of them = 128 bytes, 65th must not fit.
+        let accented = "é".repeat(80);
+        let capped = cap_wifi_password_append(0, &accented);
+        assert_eq!(capped.len(), MAX_WIFI_PASSWORD_BYTES);
+        assert_eq!(capped.chars().count(), 64);
+
+        // 4-byte emoji with 3 bytes remaining must not overflow the byte budget.
+        let rem = cap_wifi_password_append(MAX_WIFI_PASSWORD_BYTES - 3, "🚀a");
+        assert!(rem.len() <= 3);
+        assert_eq!(rem, "");
+
+        // Control chars are stripped before counting bytes.
+        assert_eq!(cap_wifi_password_append(0, "a\nb\rc\x07d"), "abcd");
     }
 }

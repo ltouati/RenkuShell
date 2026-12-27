@@ -51,11 +51,40 @@ fn lock_path_for(pid_path: &Path) -> PathBuf {
     pid_path.with_file_name(name)
 }
 
-fn acquire_flock(pid_path: &Path) -> Option<File> {
+struct FileUnlockGuard(File);
+
+impl Drop for FileUnlockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn verify_private_dir(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(md) = fs::symlink_metadata(dir) else {
+            return false;
+        };
+        md.is_dir()
+            && !md.file_type().is_symlink()
+            && md.uid() == bridge::current_euid()
+            && (md.permissions().mode() & 0o077) == 0
+    }
+    #[cfg(not(unix))]
+    {
+        dir.is_dir()
+    }
+}
+
+fn acquire_flock(pid_path: &Path) -> Option<FileUnlockGuard> {
     if let Some(parent) = pid_path.parent()
         && !parent.as_os_str().is_empty()
     {
         renku_kit::create_private_dir_all(parent).ok()?;
+        if !verify_private_dir(parent) {
+            return None;
+        }
     }
     let lock_path = lock_path_for(pid_path);
     let mut opts = OpenOptions::new();
@@ -63,14 +92,15 @@ fn acquire_flock(pid_path: &Path) -> Option<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let f = opts.open(&lock_path).ok()?;
     if !f.metadata().ok()?.file_type().is_file() {
         return None;
     }
     f.lock().ok()?;
-    Some(f)
+    Some(FileUnlockGuard(f))
 }
 
 fn dismiss_if_running_locked(path: &Path) -> bool {
@@ -133,7 +163,9 @@ pub fn toggle_acquire(path: PathBuf) -> (ToggleAction, Option<InstanceLock>) {
 
 impl Drop for InstanceLock {
     fn drop(&mut self) {
-        let _flock = acquire_flock(&self.path);
+        let Some(_flock) = acquire_flock(&self.path) else {
+            return;
+        };
         if let Ok(raw) = read_pid_file(&self.path)
             && raw.trim().parse::<u32>().ok() == Some(std::process::id())
         {
@@ -224,5 +256,37 @@ mod tests {
             !dismissed && still_alive,
             "dismiss_if_running must never kill an unrelated process on PID reuse!"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_does_not_unlink_pid_file_when_flock_acquisition_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "renku-shell-inst-drop-lock-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cc.pid");
+        let lock_path = lock_path_for(&path);
+
+        let (act, guard) = toggle_acquire(path.clone());
+        assert_eq!(act, ToggleAction::Run);
+        assert!(guard.is_some());
+        assert!(path.exists());
+
+        // Replace lock file with a symlink so acquire_flock() in Drop must fail.
+        let decoy = dir.join("decoy");
+        fs::write(&decoy, "x").unwrap();
+        let _ = fs::remove_file(&lock_path);
+        std::os::unix::fs::symlink(&decoy, &lock_path).unwrap();
+
+        drop(guard);
+        assert!(
+            path.exists(),
+            "InstanceLock::drop must not unlink PID file without holding the flock"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

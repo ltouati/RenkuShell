@@ -8,8 +8,8 @@
 use renku_shell_sdk::{ControlCenterWidget, WidgetSpec, run_widget};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Component, PathBuf};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 
 fn state_file_path() -> PathBuf {
     let home = std::env::var("HOME")
@@ -17,7 +17,7 @@ fn state_file_path() -> PathBuf {
         .filter(|h| {
             !h.is_empty()
                 && h.starts_with('/')
-                && !std::path::Path::new(h)
+                && !Path::new(h)
                     .components()
                     .any(|c| matches!(c, Component::ParentDir))
         })
@@ -25,10 +25,38 @@ fn state_file_path() -> PathBuf {
     PathBuf::from(home).join("config/cache/RenkuShell/rust_focus_widget.on")
 }
 
-fn is_regular_state_file(path: &std::path::Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| m.is_file() && !m.file_type().is_symlink())
-        .unwrap_or(false)
+fn is_safe_parent_dir(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    if (meta.permissions().mode() & 0o022) != 0 {
+        return false;
+    }
+    // Verify no ancestor is a symlink.
+    let mut cur = dir.parent();
+    while let Some(anc) = cur {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        let Ok(am) = fs::symlink_metadata(anc) else {
+            return false;
+        };
+        if !am.is_dir() || am.file_type().is_symlink() {
+            return false;
+        }
+        cur = anc.parent();
+    }
+    true
+}
+
+fn is_regular_state_file(path: &Path) -> bool {
+    path.parent().is_some_and(is_safe_parent_dir)
+        && fs::symlink_metadata(path)
+            .map(|m| m.is_file() && !m.file_type().is_symlink())
+            .unwrap_or(false)
 }
 
 struct FocusModeWidget;
@@ -61,6 +89,11 @@ impl ControlCenterWidget for FocusModeWidget {
                     let mut builder = fs::DirBuilder::new();
                     builder.recursive(true).mode(0o700);
                     let _ = builder.create(parent);
+                    if !is_safe_parent_dir(parent) {
+                        return Ok(Some(self.render()));
+                    }
+                } else {
+                    return Ok(Some(self.render()));
                 }
                 let mut opts = OpenOptions::new();
                 opts.write(true).create_new(true).mode(0o600);

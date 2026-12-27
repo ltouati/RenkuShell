@@ -15,6 +15,7 @@
 #include <Application.h>
 #include <Bitmap.h>
 #include <Clipboard.h>
+#include <DataIO.h>
 #include <Deskbar.h>
 #include <Directory.h>
 #include <Drivers.h>
@@ -69,8 +70,6 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-extern char** environ;
 
 #include <algorithm>
 #include <atomic>
@@ -476,7 +475,7 @@ atomic_write_bytes_private(const char* targetPath, const void* data, size_t len)
 		tmpPath.SetToFormat("%s.tmp.%d.%llu", targetPath,
 			static_cast<int>(getpid()),
 			static_cast<unsigned long long>(seq));
-		fd = open(tmpPath.String(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+		fd = open(tmpPath.String(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
 		if (fd >= 0)
 			break;
 		if (errno != EEXIST)
@@ -508,11 +507,71 @@ atomic_write_bytes_private(const char* targetPath, const void* data, size_t len)
 		unlink(tmpPath.String());
 		return false;
 	}
+	std::memset(&dstSt, 0, sizeof(dstSt));
+	if (lstat(targetPath, &dstSt) == 0 && S_ISLNK(dstSt.st_mode)) {
+		unlink(tmpPath.String());
+		return false;
+	}
 	if (rename(tmpPath.String(), targetPath) != 0) {
 		unlink(tmpPath.String());
 		return false;
 	}
 	return true;
+}
+
+static bool
+read_bmessage_nofollow(const char* path, BMessage& outMsg, bool* outMissing)
+{
+	static const size_t kMaxSettingsBytes = 4U * 1024U * 1024U;
+	if (outMissing != nullptr)
+		*outMissing = false;
+	if (path == nullptr || path[0] == '\0')
+		return false;
+
+	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) {
+		if (errno == ENOENT) {
+			if (outMissing != nullptr)
+				*outMissing = true;
+			return true;
+		}
+		return false;
+	}
+
+	struct stat st = {};
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)
+		|| st.st_size < 0 || static_cast<uint64_t>(st.st_size) > kMaxSettingsBytes) {
+		close(fd);
+		return false;
+	}
+
+	std::vector<uint8_t> buf;
+	buf.reserve(static_cast<size_t>(st.st_size));
+	uint8_t chunk[8192];
+	for (;;) {
+		ssize_t n = read(fd, chunk, sizeof(chunk));
+		if (n > 0) {
+			if (buf.size() + static_cast<size_t>(n) > kMaxSettingsBytes) {
+				close(fd);
+				return false;
+			}
+			buf.insert(buf.end(), chunk, chunk + n);
+		} else if (n == 0) {
+			break;
+		} else {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return false;
+		}
+	}
+	close(fd);
+
+	if (buf.empty())
+		return true;
+
+	BMemoryIO mem(buf.data(), buf.size());
+	return outMsg.Unflatten(&mem) == B_OK;
 }
 
 static bool
@@ -1302,6 +1361,8 @@ renku_shell_set_night_shift(uint8_t enabled, uint32_t kelvin)
 int32_t
 renku_shell_set_appearance_mode(uint8_t mode)
 {
+	if (mode > 2)
+		return -1;
 	typedef status_t (*SetModeFn)(int32);
 	static const SetModeFn fn = reinterpret_cast<SetModeFn>(
 		dlsym(RTLD_DEFAULT, "_Z22set_ui_appearance_mode15appearance_mode"));
@@ -1365,19 +1426,9 @@ renku_shell_set_keep_awake(uint8_t enabled)
 		return -1;
 
 	BMessage ssMsg;
-	{
-		BFile f(ssPath.Path(), B_READ_ONLY);
-		status_t initSt = f.InitCheck();
-		if (initSt == B_OK) {
-			off_t sz = 0;
-			if (f.GetSize(&sz) != B_OK)
-				return -2;
-			if (sz > 0 && ssMsg.Unflatten(&f) != B_OK)
-				return -2;
-		} else if (initSt != B_ENTRY_NOT_FOUND) {
-			return -2;
-		}
-	}
+	bool ssMissing = false;
+	if (!read_bmessage_nofollow(ssPath.Path(), ssMsg, &ssMissing))
+		return -2;
 
 	int32 curFlags = 0x0f;
 	ssMsg.FindInt32("timeflags", &curFlags);
@@ -1394,17 +1445,20 @@ renku_shell_set_keep_awake(uint8_t enabled)
 			ssMsg.AddInt32("timeflags", 0);
 	} else {
 		int32 savedFlags = 0x0f;
-		int sfd = open(sidecar.Path(), O_RDONLY | O_NOFOLLOW);
+		int sfd = open(sidecar.Path(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 		if (sfd >= 0) {
-			char buf[32] = {};
-			ssize_t n = read(sfd, buf, sizeof(buf) - 1);
-			close(sfd);
-			if (n > 0) {
-				char* endp = nullptr;
-				long v = std::strtol(buf, &endp, 10);
-				if (endp != buf && v >= 0 && v <= 0xffff)
-					savedFlags = static_cast<int32>(v);
+			struct stat sSt = {};
+			if (fstat(sfd, &sSt) == 0 && S_ISREG(sSt.st_mode)) {
+				char buf[32] = {};
+				ssize_t n = read(sfd, buf, sizeof(buf) - 1);
+				if (n > 0) {
+					char* endp = nullptr;
+					long v = std::strtol(buf, &endp, 10);
+					if (endp != buf && v >= 0 && v <= 0xffff)
+						savedFlags = static_cast<int32>(v);
+				}
 			}
+			close(sfd);
 		}
 		removeSidecarAfter = true;
 		if (ssMsg.ReplaceInt32("timeflags", savedFlags) != B_OK)
@@ -1523,8 +1577,11 @@ renku_shell_query_status(RenkuShellStatusRaw* out)
 	// Keep Awake state
 	{
 		BPath sidecar;
-		if (keep_awake_sidecar_path(sidecar) && access(sidecar.Path(), F_OK) == 0)
+		struct stat scSt = {};
+		if (keep_awake_sidecar_path(sidecar)
+			&& lstat(sidecar.Path(), &scSt) == 0 && S_ISREG(scSt.st_mode)) {
 			out->keep_awake = 1;
+		}
 	}
 
 	// 4. DND state from notification_server
@@ -2343,6 +2400,8 @@ renku_shell_is_team_shell(int32_t pid)
 	team_info ti = {};
 	if (get_team_info(static_cast<team_id>(pid), &ti) != B_OK)
 		return 0;
+	if (ti.uid != geteuid())
+		return 0;
 
 	if (be_roster != nullptr) {
 		app_info ai;
@@ -2353,10 +2412,24 @@ renku_shell_is_team_shell(int32_t pid)
 			}
 		}
 	}
-	if (std::strstr(ti.args, "RenkuControlCenter") != nullptr
-		|| std::strstr(ti.args, "RenkuNotificationCenter") != nullptr
-		|| std::strstr(ti.args, "renku-control-center") != nullptr
-		|| std::strstr(ti.args, "renku-notification-center") != nullptr) {
+
+	// Match strictly the executable basename of argv[0] (first whitespace token
+	// of ti.args) rather than substring-matching arbitrary command arguments.
+	char argv0[sizeof(ti.args)] = {};
+	size_t i = 0;
+	while (i + 1 < sizeof(argv0) && ti.args[i] != '\0'
+		&& ti.args[i] != ' ' && ti.args[i] != '\t'
+		&& ti.args[i] != '\r' && ti.args[i] != '\n') {
+		argv0[i] = ti.args[i];
+		++i;
+	}
+	argv0[i] = '\0';
+	const char* slash = std::strrchr(argv0, '/');
+	const char* base = (slash != nullptr) ? (slash + 1) : argv0;
+	if (std::strcmp(base, "RenkuControlCenter") == 0
+		|| std::strcmp(base, "RenkuNotificationCenter") == 0
+		|| std::strcmp(base, "renku-control-center") == 0
+		|| std::strcmp(base, "renku-notification-center") == 0) {
 		return 1;
 	}
 	return 0;
@@ -2384,19 +2457,9 @@ renku_shell_install_shortcut(const char* settings_path, const char* command,
 	}
 
 	BMessage existing;
-	{
-		BFile readFile(settings_path, B_READ_ONLY);
-		status_t initSt = readFile.InitCheck();
-		if (initSt == B_OK) {
-			off_t sz = 0;
-			if (readFile.GetSize(&sz) != B_OK)
-				return -2;
-			if (sz > 0 && existing.Unflatten(&readFile) != B_OK)
-				return -2;
-		} else if (initSt != B_ENTRY_NOT_FOUND) {
-			return -2;
-		}
-	}
+	bool existingMissing = false;
+	if (!read_bmessage_nofollow(settings_path, existing, &existingMissing))
+		return -2;
 
 	BMessage updated;
 	int32 idx = 0;
@@ -2442,6 +2505,37 @@ renku_shell_install_shortcut(const char* settings_path, const char* command,
 }
 
 static bool
+is_trusted_dir_cpp(const char* dirPath)
+{
+	if (dirPath == nullptr || dirPath[0] != '/')
+		return false;
+	uid_t euid = geteuid();
+	std::string cur(dirPath);
+	bool isLeaf = true;
+	for (int depth = 0; depth < 64 && !cur.empty(); ++depth) {
+		struct stat st = {};
+		if (lstat(cur.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode))
+			return false;
+		if (st.st_uid != 0 && st.st_uid != euid)
+			return false;
+		if (isLeaf) {
+			if ((st.st_mode & 0022) != 0)
+				return false;
+		} else if ((st.st_mode & 0022) != 0 && (st.st_mode & 01000) == 0) {
+			return false;
+		}
+		isLeaf = false;
+		if (cur == "/")
+			break;
+		size_t slash = cur.find_last_of('/');
+		if (slash == std::string::npos)
+			break;
+		cur = (slash == 0) ? "/" : cur.substr(0, slash);
+	}
+	return true;
+}
+
+static bool
 is_allowed_launch_path_cpp(const char* path)
 {
 	if (path == nullptr || path[0] != '/')
@@ -2451,13 +2545,42 @@ is_allowed_launch_path_cpp(const char* path)
 	struct stat st = {};
 	if (lstat(path, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))
 		return false;
+	uid_t euid = geteuid();
+	if (st.st_uid != 0 && st.st_uid != euid)
+		return false;
+	if ((st.st_mode & 0111) == 0 || (st.st_mode & 0022) != 0 || (st.st_mode & 06000) != 0)
+		return false;
+
 	char* resolved = realpath(path, nullptr);
 	if (resolved == nullptr)
 		return false;
-	bool allowed = (std::strcmp(resolved, "/boot/system/Tracker") == 0)
-		|| (std::strncmp(resolved, "/boot/system/apps/", 18) == 0 && resolved[18] != '\0')
-		|| (std::strncmp(resolved, "/boot/system/preferences/", 25) == 0 && resolved[25] != '\0')
-		|| (std::strncmp(resolved, "/boot/home/config/apps/", 23) == 0 && resolved[23] != '\0');
+
+	bool allowed = false;
+	const char* lastSlash = std::strrchr(resolved, '/');
+	if (lastSlash != nullptr) {
+		std::string parentDir = (lastSlash == resolved)
+			? std::string("/")
+			: std::string(resolved, static_cast<size_t>(lastSlash - resolved));
+		if (is_trusted_dir_cpp(parentDir.c_str())) {
+			allowed = (std::strcmp(resolved, "/boot/system/Tracker") == 0)
+				|| (std::strncmp(resolved, "/boot/system/apps/", 18) == 0 && resolved[18] != '\0')
+				|| (std::strncmp(resolved, "/boot/system/preferences/", 25) == 0 && resolved[25] != '\0')
+				|| (std::strncmp(resolved, "/boot/home/config/apps/", 23) == 0 && resolved[23] != '\0');
+			if (!allowed) {
+				BPath userApps;
+				if (find_directory(B_USER_APPS_DIRECTORY, &userApps) == B_OK
+					&& userApps.Path() != nullptr) {
+					std::string prefix(userApps.Path());
+					if (!prefix.empty() && prefix.back() != '/')
+						prefix.push_back('/');
+					if (std::strncmp(resolved, prefix.c_str(), prefix.size()) == 0
+						&& resolved[prefix.size()] != '\0') {
+						allowed = true;
+					}
+				}
+			}
+		}
+	}
 	free(resolved);
 	return allowed;
 }
@@ -2579,7 +2702,9 @@ renku_shell_run_plugin_nofork(const char* const* argv, int32_t argc,
 	static const uint32_t kMaxPluginOutCap = 256U * 1024U;
 	if (argv == nullptr || argc < 1 || argv[0] == nullptr
 		|| out_buf == nullptr || out_cap == 0 || out_cap > kMaxPluginOutCap
-		|| out_len == nullptr) {
+		|| out_len == nullptr
+		|| stdin_len > kMaxPluginOutCap
+		|| (stdin_len > 0 && stdin_data == nullptr)) {
 		return -1;
 	}
 	*out_len = 0;
@@ -2587,6 +2712,28 @@ renku_shell_run_plugin_nofork(const char* const* argv, int32_t argc,
 		timeout_ms = 50U;
 	if (timeout_ms > 30000U)
 		timeout_ms = 30000U;
+
+	// Build an allowlisted environment matching the non-Haiku plugin host so
+	// parent secrets or loader variables are never leaked into plugins.
+	static const char* const kAllowedEnvVars[] = {
+		"PATH", "HOME", "USER", "LANG", "LC_ALL", "LC_MESSAGES", "TERM", "TZ"
+	};
+	std::vector<std::string> envStrings;
+	envStrings.reserve(sizeof(kAllowedEnvVars) / sizeof(kAllowedEnvVars[0]));
+	for (const char* name : kAllowedEnvVars) {
+		const char* val = std::getenv(name);
+		if (val != nullptr) {
+			std::string entry(name);
+			entry.push_back('=');
+			entry.append(val);
+			envStrings.push_back(std::move(entry));
+		}
+	}
+	std::vector<const char*> envPtrs;
+	envPtrs.reserve(envStrings.size() + 1);
+	for (const std::string& entry : envStrings)
+		envPtrs.push_back(entry.c_str());
+	envPtrs.push_back(nullptr);
 
 	int outPipe[2] = { -1, -1 };
 	if (pipe(outPipe) != 0)
@@ -2630,7 +2777,7 @@ renku_shell_run_plugin_nofork(const char* const* argv, int32_t argc,
 
 		// load_image() parses both ELF binaries and #! scripts without fork().
 		childTid = load_image(argc, const_cast<const char**>(argv),
-			const_cast<const char**>(environ));
+			envPtrs.data());
 
 		if (savedIn >= 0) {
 			dup2(savedIn, STDIN_FILENO);

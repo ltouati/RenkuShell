@@ -283,7 +283,7 @@ fn decode_id3_text(payload: &[u8]) -> Option<String> {
             !c.is_control()
                 && !matches!(
                     c,
-                    '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                    '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
                 )
         })
         .take(128)
@@ -755,8 +755,8 @@ mod tests {
         overflow_tag.extend_from_slice(&[0u8; 12]);
         assert_eq!(extract_id3v2_metadata(&overflow_tag), Id3v2Metadata::default());
 
-        // Control and BiDi chars stripped from ID3 text frames
-        let tit2 = format!("\x03Track\u{202E}\x07Name\n{}", "a".repeat(200));
+        // Control and BiDi chars (including Arabic Letter Mark U+061C) stripped from ID3 text frames
+        let tit2 = format!("\x03Track\u{202E}\u{061C}\x07Name\n{}", "a".repeat(200));
         let mut body = Vec::new();
         body.extend_from_slice(b"TIT2");
         body.extend_from_slice(&(tit2.len() as u32).to_be_bytes());
@@ -769,6 +769,7 @@ mod tests {
         let parsed = extract_id3v2_metadata(&tag);
         let title = parsed.title.expect("sanitized title");
         assert!(!title.contains('\u{202E}'));
+        assert!(!title.contains('\u{061C}'));
         assert!(!title.contains('\x07'));
         assert!(!title.contains('\n'));
         assert!(title.chars().count() <= 128);

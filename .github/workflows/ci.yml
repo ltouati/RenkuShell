@@ -256,5 +256,5 @@ jobs:
             gh release create "$TAG" dist/* \
               --title "RenkuShell ${VERSION}" \
               --generate-notes \
-              --notes "$(printf 'Automated RenkuOS `x86_64` release of `%s`.\n\n### Installation\n\nCopy `%s` to `/boot/system/packages/` (or `/boot/home/config/packages/`), then launch with:\n\n```sh\nrenku-shell control-center\nrenku-shell notifications\n```\n\n**SHA-256:** `%s`\n' "$HPKG_NAME" "$HPKG_NAME" "$SHA256")"
+              --notes "$(printf 'Automated RenkuOS `x86_64` release of `%s`.\n\n### Installation\n\nCopy `%s` to `/boot/system/packages/` (or `/boot/home/config/packages/`), then launch with:\n\n```sh\nrenku-shell --control-center\nrenku-shell --notification-center\n```\n\n**SHA-256:** `%s`\n' "$HPKG_NAME" "$HPKG_NAME" "$SHA256")"
           fi

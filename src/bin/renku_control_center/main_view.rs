@@ -28,7 +28,11 @@ use renku_shell::status::{
 use std::collections::HashMap;
 
 impl Render for ControlCenterView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for stale in self.stale_images.drain(..) {
+            let _ = window.drop_image(stale);
+        }
+        renku_kit::flush_evicted_kit_images(window, cx);
         let is_dark = self.theme.is_dark();
         let m = self.theme.metrics();
         let font_scale = (m.plain_font / 12.0).clamp(1.0, 2.0);
