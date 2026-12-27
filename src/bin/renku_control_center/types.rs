@@ -18,45 +18,27 @@ pub(crate) const BASE_POPOVER_HEIGHT: f32 = 446.0;
 pub(crate) const SLIDER_THUMB_DIAMETER: f32 = 18.0;
 pub(crate) const MAX_WIFI_PASSWORD_CHARS: usize = 128;
 
-pub(crate) fn extra_widgets_height(widgets: &[ControlWidget], font_scale: f32) -> f32 {
-    if widgets.is_empty() {
+pub(crate) fn estimated_widgets_height(widget_count: usize, font_scale: f32) -> f32 {
+    if widget_count == 0 {
         return 0.0;
     }
     let gap = (10.0 * font_scale).round();
     let compact_row_h = (56.0 * font_scale).round();
     let full_row_h = (64.0 * font_scale).round();
-    let mut extra = 0.0;
-    let mut compact_pending = 0usize;
-    for w in widgets {
-        if w.kind.is_compact() {
-            compact_pending += 1;
-            if compact_pending == 2 {
-                extra += compact_row_h + gap;
-                compact_pending = 0;
-            }
-        } else {
-            if compact_pending > 0 {
-                extra += compact_row_h + gap;
-                compact_pending = 0;
-            }
-            extra += full_row_h + gap;
-        }
-    }
-    if compact_pending > 0 {
-        extra += compact_row_h + gap;
-    }
-    extra
+    let pairs = widget_count / 2;
+    let odd = widget_count % 2;
+    (pairs as f32) * (compact_row_h + gap) + (odd as f32) * (full_row_h + gap)
 }
 
-pub(crate) fn popover_dimensions(
+pub(crate) fn popover_dimensions_for_count(
     theme: &HaikuTheme,
-    widgets: &[ControlWidget],
+    widget_count: usize,
     max_h: f32,
 ) -> (f32, f32, f32) {
     let font_scale = (theme.metrics().plain_font / 12.0).clamp(1.0, 2.0);
     let w = (BASE_POPOVER_WIDTH * font_scale).round();
     let base_h = (BASE_POPOVER_HEIGHT * font_scale).round();
-    let desired_h = base_h + extra_widgets_height(widgets, font_scale);
+    let desired_h = base_h + estimated_widgets_height(widget_count, font_scale);
     let h = desired_h.min(max_h.max(base_h));
     (w, h, font_scale)
 }
@@ -165,5 +147,19 @@ pub(crate) struct ControlCenterView {
 impl Drop for ControlCenterView {
     fn drop(&mut self) {
         bridge::system_watcher_stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimated_widgets_height_scales_cleanly_for_zero_even_and_odd_counts() {
+        assert_eq!(estimated_widgets_height(0, 1.0), 0.0);
+        assert_eq!(estimated_widgets_height(1, 1.0), 74.0);
+        assert_eq!(estimated_widgets_height(2, 1.0), 66.0);
+        assert_eq!(estimated_widgets_height(5, 1.0), 206.0);
+        assert!(estimated_widgets_height(5, 1.5) > 280.0);
     }
 }

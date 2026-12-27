@@ -11,7 +11,9 @@ mod main_view;
 mod panes;
 mod types;
 
-use crate::types::{ActivePane, ControlCenterConfig, ControlCenterView, popover_dimensions};
+use crate::types::{
+    ActivePane, ControlCenterConfig, ControlCenterView, popover_dimensions_for_count,
+};
 use gpui::{
     App, AppContext, Application, Bounds, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
@@ -22,6 +24,8 @@ use renku_shell::anchor::{
 use renku_shell::bridge;
 use renku_shell::i18n::Catalog;
 use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, toggle_acquire};
+use renku_shell::plugins;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -81,9 +85,16 @@ fn main() -> ExitCode {
         let catalog = Catalog::from_system_locale();
         let layout = bridge::query_desktop_layout(scale_factor);
         let max_h = popover_max_height(layout);
-        // Open immediately without blocking on plugin execution; SDK widgets
-        // load asynchronously inside `ControlCenterView::new`.
-        let (pop_w, pop_h, _) = popover_dimensions(&theme, &[], max_h);
+        // Estimate initial height via fast stat-only plugin discovery (zero
+        // subprocess spawns on the UI thread); SDK widgets render asynchronously
+        // inside `ControlCenterView::new`.
+        let plugin_dirs: Vec<PathBuf> = plugins::CONTROL_CENTER_WIDGET_DIRS
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let discovered_widget_count = plugins::discover_executables(&plugin_dirs).len();
+        let (pop_w, pop_h, _) =
+            popover_dimensions_for_count(&theme, discovered_widget_count, max_h);
         let SurfaceRect {
             x,
             y,
