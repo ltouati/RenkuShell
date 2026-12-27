@@ -75,14 +75,14 @@ impl<P: Copy + PartialEq> PaneNavState<P> {
     }
 }
 
-/// Control Center initial popover content reveal (subtle top drop + fade).
+/// Control Center initial popover content reveal (subtle top drop + soft fade).
 pub fn popover_appear_transition() -> Transition {
-    Transition::move_edge(Edge::Top, 10.0).combined(Transition::opacity())
+    Transition::move_edge(Edge::Top, 10.0).combined(Transition::opacity_from(0.45))
 }
 
 /// Notification Center initial drawer reveal (trailing-edge slide + fade).
 pub fn drawer_appear_transition() -> Transition {
-    Transition::move_edge(Edge::Trailing, 22.0).combined(Transition::opacity())
+    Transition::move_edge(Edge::Trailing, 22.0).combined(Transition::opacity_from(0.45))
 }
 
 /// Motion for Notification Center initial drawer reveal (guards Frame-1 upload).
@@ -91,14 +91,17 @@ pub fn drawer_appear_motion() -> Motion {
 }
 
 /// Directional transition for Control Center root and detail sub-panes.
+///
+/// Uses `Transition::opacity_from(0.55)` so the incoming pane is immediately
+/// legible on Frame 0 instead of flashing blank grey during GPU frame upload.
 pub fn pane_transition(direction: PaneNavDirection) -> Transition {
     match direction {
         PaneNavDirection::Initial => popover_appear_transition(),
         PaneNavDirection::Forward => {
-            Transition::move_edge(Edge::Trailing, 28.0).combined(Transition::opacity())
+            Transition::move_edge(Edge::Trailing, 18.0).combined(Transition::opacity_from(0.55))
         }
         PaneNavDirection::Back => {
-            Transition::move_edge(Edge::Leading, 24.0).combined(Transition::opacity())
+            Transition::move_edge(Edge::Leading, 16.0).combined(Transition::opacity_from(0.55))
         }
     }
 }
@@ -107,13 +110,13 @@ pub fn pane_transition(direction: PaneNavDirection) -> Transition {
 pub fn pane_motion(direction: PaneNavDirection) -> Motion {
     match direction {
         PaneNavDirection::Initial => Motion::ease_out(ms(160)).warmup_frames(1),
-        PaneNavDirection::Forward | PaneNavDirection::Back => Motion::ease_out_cubic(ms(180)),
+        PaneNavDirection::Forward | PaneNavDirection::Back => Motion::ease_out_cubic(ms(150)),
     }
 }
 
 /// Subtle downward glide + fade for collapsible shell sections (Today, DND presets).
 pub fn section_reveal_transition() -> Transition {
-    Transition::move_edge(Edge::Top, 8.0).combined(Transition::opacity())
+    Transition::move_edge(Edge::Top, 8.0).combined(Transition::opacity_from(0.45))
 }
 
 /// Motion paired with [`section_reveal_transition`].

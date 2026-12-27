@@ -512,6 +512,32 @@ pub fn current_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Selects `(fg_rgb, use_active_style)` during tile background animations.
+///
+/// - In Light Mode (`!is_dark`), keeps `inactive_fg` while the animated
+///   background is still light and switches to `active_fg` once contrast reaches
+///   `>= 3.5:1` (preventing white-on-light flashes with only 2 discrete sprite
+///   colors -> zero icon-cache churn).
+/// - In Dark Mode (`is_dark`), both inactive and active surfaces are already
+///   dark, so `use_active_style` follows `active` directly, preserving theme
+///   `panel_text`, `muted` chevrons, and inactive `card_bg`/`circle_off` backing.
+pub fn animated_tile_fg(
+    bg_rgb: u32,
+    is_dark: bool,
+    active: bool,
+    inactive_fg: u32,
+    active_fg: u32,
+) -> (u32, bool) {
+    let use_active = if is_dark {
+        active
+    } else {
+        let inactive_ratio = renku_kit::wcag_contrast_ratio(inactive_fg, bg_rgb);
+        let active_ratio = renku_kit::wcag_contrast_ratio(active_fg, bg_rgb);
+        active_ratio >= 3.5 || active_ratio > inactive_ratio
+    };
+    (if use_active { active_fg } else { inactive_fg }, use_active)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,5 +738,36 @@ mod tests {
         assert_eq!(format_duration_hm(45), "45m");
         assert_eq!(format_duration_hm(120), "2h 00m");
         assert_eq!(format_duration_hm(222), "3h 42m");
+    }
+
+    #[test]
+    fn animated_tile_fg_prevents_light_flash_and_preserves_dark_mode_inactive_style() {
+        let dark_fg = 0x1b1b1b;
+        let light_fg = 0xffffff;
+        // Light mode Night Shift toggle: stays dark while bg is light, switches to white on amber
+        assert_eq!(animated_tile_fg(0xf4f4f4, false, true, dark_fg, light_fg), (dark_fg, false));
+        assert_eq!(animated_tile_fg(0xe4c69a, false, true, dark_fg, light_fg), (dark_fg, false));
+        assert_eq!(animated_tile_fg(0xb86b00, false, true, dark_fg, light_fg), (light_fg, true));
+        // Every step along card_bg -> night_amber keeps >= 3.5:1 contrast
+        for step in 0..=10 {
+            let t = step as f32 / 10.0;
+            let bg = blend_rgb(0xf4f4f4, 0xb86b00, t);
+            let (fg, _) = animated_tile_fg(bg, false, true, dark_fg, light_fg);
+            let ratio = renku_kit::wcag_contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 3.5,
+                "step {step} bg=#{bg:06x} fg=#{fg:06x} ratio={ratio:.2}"
+            );
+        }
+        // Dark mode OFF tile: preserves theme panel_text and inactive flag (never misclassified as active)
+        let dark_panel_text = 0xe8e8e8;
+        assert_eq!(
+            animated_tile_fg(0x353535, true, false, dark_panel_text, light_fg),
+            (dark_panel_text, false)
+        );
+        assert_eq!(
+            animated_tile_fg(0x336698, true, true, dark_panel_text, light_fg),
+            (light_fg, true)
+        );
     }
 }

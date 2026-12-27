@@ -70,29 +70,31 @@ fn pane_and_surface_transitions_apply_expected_directional_offsets() {
         }
     };
 
-    // Initial Control Center popover drops slightly from above (negative top at progress 0)
+    // Initial Control Center popover drops slightly from above and stays legible on Frame 0
     let mut init_el = pane_transition(PaneNavDirection::Initial).apply(div(), 0.0, true);
     assert!(px_val(init_el.style().inset.top) < 0.0);
-    assert_eq!(init_el.style().opacity, Some(0.0));
+    assert!((0.44..=0.46).contains(&init_el.style().opacity.unwrap()));
     assert!(pane_motion(PaneNavDirection::Initial).warmup_frame_count() >= 1);
 
-    // Forward push into sub-pane enters from trailing edge (positive left at progress 0)
+    // Forward push into sub-pane enters from trailing edge without dropping to blank 0% opacity
     let mut fwd_el = pane_transition(PaneNavDirection::Forward).apply(div(), 0.0, true);
     assert!(px_val(fwd_el.style().inset.left) > 0.0);
-    assert_eq!(fwd_el.style().opacity, Some(0.0));
+    assert!((0.54..=0.56).contains(&fwd_el.style().opacity.unwrap()));
 
-    // Back pop to Main enters from leading edge (negative left at progress 0)
+    // Back pop to Main enters from leading edge without dropping to blank 0% opacity
     let mut back_el = pane_transition(PaneNavDirection::Back).apply(div(), 0.0, true);
     assert!(px_val(back_el.style().inset.left) < 0.0);
-    assert_eq!(back_el.style().opacity, Some(0.0));
+    assert!((0.54..=0.56).contains(&back_el.style().opacity.unwrap()));
 
-    // Notification Center drawer enters from trailing edge (positive left at progress 0)
+    // Notification Center drawer enters from trailing edge with non-zero starting opacity
     let mut drawer_el = drawer_appear_transition().apply(div(), 0.0, true);
     assert!(px_val(drawer_el.style().inset.left) > 0.0);
-    assert_eq!(drawer_el.style().opacity, Some(0.0));
+    assert!((0.44..=0.46).contains(&drawer_el.style().opacity.unwrap()));
     assert!(drawer_appear_motion().warmup_frame_count() >= 1);
 
-    // Section reveal & popover appear helpers settle cleanly to identity at progress 1.0
+    // Section reveal starts legible at 0.45 and settles cleanly to identity at progress 1.0
+    let mut sec_start = section_reveal_transition().apply(div(), 0.0, true);
+    assert!((0.44..=0.46).contains(&sec_start.style().opacity.unwrap()));
     let mut sec_done = section_reveal_transition().apply(div(), 1.0, true);
     assert_eq!(sec_done.style().opacity, Some(1.0));
     assert!(sec_done.style().inset.top.is_none());

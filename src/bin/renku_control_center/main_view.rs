@@ -9,7 +9,7 @@ use gpui::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, img, px,
     rgb,
 };
-use renku_kit::animation::RenkuAnimateExt;
+use renku_kit::animation::{AnimColor, RenkuAnimateExt};
 use renku_kit::{
     B_DARKEN_2_TINT, ControlState, SliderState, renku_smooth_slider, tint_color,
 };
@@ -26,8 +26,8 @@ use renku_shell::shell_anim::{
     meter_fill_motion, pane_motion, pane_transition, toggle_bg_motion,
 };
 use renku_shell::status::{
-    NetworkKind, blend_rgb, contrast_on, current_unix_secs, ensure_white_text_accent,
-    format_media_time, media_progress_fraction,
+    NetworkKind, animated_tile_fg, blend_rgb, contrast_on, current_unix_secs,
+    ensure_white_text_accent, format_media_time, media_progress_fraction,
 };
 use std::collections::HashMap;
 
@@ -134,27 +134,10 @@ impl Render for ControlCenterView {
         let chevron_sz = (12.0 * font_scale).round() as u32;
         let chevron_btn_sz = (20.0 * font_scale).round();
 
-        let wifi_circle_bg = if self.status.wifi_connected {
-            accent
-        } else {
-            circle_off
-        };
-        let wifi_icon_fg = if self.status.wifi_connected {
-            on_accent
-        } else {
-            panel_text
-        };
-
-        let bt_circle_bg = if self.status.bluetooth_running {
-            accent
-        } else {
-            circle_off
-        };
-        let bt_icon_fg = if self.status.bluetooth_running {
-            on_accent
-        } else {
-            panel_text
-        };
+        let wifi_connected = self.status.wifi_connected;
+        let bt_running = self.status.bluetooth_running;
+        let wifi_circle_bg = if wifi_connected { accent } else { circle_off };
+        let bt_circle_bg = if bt_running { accent } else { circle_off };
 
         let net_title = self.status.network_title(&self.catalog);
         let net_signal_pct = self.status.wifi_signal_percent();
@@ -226,17 +209,22 @@ impl Render for ControlCenterView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(
-                        img(icon_image(
-                            net_icon,
-                            icon_lg,
-                            wifi_icon_fg,
-                            wifi_circle_bg,
-                        ))
-                        .w(px(icon_lg as f32))
-                        .h(px(icon_lg as f32)),
-                    )
-                    .animate_bg("cc-wifi-circle-bg", wifi_circle_bg, toggle_bg_motion()),
+                    .animated("cc-wifi-circle-bg", toggle_bg_motion())
+                    .value(AnimColor::rgb(wifi_circle_bg), move |el, cur_bg| {
+                        let (fg, use_active) = animated_tile_fg(
+                            cur_bg.to_hex_rgb(),
+                            is_dark,
+                            wifi_connected,
+                            panel_text,
+                            on_accent,
+                        );
+                        let icon_bg = if use_active { accent } else { circle_off };
+                        el.bg(cur_bg.to_hsla()).child(
+                            img(icon_image(net_icon, icon_lg, fg, icon_bg))
+                                .w(px(icon_lg as f32))
+                                .h(px(icon_lg as f32)),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -327,17 +315,27 @@ impl Render for ControlCenterView {
                                     this.toggle_bluetooth(cx);
                                 }),
                             )
-                            .child(
-                                img(icon_image(
-                                    ShellIcon::Bluetooth,
-                                    icon_lg,
-                                    bt_icon_fg,
-                                    bt_circle_bg,
-                                ))
-                                .w(px(icon_lg as f32))
-                                .h(px(icon_lg as f32)),
-                            )
-                            .animate_bg("cc-bt-circle-bg", bt_circle_bg, toggle_bg_motion()),
+                            .animated("cc-bt-circle-bg", toggle_bg_motion())
+                            .value(AnimColor::rgb(bt_circle_bg), move |el, cur_bg| {
+                                let (fg, use_active) = animated_tile_fg(
+                                    cur_bg.to_hex_rgb(),
+                                    is_dark,
+                                    bt_running,
+                                    panel_text,
+                                    on_accent,
+                                );
+                                let icon_bg = if use_active { accent } else { circle_off };
+                                el.bg(cur_bg.to_hsla()).child(
+                                    img(icon_image(
+                                        ShellIcon::Bluetooth,
+                                        icon_lg,
+                                        fg,
+                                        icon_bg,
+                                    ))
+                                    .w(px(icon_lg as f32))
+                                    .h(px(icon_lg as f32)),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -409,33 +407,9 @@ impl Render for ControlCenterView {
             None
         };
 
-        let mut dnd_text_col = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(m.sub_font))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(if dnd_on { on_accent } else { panel_text }))
-                    .child(SharedString::from(
-                        self.catalog.tr("Do Not Disturb").to_string(),
-                    )),
-            );
-        if let Some(sub) = dnd_sub {
-            dnd_text_col = dnd_text_col.child(
-                div()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px((m.sub_font - 1.5).max(9.5)))
-                    .text_color(rgb(blend_rgb(on_accent, accent, 0.22)))
-                    .child(SharedString::from(sub)),
-            );
-        }
+        let dnd_title_str = self.catalog.tr("Do Not Disturb").to_string();
+        let dnd_tile_bg = if dnd_on { accent } else { card_bg };
+        let dnd_sub_font = m.sub_font;
 
         let dnd_tile = div()
             .id("cc-dnd-tile")
@@ -485,28 +459,67 @@ impl Render for ControlCenterView {
                         .h(px(icon_sm as f32)),
                     ),
             )
-            .child(dnd_text_col)
-            .child(
-                img(icon_image(
-                    ShellIcon::ChevronRight,
-                    chevron_sz,
-                    if dnd_on { on_accent } else { muted },
-                    if dnd_on { accent } else { card_bg },
-                ))
-                .w(px(chevron_sz as f32))
-                .h(px(chevron_sz as f32)),
-            )
             .animated("cc-dnd-tile-anim", toggle_bg_motion())
-            .bg(if dnd_on { accent } else { card_bg })
-            .border_color(if dnd_on { accent } else { card_border });
+            .border_color(if dnd_on { accent } else { card_border })
+            .value(AnimColor::rgb(dnd_tile_bg), move |el, cur_bg| {
+                let (cur_fg, use_active) = animated_tile_fg(
+                    cur_bg.to_hex_rgb(),
+                    is_dark,
+                    dnd_on,
+                    panel_text,
+                    on_accent,
+                );
+                let chev_fg = if use_active { on_accent } else { muted };
+                let chev_bg = if use_active { accent } else { card_bg };
+                let mut text_col = div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(dnd_sub_font))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(cur_fg))
+                            .child(SharedString::from(dnd_title_str)),
+                    );
+                if let Some(sub) = dnd_sub {
+                    let sub_fg = if use_active {
+                        blend_rgb(on_accent, accent, 0.22)
+                    } else {
+                        muted
+                    };
+                    text_col = text_col.child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px((dnd_sub_font - 1.5).max(9.5)))
+                            .text_color(rgb(sub_fg))
+                            .child(SharedString::from(sub)),
+                    );
+                }
+                el.bg(cur_bg.to_hsla()).child(text_col).child(
+                    img(icon_image(
+                        ShellIcon::ChevronRight,
+                        chevron_sz,
+                        chev_fg,
+                        chev_bg,
+                    ))
+                    .w(px(chevron_sz as f32))
+                    .h(px(chevron_sz as f32)),
+                )
+            });
 
         let dark_on = self.status.dark_mode;
         let dark_tile_bg = if dark_on { accent } else { card_bg };
-        let dark_fg = if dark_on { on_accent } else { panel_text };
+        let dark_label_str = self.catalog.tr("Dark Mode").to_string();
 
         let ns_on = self.status.night_shift_enabled;
         let ns_tile_bg = if ns_on { night_amber } else { card_bg };
-        let ns_fg = if ns_on { 0xffffff } else { panel_text };
+        let ns_label_str = self.catalog.tr("Night Shift").to_string();
 
         let tile_label_sz = (m.sub_font - 1.5).max(10.0);
         let quick_tiles = div()
@@ -537,26 +550,34 @@ impl Render for ControlCenterView {
                             this.toggle_dark_mode(cx);
                         }),
                     )
-                    .child(
-                        img(icon_image(ShellIcon::DarkMode, icon_md, dark_fg, dark_tile_bg))
-                            .w(px(icon_md as f32))
-                            .h(px(icon_md as f32)),
-                    )
-                    .child(
-                        div()
-                            .max_w_full()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(tile_label_sz))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(dark_fg))
-                            .child(SharedString::from(
-                                self.catalog.tr("Dark Mode").to_string(),
-                            )),
-                    )
                     .animated("cc-dark-tile-anim", toggle_bg_motion())
-                    .bg(dark_tile_bg)
-                    .border_color(if dark_on { accent } else { card_border }),
+                    .border_color(if dark_on { accent } else { card_border })
+                    .value(AnimColor::rgb(dark_tile_bg), move |el, cur_bg| {
+                        let (fg, use_active) = animated_tile_fg(
+                            cur_bg.to_hex_rgb(),
+                            is_dark,
+                            dark_on,
+                            panel_text,
+                            on_accent,
+                        );
+                        let icon_bg = if use_active { accent } else { card_bg };
+                        el.bg(cur_bg.to_hsla())
+                            .child(
+                                img(icon_image(ShellIcon::DarkMode, icon_md, fg, icon_bg))
+                                    .w(px(icon_md as f32))
+                                    .h(px(icon_md as f32)),
+                            )
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(tile_label_sz))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(fg))
+                                    .child(SharedString::from(dark_label_str)),
+                            )
+                    }),
             )
             .child(
                 div()
@@ -580,26 +601,34 @@ impl Render for ControlCenterView {
                             this.toggle_night_shift(cx);
                         }),
                     )
-                    .child(
-                        img(icon_image(ShellIcon::Sun, icon_md, ns_fg, ns_tile_bg))
-                            .w(px(icon_md as f32))
-                            .h(px(icon_md as f32)),
-                    )
-                    .child(
-                        div()
-                            .max_w_full()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(tile_label_sz))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(ns_fg))
-                            .child(SharedString::from(
-                                self.catalog.tr("Night Shift").to_string(),
-                            )),
-                    )
                     .animated("cc-night-tile-anim", toggle_bg_motion())
-                    .bg(ns_tile_bg)
-                    .border_color(if ns_on { night_amber } else { card_border }),
+                    .border_color(if ns_on { night_amber } else { card_border })
+                    .value(AnimColor::rgb(ns_tile_bg), move |el, cur_bg| {
+                        let (fg, use_active) = animated_tile_fg(
+                            cur_bg.to_hex_rgb(),
+                            is_dark,
+                            ns_on,
+                            panel_text,
+                            0xffffff,
+                        );
+                        let icon_bg = if use_active { night_amber } else { card_bg };
+                        el.bg(cur_bg.to_hsla())
+                            .child(
+                                img(icon_image(ShellIcon::Sun, icon_md, fg, icon_bg))
+                                    .w(px(icon_md as f32))
+                                    .h(px(icon_md as f32)),
+                            )
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(tile_label_sz))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(fg))
+                                    .child(SharedString::from(ns_label_str)),
+                            )
+                    }),
             );
 
         let top_grid = div()

@@ -780,6 +780,7 @@ run_once() {
             rc=1
             continue
         fi
+        chmod 0644 -- "${tmp}/${hpkg}"
 
         staged_hpkgs+=("${tmp}/${hpkg}")
         staged_ids+=("$cid")
@@ -810,8 +811,10 @@ run_once() {
                 mv -f -- "$state_tmp" "$state_file"
             done
 
-            local summary
-            summary="$(IFS=', '; echo "${staged_labels[*]}")"
+            local summary="" lbl
+            for lbl in "${staged_labels[@]}"; do
+                summary="${summary:+${summary}, }${lbl}"
+            done
             log "Updated: ${summary}"
             restart_updated_services "$deskbar_updated" "$shell_updated" "$mc_updated" "$spotlight_updated" "$quicklook_updated"
             notify_user "Updated: ${summary}"
