@@ -36,6 +36,10 @@ COMPONENT_SPECS=(
     "mission-control|${RENKU_MISSION_CONTROL_REPO:-ltouati/RenkuMissionControl}|renku_mission_control|RenkuMissionControl|mission-control"
     "spotlight|${RENKU_SPOTLIGHT_REPO:-ltouati/RenkuSpotLight}|renku_spotlight|RenkuSpotLight|spotlight"
     "quicklook|${RENKU_QUICKLOOK_REPO:-ltouati/RenkuQuickLook}|renku_quicklook|RenkuQuickLook|quicklook"
+    "preview|${RENKU_PREVIEW_REPO:-ltouati/RenkuPreview}|renku_preview|RenkuPreview|preview"
+    "cast|${RENKU_CAST_REPO:-ltouati/RenkuCast}|renku_cast|RenkuCast|cast"
+    "capture|${RENKU_CAPTURE_REPO:-ltouati/RenkuCapture}|renku_capture|RenkuCapture|capture"
+    "console|${RENKU_CONSOLE_REPO:-ltouati/RenkuConsole}|renku_console|RenkuConsole|console"
 )
 
 CHECK_ONLY=0
@@ -65,7 +69,8 @@ Options:
   --installed-only            Only update components already installed (default in --daemon mode)
   --install-missing           Also install missing components in --daemon mode
   --only <csv>                Limit to comma-separated components:
-                              deskbar,shell,mission-control,spotlight,quicklook
+                              deskbar,shell,mission-control,spotlight,quicklook,
+                              preview,cast,capture,console
   --with-rsl, --all           Also invoke rsl-auto-update (Virtualization Kit, RSL, Venus)
   --no-restart                Do not restart RenkuDeskbar or re-register RenkuShellTray
   --daemon [seconds]          Run continuously every N seconds (default: 1800, min: 60)

@@ -284,6 +284,10 @@ seed_all_releases() {
   seed_release "$sb" "ltouati/RenkuMissionControl" "v0.1.6" "renku_mission_control" "mc-0.1.6"
   seed_release "$sb" "ltouati/RenkuSpotLight" "v0.1.0" "renku_spotlight" "spot-0.1.0"
   seed_release "$sb" "ltouati/RenkuQuickLook" "v0.1.0" "renku_quicklook" "ql-0.1.0"
+  seed_release "$sb" "ltouati/RenkuPreview" "v0.1.0" "renku_preview" "preview-0.1.0"
+  seed_release "$sb" "ltouati/RenkuCast" "v0.1.0" "renku_cast" "cast-0.1.0"
+  seed_release "$sb" "ltouati/RenkuCapture" "v0.1.0" "renku_capture" "capture-0.1.0"
+  seed_release "$sb" "ltouati/RenkuConsole" "v0.1.0" "renku_console" "console-0.1.0"
 }
 
 run_updater() {
@@ -382,6 +386,10 @@ touch "$SB/pkgs/renku_shell-0.1.10-1-x86_64.hpkg"
 touch "$SB/pkgs/renku_mission_control-0.1.6-1-x86_64.hpkg"
 touch "$SB/pkgs/renku_spotlight-0.1.99-1-x86_64.hpkg"
 touch "$SB/pkgs/renku_quicklook-0.1.0-1-x86_64.hpkg"
+touch "$SB/pkgs/renku_preview-0.1.0-1-x86_64.hpkg"
+touch "$SB/pkgs/renku_cast-0.1.0-1-x86_64.hpkg"
+touch "$SB/pkgs/renku_capture-0.1.0-1-x86_64.hpkg"
+touch "$SB/pkgs/renku_console-0.1.0-1-x86_64.hpkg"
 OUT="$(run_updater "$SB")"
 assert_contains "$OUT" "ahead" "reports newer local renku_spotlight as ahead"
 if [[ ! -f "$SB/logs/pkgman.log" ]]; then

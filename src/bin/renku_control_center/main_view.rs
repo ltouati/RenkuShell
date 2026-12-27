@@ -1343,6 +1343,28 @@ impl Render for ControlCenterView {
                     .gap(px(6.0))
                     .child(
                         div()
+                            .id("cc-open-cast")
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(btn_bg))
+                            .hover(|s| s.bg(rgb(btn_hover)))
+                            .border_1()
+                            .border_color(rgb(card_border))
+                            .text_size(px(m.sub_font))
+                            .text_color(rgb(panel_text))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.open_app("/boot/system/apps/RenkuCast", cx);
+                                }),
+                            )
+                            .child(SharedString::from("Cast")),
+                    )
+                    .child(
+                        div()
                             .id("cc-open-customize")
                             .cursor_pointer()
                             .px(px(8.0))
