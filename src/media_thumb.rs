@@ -8,14 +8,16 @@
 
 use crate::bridge;
 use gpui::RenderImage;
-use image::{Frame, RgbaImage};
+use image::{Frame, ImageReader, Limits, RgbaImage};
 use smallvec::smallvec;
-use std::fs::File;
-use std::io::Read;
+use std::fs::{File, OpenOptions};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MAX_ARTWORK_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_DECODE_DIM: u32 = 4096;
+const MAX_DECODE_ALLOC: u64 = 32 * 1024 * 1024;
 const FOLDER_ART_NAMES: &[&str] = &[
     "cover.jpg",
     "cover.jpeg",
@@ -155,11 +157,38 @@ pub fn bgra_to_render_image(bgra: Vec<u8>, width: u32, height: u32) -> Option<Ar
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
 }
 
+fn open_regular_file_nofollow(path: &Path) -> Option<File> {
+    let sym_meta = std::fs::symlink_metadata(path).ok()?;
+    if !sym_meta.file_type().is_file() {
+        return None;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = opts.open(path).ok()?;
+    if !f.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    Some(f)
+}
+
 fn decode_encoded_image_thumb(bytes: &[u8], target_dim: u32) -> Option<Arc<RenderImage>> {
-    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIM);
+    limits.max_image_height = Some(MAX_DECODE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    let dyn_img = reader.decode().ok()?;
     let rgba = dyn_img.to_rgba8();
     let (w, h) = rgba.dimensions();
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || w > MAX_DECODE_DIM || h > MAX_DECODE_DIM {
         return None;
     }
     // Convert RGBA -> BGRA before square crop/downscale.
@@ -383,7 +412,7 @@ fn parse_apic_payload(payload: &[u8]) -> Option<&[u8]> {
 
 fn load_embedded_audio_preview(media_path: &Path, target_dim: u32) -> MediaPreview {
     let mut preview = MediaPreview::default();
-    let Ok(mut f) = File::open(media_path) else {
+    let Some(mut f) = open_regular_file_nofollow(media_path) else {
         return preview;
     };
     let mut hdr = [0u8; 10];
@@ -413,15 +442,17 @@ fn load_folder_artwork(media_path: &Path, target_dim: u32) -> Option<Arc<RenderI
     let parent = media_path.parent()?;
     for name in FOLDER_ART_NAMES {
         let cand = parent.join(name);
-        if !cand.is_file() {
+        let Some(mut f) = open_regular_file_nofollow(&cand) else {
             continue;
-        }
-        let mut f = File::open(&cand).ok()?;
+        };
         let mut bytes = Vec::new();
-        f.by_ref()
+        if f.by_ref()
             .take(MAX_ARTWORK_BYTES)
             .read_to_end(&mut bytes)
-            .ok()?;
+            .is_err()
+        {
+            continue;
+        }
         if let Some(img) = decode_encoded_image_thumb(&bytes, target_dim) {
             return Some(img);
         }
@@ -437,6 +468,12 @@ pub fn load_media_preview(uri: &str, position_us: i64, target_dim: u32) -> Media
     let Some(path) = parse_file_uri(uri) else {
         return preview;
     };
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return preview;
+    };
+    if !meta.file_type().is_file() {
+        return preview;
+    }
     let Some(path_str) = path.to_str() else {
         return preview;
     };
@@ -607,5 +644,63 @@ mod tests {
         assert_eq!(meta.author.as_deref(), Some("Kai Engel"));
         assert_eq!(meta.album.as_deref(), Some("Cold"));
         assert_eq!(meta.apic, None);
+    }
+
+    #[test]
+    fn rejects_symlink_audio_and_huge_dimension_png_bomb() {
+        // Real valid-CRC PNG exceeding MAX_DECODE_DIM (4097x1) must be rejected by image::Limits.
+        let mut oversized_png = Vec::new();
+        let wide_img = RgbaImage::new(MAX_DECODE_DIM + 1, 1);
+        wide_img
+            .write_to(&mut Cursor::new(&mut oversized_png), image::ImageFormat::Png)
+            .unwrap();
+        assert!(decode_encoded_image_thumb(&oversized_png, 64).is_none());
+
+        // Valid small PNG still decodes cleanly
+        let mut ok_png = Vec::new();
+        let small_img = RgbaImage::new(16, 16);
+        small_img
+            .write_to(&mut Cursor::new(&mut ok_png), image::ImageFormat::Png)
+            .unwrap();
+        assert!(decode_encoded_image_thumb(&ok_png, 64).is_some());
+
+        // Symlink to a real ID3v2 audio file must be rejected by O_NOFOLLOW + symlink_metadata
+        let dir = std::env::temp_dir().join(format!(
+            "renku-shell-media-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut body = Vec::new();
+        let tit2 = b"\x00Secret Track\0";
+        body.extend_from_slice(b"TIT2");
+        body.extend_from_slice(&(tit2.len() as u32).to_be_bytes());
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(tit2);
+        let mut real_mp3 = Vec::new();
+        real_mp3.extend_from_slice(b"ID3\x03\x00\x00");
+        real_mp3.extend_from_slice(&make_synchsafe(body.len() as u32));
+        real_mp3.extend_from_slice(&body);
+        let target_path = dir.join("real.mp3");
+        std::fs::write(&target_path, &real_mp3).unwrap();
+
+        // Direct regular file reads metadata cleanly
+        assert_eq!(
+            load_embedded_audio_preview(&target_path, 64).title.as_deref(),
+            Some("Secret Track")
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("fake.mp3");
+            std::os::unix::fs::symlink(&target_path, &link).unwrap();
+            let prev = load_embedded_audio_preview(&link, 64);
+            assert!(prev.thumbnail.is_none());
+            assert!(prev.title.is_none());
+            // /dev/zero directly (non-regular char device) must be rejected immediately
+            let dev_prev = load_embedded_audio_preview(Path::new("/dev/zero"), 64);
+            assert!(dev_prev.thumbnail.is_none());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

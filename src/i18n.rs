@@ -38,11 +38,7 @@ impl Catalog {
     }
 
     pub fn for_locale(locale: &str) -> Self {
-        let lang = locale
-            .split(['_', '.', '@', '-'])
-            .next()
-            .unwrap_or("en")
-            .to_ascii_lowercase();
+        let lang = renku_kit::safe_locale_code(locale);
 
         let builtin = match lang.as_str() {
             "fr" => FR_CATKEYS,
@@ -54,15 +50,15 @@ impl Catalog {
         let mut cat = Self::parse_catkeys(builtin);
         cat.lang = lang.clone();
 
-        for disk_path in [
-            format!(
-                "/boot/system/data/locale/catalogs/application/x-vnd.RenkuOS-Shell/{lang}.catkeys"
-            ),
-            format!(
-                "/boot/home/config/data/locale/catalogs/application/x-vnd.RenkuOS-Shell/{lang}.catkeys"
-            ),
-        ] {
-            if let Ok(text) = std::fs::read_to_string(Path::new(&disk_path)) {
+        let user_cat = renku_kit::user_home_dir("/boot/home")
+            .join("config/data/locale/catalogs/application/x-vnd.RenkuOS-Shell")
+            .join(format!("{lang}.catkeys"));
+        let sys_cat = std::path::PathBuf::from(format!(
+            "/boot/system/data/locale/catalogs/application/x-vnd.RenkuOS-Shell/{lang}.catkeys"
+        ));
+        for disk_path in [sys_cat, user_cat] {
+            if let Ok(text) = renku_kit::read_bounded_file_nofollow(Path::new(&disk_path), 64 * 1024)
+            {
                 let overlay = Self::parse_catkeys(&text);
                 cat.entries.extend(overlay.entries);
             }
@@ -153,5 +149,13 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sanitizes_malicious_locale_strings_against_path_traversal() {
+        let cat = Catalog::for_locale("../../etc/passwd");
+        assert_eq!(cat.lang(), "en");
+        let cat2 = Catalog::for_locale("fr/../../../tmp/evil");
+        assert_eq!(cat2.lang(), "en");
     }
 }

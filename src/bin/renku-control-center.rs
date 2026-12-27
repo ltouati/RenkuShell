@@ -16,7 +16,9 @@ use renku_kit::{
     B_DARKEN_2_TINT, ControlState, HaikuTheme, SliderState, TextInputState, renku_smooth_slider,
     tint_color,
 };
-use renku_shell::anchor::{SurfaceRect, compute_popover_rect, shell_popover_window_flags};
+use renku_shell::anchor::{
+    SurfaceRect, compute_popover_rect, popover_max_height, shell_popover_window_flags,
+};
 use renku_shell::bridge;
 use renku_shell::devices::{
     AudioOutputDevice, BluetoothDeviceInfo, BtConnState, WifiNetwork, bt_device_class_label,
@@ -164,6 +166,7 @@ struct ControlCenterView {
     media_synced_at: Instant,
     eq_animating: bool,
     eq_started_at: Instant,
+    pane_sync_gen: u64,
     focus_handle: FocusHandle,
     opened_at: Instant,
     dismiss_on_blur: bool,
@@ -284,6 +287,7 @@ impl ControlCenterView {
             media_synced_at: Instant::now(),
             eq_animating: false,
             eq_started_at: Instant::now(),
+            pane_sync_gen: 0,
             focus_handle,
             opened_at: Instant::now(),
             dismiss_on_blur,
@@ -518,32 +522,58 @@ impl ControlCenterView {
 
     fn open_display_pane(&mut self, cx: &mut Context<Self>) {
         self.active_pane = ActivePane::Display;
-        let refreshed = bridge::query_status();
-        self.status.night_shift_enabled = refreshed.night_shift_enabled;
-        self.status.night_shift_kelvin = refreshed.night_shift_kelvin.clamp(2000, 6500);
-        self.status.appearance_mode = refreshed.appearance_mode;
-        self.status.display_width = refreshed.display_width;
-        self.status.display_height = refreshed.display_height;
-        self.status.display_refresh_hz = refreshed.display_refresh_hz;
-        self.kelvin_slider
-            .set_value(kelvin_to_slider(self.status.night_shift_kelvin));
+        self.pane_sync_gen = self.pane_sync_gen.wrapping_add(1);
+        let gen_token = self.pane_sync_gen;
         cx.notify();
+        let bg = cx.background_executor().spawn(async move { bridge::query_status() });
+        cx.spawn(async move |weak, cx| {
+            let refreshed = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.pane_sync_gen != gen_token {
+                    return;
+                }
+                this.status.night_shift_enabled = refreshed.night_shift_enabled;
+                this.status.night_shift_kelvin = refreshed.night_shift_kelvin.clamp(2000, 6500);
+                this.status.appearance_mode = refreshed.appearance_mode;
+                this.status.display_width = refreshed.display_width;
+                this.status.display_height = refreshed.display_height;
+                this.status.display_refresh_hz = refreshed.display_refresh_hz;
+                if !this.kelvin_slider.is_dragging() {
+                    this.kelvin_slider
+                        .set_value(kelvin_to_slider(this.status.night_shift_kelvin));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_battery_pane(&mut self, cx: &mut Context<Self>) {
         self.active_pane = ActivePane::Battery;
-        let refreshed = bridge::query_status();
-        self.status.battery_present = refreshed.battery_present;
-        self.status.battery_percent = refreshed.battery_percent;
-        self.status.battery_charging = refreshed.battery_charging;
-        self.status.battery_capacity = refreshed.battery_capacity;
-        self.status.battery_full_charge = refreshed.battery_full_charge;
-        self.status.battery_design_capacity = refreshed.battery_design_capacity;
-        self.status.battery_rate = refreshed.battery_rate;
-        self.status.battery_voltage_mv = refreshed.battery_voltage_mv;
-        self.status.battery_power_unit = refreshed.battery_power_unit;
-        self.status.keep_awake = refreshed.keep_awake;
+        self.pane_sync_gen = self.pane_sync_gen.wrapping_add(1);
+        let gen_token = self.pane_sync_gen;
         cx.notify();
+        let bg = cx.background_executor().spawn(async move { bridge::query_status() });
+        cx.spawn(async move |weak, cx| {
+            let refreshed = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.pane_sync_gen != gen_token {
+                    return;
+                }
+                this.status.battery_present = refreshed.battery_present;
+                this.status.battery_percent = refreshed.battery_percent;
+                this.status.battery_charging = refreshed.battery_charging;
+                this.status.battery_capacity = refreshed.battery_capacity;
+                this.status.battery_full_charge = refreshed.battery_full_charge;
+                this.status.battery_design_capacity = refreshed.battery_design_capacity;
+                this.status.battery_rate = refreshed.battery_rate;
+                this.status.battery_voltage_mv = refreshed.battery_voltage_mv;
+                this.status.battery_power_unit = refreshed.battery_power_unit;
+                this.status.keep_awake = refreshed.keep_awake;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn apply_appearance_mode(&mut self, mode: u8, cx: &mut Context<Self>) {
@@ -630,17 +660,29 @@ impl ControlCenterView {
         self.wifi_password_ssid = None;
         self.wifi_password_input.clear();
         self.wifi_auth_error = None;
-        let refreshed = bridge::query_status();
-        self.status.network_kind = refreshed.network_kind;
-        self.status.wifi_connected = refreshed.wifi_connected;
-        self.status.wifi_label = refreshed.wifi_label;
-        self.status.wifi_ssid = refreshed.wifi_ssid;
-        self.status.wifi_signal = refreshed.wifi_signal;
-        self.status.wifi_mac = refreshed.wifi_mac;
-        self.status.ipv4 = refreshed.ipv4;
-        self.status.bluetooth_running = refreshed.bluetooth_running;
-        self.status.audio_device = refreshed.audio_device;
+        self.pane_sync_gen = self.pane_sync_gen.wrapping_add(1);
+        let gen_token = self.pane_sync_gen;
         cx.notify();
+        let bg = cx.background_executor().spawn(async move { bridge::query_status() });
+        cx.spawn(async move |weak, cx| {
+            let refreshed = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.pane_sync_gen != gen_token {
+                    return;
+                }
+                this.status.network_kind = refreshed.network_kind;
+                this.status.wifi_connected = refreshed.wifi_connected;
+                this.status.wifi_label = refreshed.wifi_label;
+                this.status.wifi_ssid = refreshed.wifi_ssid;
+                this.status.wifi_signal = refreshed.wifi_signal;
+                this.status.wifi_mac = refreshed.wifi_mac;
+                this.status.ipv4 = refreshed.ipv4;
+                this.status.bluetooth_running = refreshed.bluetooth_running;
+                this.status.audio_device = refreshed.audio_device;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn load_wifi_networks(&mut self, do_scan: bool, cx: &mut Context<Self>) {
@@ -1076,35 +1118,47 @@ impl ControlCenterView {
     }
 
     fn trigger_media(&mut self, action: bridge::MediaAction, cx: &mut Context<Self>) {
-        let ok = bridge::media_control(action);
-        if ok {
-            let refreshed = bridge::query_status();
-            self.sync_media_fields(&refreshed);
-            if action != bridge::MediaAction::TogglePlayPause {
-                self.media_thumb_uri.clear();
+        let bg = cx.background_executor().spawn(async move {
+            let ok = bridge::media_control(action);
+            if !ok {
+                return None;
             }
-            self.refresh_media_thumbnail(cx);
-            self.ensure_equalizer_animation(cx);
-
-            if action != bridge::MediaAction::TogglePlayPause {
-                // MediaPlayer switches tracks asynchronously on its playback
-                // thread; follow up once so title & artwork reflect the new track.
-                cx.spawn(async move |weak, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(140))
-                        .await;
-                    let later = bridge::query_status();
-                    let _ = weak.update(cx, |this, cx| {
-                        this.sync_media_fields(&later);
-                        this.refresh_media_thumbnail(cx);
-                        this.ensure_equalizer_animation(cx);
-                        cx.notify();
-                    });
+            Some(bridge::query_status())
+        });
+        cx.spawn(async move |weak, cx| {
+            let Some(refreshed) = bg.await else {
+                return;
+            };
+            let alive = weak
+                .update(cx, |this, cx| {
+                    this.sync_media_fields(&refreshed);
+                    if action != bridge::MediaAction::TogglePlayPause {
+                        this.media_thumb_uri.clear();
+                    }
+                    this.refresh_media_thumbnail(cx);
+                    this.ensure_equalizer_animation(cx);
+                    cx.notify();
                 })
-                .detach();
+                .is_ok();
+            if alive && action != bridge::MediaAction::TogglePlayPause {
+                // MediaPlayer switches tracks asynchronously on its playback
+                // thread; follow up once off-thread so title & artwork reflect the new track.
+                cx.background_executor()
+                    .timer(Duration::from_millis(140))
+                    .await;
+                let later = cx
+                    .background_executor()
+                    .spawn(async move { bridge::query_status() })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.sync_media_fields(&later);
+                    this.refresh_media_thumbnail(cx);
+                    this.ensure_equalizer_animation(cx);
+                    cx.notify();
+                });
             }
-        }
-        cx.notify();
+        })
+        .detach();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -5096,330 +5150,337 @@ impl Render for ControlCenterView {
 
         let inner_bevel = if is_dark { 0x3b3b3b } else { 0xffffff };
 
-        // Optional SDK Custom Widgets section (renders only when widgets are installed)
-        let mut custom_widget_rows: Vec<gpui::AnyElement> = Vec::new();
-        if !self.custom_widgets.is_empty() {
-            let mut compact_buf: Vec<(usize, &ControlWidget)> = Vec::new();
-            let flush_compact = |buf: &mut Vec<(usize, &ControlWidget)>,
-                                 rows: &mut Vec<gpui::AnyElement>,
-                                 cx: &mut Context<Self>| {
-                if buf.is_empty() {
-                    return;
-                }
-                let mut row = div().w_full().flex().flex_row().gap(px(gap_sm));
-                for (w_idx, w) in buf.drain(..) {
-                    let wid = w.id.clone();
-                    let action_verb: &'static str = match w.kind {
-                        ControlWidgetKind::Toggle => "toggle",
-                        _ => "trigger",
-                    };
-                    let w_accent = ensure_white_text_accent(w.accent_rgb.unwrap_or(accent));
-                    let w_on = w.active;
-                    let w_bg = if w_on { w_accent } else { card_bg };
-                    let w_border = if w_on { w_accent } else { card_border };
-                    let w_title_col = if w_on { 0xffffff } else { panel_text };
-                    let w_sub_col = if w_on {
-                        blend_rgb(0xffffff, w_accent, 0.22)
-                    } else {
-                        muted
-                    };
-                    let w_circle_bg = if w_on {
-                        blend_rgb(0xffffff, w_accent, 0.78)
-                    } else {
-                        circle_off
-                    };
-                    let w_icon_fg = if w_on { 0xffffff } else { panel_text };
-
-                    let mut text_col = div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(px(m.sub_font))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(rgb(w_title_col))
-                                .child(SharedString::from(w.title.clone())),
-                        );
-                    if !w.subtitle.is_empty() {
-                        text_col = text_col.child(
-                            div()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(px((m.sub_font - 1.0).max(10.0)))
-                                .text_color(rgb(w_sub_col))
-                                .child(SharedString::from(w.subtitle.clone())),
-                        );
-                    }
-
-                    row = row.child(
-                        div()
-                            .id(("cc-sdk-tile", w_idx))
-                            .cursor_pointer()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .p(px(gap_sm))
-                            .rounded(px(4.0))
-                            .bg(rgb(w_bg))
-                            .border_1()
-                            .border_color(rgb(w_border))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(gap_sm))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, _win, cx| {
-                                    cx.stop_propagation();
-                                    this.trigger_custom_widget(wid.clone(), action_verb, None, cx);
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .w(px(circle_sm))
-                                    .h(px(circle_sm))
-                                    .rounded(px(circle_sm * 0.5))
-                                    .flex_shrink_0()
-                                    .bg(rgb(w_circle_bg))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        img(icon_image(w.icon, icon_sm, w_icon_fg, w_circle_bg))
-                                            .w(px(icon_sm as f32))
-                                            .h(px(icon_sm as f32)),
-                                    ),
-                            )
-                            .child(text_col),
-                    );
-                }
-                rows.push(row.into_any_element());
-            };
-
-            let widget_list: Vec<ControlWidget> = self
-                .custom_widgets
-                .iter()
-                .filter(|w| self.layout.is_visible(&w.id))
-                .cloned()
-                .collect();
-            for (w_idx, w) in widget_list.iter().enumerate() {
-                if w.kind.is_compact() {
-                    compact_buf.push((w_idx, w));
-                    if compact_buf.len() == 2 {
-                        flush_compact(&mut compact_buf, &mut custom_widget_rows, cx);
-                    }
-                } else {
-                    flush_compact(&mut compact_buf, &mut custom_widget_rows, cx);
-                    let w_accent = ensure_white_text_accent(w.accent_rgb.unwrap_or(accent));
-                    let wid = w.id.clone();
-
-                    if w.kind == ControlWidgetKind::Slider {
-                        let slider_state = self
-                            .widget_sliders
-                            .get(&w.id)
-                            .cloned()
-                            .unwrap_or_else(|| SliderState::new(w.value.unwrap_or(0.5)));
-                        let s_val = slider_state.value;
-                        let val_txt = w
-                            .value_label
-                            .clone()
-                            .unwrap_or_else(|| format!("{}%", (s_val * 100.0).round() as u8));
-                        let wid_down = wid.clone();
-                        let slider_el = renku_smooth_slider(
-                            &self.theme,
-                            &slider_state,
-                            track_width,
-                            w_accent,
-                            ControlState::NORMAL,
-                            cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
-                                cx.stop_propagation();
-                                let slider = this
-                                    .widget_sliders
-                                    .entry(wid_down.clone())
-                                    .or_insert_with(|| SliderState::new(s_val));
-                                let next = slider.begin_drag(
-                                    f32::from(ev.position.x),
-                                    track_left,
-                                    track_width,
-                                    SLIDER_THUMB_DIAMETER,
-                                );
-                                if let Some(slot) = this
-                                    .custom_widgets
-                                    .iter_mut()
-                                    .find(|item| item.id == wid_down)
-                                {
-                                    slot.value = Some(next);
-                                    slot.value_label =
-                                        Some(format!("{}%", (next * 100.0).round() as u8));
-                                }
-                                cx.notify();
-                            }),
-                        );
-                        let card = div()
-                            .w_full()
-                            .p(px(card_pad))
-                            .rounded(px(4.0))
-                            .bg(rgb(card_bg))
-                            .border_1()
-                            .border_color(rgb(card_border))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                img(icon_image(w.icon, icon_md, panel_text, card_bg))
-                                                    .w(px(icon_md as f32))
-                                                    .h(px(icon_md as f32)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(m.sub_font))
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(rgb(panel_text))
-                                                    .child(SharedString::from(w.title.clone())),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(m.sub_font))
-                                            .text_color(rgb(muted))
-                                            .child(SharedString::from(val_txt)),
-                                    ),
-                            )
-                            .child(slider_el);
-                        custom_widget_rows.push(card.into_any_element());
-                    } else {
-                        // Full-width live meter / status widget
-                        let pct = w.value.unwrap_or(0.0).clamp(0.0, 1.0);
-                        let val_txt = w
-                            .value_label
-                            .clone()
-                            .unwrap_or_else(|| format!("{}%", (pct * 100.0).round() as u8));
-                        let track_bg = if is_dark { 0x484848 } else { 0xd8d8d8 };
-                        let fill_w = (track_width * pct).round().max(if pct > 0.01 { 4.0 } else { 0.0 });
-                        let mut meter_card = div()
-                            .id(("cc-sdk-meter", w_idx))
-                            .cursor_pointer()
-                            .w_full()
-                            .p(px(card_pad))
-                            .rounded(px(4.0))
-                            .bg(rgb(card_bg))
-                            .border_1()
-                            .border_color(rgb(card_border))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _ev, _win, cx| {
-                                    cx.stop_propagation();
-                                    this.trigger_custom_widget(wid.clone(), "trigger", None, cx);
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                img(icon_image(w.icon, icon_md, w_accent, card_bg))
-                                                    .w(px(icon_md as f32))
-                                                    .h(px(icon_md as f32)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_size(px(m.sub_font))
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(rgb(panel_text))
-                                                    .child(SharedString::from(w.title.clone())),
-                                            )
-                                            .child(
-                                                div()
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_size(px((m.sub_font - 1.0).max(10.0)))
-                                                    .text_color(rgb(muted))
-                                                    .child(SharedString::from(w.subtitle.clone())),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(m.sub_font))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(w_accent))
-                                            .child(SharedString::from(val_txt)),
-                                    ),
-                            );
-                        if w.value.is_some() {
-                            meter_card = meter_card.child(
-                                div()
-                                    .w_full()
-                                    .h(px(6.0))
-                                    .rounded(px(3.0))
-                                    .bg(rgb(track_bg))
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(px(fill_w))
-                                            .rounded(px(3.0))
-                                            .bg(rgb(w_accent)),
-                                    ),
-                            );
-                        }
-                        custom_widget_rows.push(meter_card.into_any_element());
-                    }
-                }
-            }
-            flush_compact(&mut compact_buf, &mut custom_widget_rows, cx);
-        }
-
+        // Render built-in modules and SDK Custom Widgets together in the user's
+        // unified `self.layout.order`, pairing adjacent compact SDK widgets 2-up.
         let mut builtin_slots: HashMap<&'static str, gpui::AnyElement> = HashMap::new();
         builtin_slots.insert("connectivity", top_grid.into_any_element());
         builtin_slots.insert("display", display_card.into_any_element());
         builtin_slots.insert("sound", sound_card.into_any_element());
         builtin_slots.insert("media", media_card.into_any_element());
 
-        let mut body_col = div().w_full().flex().flex_col().gap(px(gap_md));
-        for mod_id in &self.layout.order {
-            if self.layout.is_visible(mod_id)
-                && let Some(el) = builtin_slots.remove(mod_id.as_str())
-            {
-                body_col = body_col.child(el);
+        let widget_snapshot: Vec<ControlWidget> = self.custom_widgets.clone();
+        let widget_by_id: HashMap<&str, (usize, &ControlWidget)> = widget_snapshot
+            .iter()
+            .enumerate()
+            .map(|(idx, w)| (w.id.as_str(), (idx, w)))
+            .collect();
+
+        let mut ordered_rows: Vec<gpui::AnyElement> = Vec::new();
+        let mut compact_buf: Vec<(usize, &ControlWidget)> = Vec::new();
+        let flush_compact = |buf: &mut Vec<(usize, &ControlWidget)>,
+                             rows: &mut Vec<gpui::AnyElement>,
+                             cx: &mut Context<Self>| {
+            if buf.is_empty() {
+                return;
+            }
+            let mut row = div().w_full().flex().flex_row().gap(px(gap_sm));
+            for (w_idx, w) in buf.drain(..) {
+                let wid = w.id.clone();
+                let action_verb: &'static str = match w.kind {
+                    ControlWidgetKind::Toggle => "toggle",
+                    _ => "trigger",
+                };
+                let w_accent = ensure_white_text_accent(w.accent_rgb.unwrap_or(accent));
+                let w_on = w.active;
+                let w_bg = if w_on { w_accent } else { card_bg };
+                let w_border = if w_on { w_accent } else { card_border };
+                let w_title_col = if w_on { 0xffffff } else { panel_text };
+                let w_sub_col = if w_on {
+                    blend_rgb(0xffffff, w_accent, 0.22)
+                } else {
+                    muted
+                };
+                let w_circle_bg = if w_on {
+                    blend_rgb(0xffffff, w_accent, 0.78)
+                } else {
+                    circle_off
+                };
+                let w_icon_fg = if w_on { 0xffffff } else { panel_text };
+
+                let mut text_col = div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(m.sub_font))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(w_title_col))
+                            .child(SharedString::from(w.title.clone())),
+                    );
+                if !w.subtitle.is_empty() {
+                    text_col = text_col.child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px((m.sub_font - 1.0).max(10.0)))
+                            .text_color(rgb(w_sub_col))
+                            .child(SharedString::from(w.subtitle.clone())),
+                    );
+                }
+
+                row = row.child(
+                    div()
+                        .id(("cc-sdk-tile", w_idx))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .p(px(gap_sm))
+                        .rounded(px(4.0))
+                        .bg(rgb(w_bg))
+                        .border_1()
+                        .border_color(rgb(w_border))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(gap_sm))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.trigger_custom_widget(wid.clone(), action_verb, None, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(circle_sm))
+                                .h(px(circle_sm))
+                                .rounded(px(circle_sm * 0.5))
+                                .flex_shrink_0()
+                                .bg(rgb(w_circle_bg))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    img(icon_image(w.icon, icon_sm, w_icon_fg, w_circle_bg))
+                                        .w(px(icon_sm as f32))
+                                        .h(px(icon_sm as f32)),
+                                ),
+                        )
+                        .child(text_col),
+                );
+            }
+            rows.push(row.into_any_element());
+        };
+
+        let layout_order = self.layout.order.clone();
+        for mod_id in &layout_order {
+            if !self.layout.is_visible(mod_id) {
+                continue;
+            }
+            if let Some(el) = builtin_slots.remove(mod_id.as_str()) {
+                flush_compact(&mut compact_buf, &mut ordered_rows, cx);
+                ordered_rows.push(el);
+                continue;
+            }
+            let Some(&(w_idx, w)) = widget_by_id.get(mod_id.as_str()) else {
+                continue;
+            };
+            if w.kind.is_compact() {
+                compact_buf.push((w_idx, w));
+                if compact_buf.len() == 2 {
+                    flush_compact(&mut compact_buf, &mut ordered_rows, cx);
+                }
+            } else {
+                flush_compact(&mut compact_buf, &mut ordered_rows, cx);
+                let w_accent = ensure_white_text_accent(w.accent_rgb.unwrap_or(accent));
+                let wid = w.id.clone();
+
+                if w.kind == ControlWidgetKind::Slider {
+                    let slider_state = self
+                        .widget_sliders
+                        .get(&w.id)
+                        .cloned()
+                        .unwrap_or_else(|| SliderState::new(w.value.unwrap_or(0.5)));
+                    let s_val = slider_state.value;
+                    let val_txt = w
+                        .value_label
+                        .clone()
+                        .unwrap_or_else(|| format!("{}%", (s_val * 100.0).round() as u8));
+                    let wid_down = wid.clone();
+                    let slider_el = renku_smooth_slider(
+                        &self.theme,
+                        &slider_state,
+                        track_width,
+                        w_accent,
+                        ControlState::NORMAL,
+                        cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
+                            cx.stop_propagation();
+                            let slider = this
+                                .widget_sliders
+                                .entry(wid_down.clone())
+                                .or_insert_with(|| SliderState::new(s_val));
+                            let next = slider.begin_drag(
+                                f32::from(ev.position.x),
+                                track_left,
+                                track_width,
+                                SLIDER_THUMB_DIAMETER,
+                            );
+                            if let Some(slot) = this
+                                .custom_widgets
+                                .iter_mut()
+                                .find(|item| item.id == wid_down)
+                            {
+                                slot.value = Some(next);
+                                slot.value_label =
+                                    Some(format!("{}%", (next * 100.0).round() as u8));
+                            }
+                            cx.notify();
+                        }),
+                    );
+                    let card = div()
+                        .w_full()
+                        .p(px(card_pad))
+                        .rounded(px(4.0))
+                        .bg(rgb(card_bg))
+                        .border_1()
+                        .border_color(rgb(card_border))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            img(icon_image(w.icon, icon_md, panel_text, card_bg))
+                                                .w(px(icon_md as f32))
+                                                .h(px(icon_md as f32)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(m.sub_font))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(panel_text))
+                                                .child(SharedString::from(w.title.clone())),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(m.sub_font))
+                                        .text_color(rgb(muted))
+                                        .child(SharedString::from(val_txt)),
+                                ),
+                        )
+                        .child(slider_el);
+                    ordered_rows.push(card.into_any_element());
+                } else {
+                    // Full-width live meter / status widget
+                    let pct = w.value.unwrap_or(0.0).clamp(0.0, 1.0);
+                    let val_txt = w
+                        .value_label
+                        .clone()
+                        .unwrap_or_else(|| format!("{}%", (pct * 100.0).round() as u8));
+                    let track_bg = if is_dark { 0x484848 } else { 0xd8d8d8 };
+                    let fill_w = (track_width * pct)
+                        .round()
+                        .max(if pct > 0.01 { 4.0 } else { 0.0 });
+                    let mut meter_card = div()
+                        .id(("cc-sdk-meter", w_idx))
+                        .cursor_pointer()
+                        .w_full()
+                        .p(px(card_pad))
+                        .rounded(px(4.0))
+                        .bg(rgb(card_bg))
+                        .border_1()
+                        .border_color(rgb(card_border))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.trigger_custom_widget(wid.clone(), "trigger", None, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            img(icon_image(w.icon, icon_md, w_accent, card_bg))
+                                                .w(px(icon_md as f32))
+                                                .h(px(icon_md as f32)),
+                                        )
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(m.sub_font))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(panel_text))
+                                                .child(SharedString::from(w.title.clone())),
+                                        )
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px((m.sub_font - 1.0).max(10.0)))
+                                                .text_color(rgb(muted))
+                                                .child(SharedString::from(w.subtitle.clone())),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(m.sub_font))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(w_accent))
+                                        .child(SharedString::from(val_txt)),
+                                ),
+                        );
+                    if w.value.is_some() {
+                        meter_card = meter_card.child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(rgb(track_bg))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(px(fill_w))
+                                        .rounded(px(3.0))
+                                        .bg(rgb(w_accent)),
+                                ),
+                        );
+                    }
+                    ordered_rows.push(meter_card.into_any_element());
+                }
             }
         }
-        for w_row in custom_widget_rows {
-            body_col = body_col.child(w_row);
+        flush_compact(&mut compact_buf, &mut ordered_rows, cx);
+
+        let mut body_col = div().w_full().flex().flex_col().gap(px(gap_md));
+        for row_el in ordered_rows {
+            body_col = body_col.child(row_el);
         }
 
         let main_col = div()
@@ -5489,12 +5550,23 @@ fn main() {
     let platform_for_run = platform.clone();
     let app = Application::with_platform(platform);
     app.run(move |cx: &mut App| {
+        cx.on_app_quit(|_| async {
+            bridge::system_watcher_stop();
+        })
+        .detach();
         let theme = HaikuTheme::from_system();
         let catalog = Catalog::from_system_locale();
         let layout = bridge::query_desktop_layout(scale_factor);
-        let deskbar_h = (layout.deskbar_bottom - layout.deskbar_top).max(0.0);
-        let max_h = (layout.screen_height - deskbar_h - 40.0).max(460.0);
-        let (pop_w, pop_h, _) = popover_dimensions(&theme, &initial_widgets, max_h);
+        let max_h = popover_max_height(layout);
+        let widget_ids: Vec<String> = initial_widgets.iter().map(|w| w.id.clone()).collect();
+        let saved_layout =
+            ControlCenterLayout::load_from(&ControlCenterLayout::default_path(), &widget_ids);
+        let visible_widgets: Vec<ControlWidget> = initial_widgets
+            .iter()
+            .filter(|w| saved_layout.is_visible(&w.id))
+            .cloned()
+            .collect();
+        let (pop_w, pop_h, _) = popover_dimensions(&theme, &visible_widgets, max_h);
         let SurfaceRect {
             x,
             y,
@@ -5502,7 +5574,6 @@ fn main() {
             height,
         } = compute_popover_rect(layout, pop_w, pop_h);
 
-        platform_for_run.set_next_window_flags(shell_popover_window_flags());
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(x), px(y)),
@@ -5514,22 +5585,23 @@ fn main() {
         };
 
         let widgets_for_view = initial_widgets.clone();
-        cx.open_window(options, move |window, cx| {
-            cx.new(|cx| {
-                ControlCenterView::new(
-                    theme,
-                    catalog,
-                    ControlCenterConfig {
-                        dismiss_on_blur: !keep_open,
-                        popover_width: width,
-                        initial_pane,
-                        initial_widgets: widgets_for_view,
-                    },
-                    window,
-                    cx,
-                )
+        platform_for_run
+            .open_window_with_flags(shell_popover_window_flags(), options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    ControlCenterView::new(
+                        theme,
+                        catalog,
+                        ControlCenterConfig {
+                            dismiss_on_blur: !keep_open,
+                            popover_width: width,
+                            initial_pane,
+                            initial_widgets: widgets_for_view,
+                        },
+                        window,
+                        cx,
+                    )
+                })
             })
-        })
-        .detach();
+            .detach();
     });
 }

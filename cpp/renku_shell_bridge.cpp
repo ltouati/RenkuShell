@@ -62,9 +62,11 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <image.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -76,7 +78,9 @@ extern char** environ;
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
@@ -429,10 +433,18 @@ find_primary_wireless_device(char* outName, size_t cap)
 static std::mutex gBtLocalMutex;
 static Bluetooth::LocalDevice* gBtLocalDevice = nullptr;
 
-static Bluetooth::LocalDevice*
-acquire_bt_local_device(void)
+static status_t
+send_quit_bounded(const BMessenger& target)
 {
-	std::lock_guard<std::mutex> guard(gBtLocalMutex);
+	BMessage quitMsg(B_QUIT_REQUESTED);
+	return target.SendMessage(&quitMsg, static_cast<BHandler*>(nullptr), kIpcTimeout);
+}
+
+// Must be called with gBtLocalMutex held.
+// Note: Bluetooth::LocalDevice has a private destructor (singleton owned by libbluetooth).
+static Bluetooth::LocalDevice*
+acquire_bt_local_device_locked(void)
+{
 	if (be_roster == nullptr || !be_roster->IsRunning(kBluetoothServerSig)) {
 		gBtLocalDevice = nullptr;
 		return nullptr;
@@ -444,6 +456,79 @@ acquire_bt_local_device(void)
 	return gBtLocalDevice;
 }
 
+static std::atomic<uint64_t> gTmpCounter{0};
+
+static bool
+atomic_write_bytes_private(const char* targetPath, const void* data, size_t len)
+{
+	if (targetPath == nullptr || targetPath[0] == '\0'
+		|| (data == nullptr && len > 0)) {
+		return false;
+	}
+	struct stat dstSt = {};
+	if (lstat(targetPath, &dstSt) == 0 && S_ISLNK(dstSt.st_mode))
+		return false;
+
+	int fd = -1;
+	BString tmpPath;
+	for (int attempt = 0; attempt < 32; ++attempt) {
+		uint64_t seq = gTmpCounter.fetch_add(1, std::memory_order_relaxed);
+		tmpPath.SetToFormat("%s.tmp.%d.%llu", targetPath,
+			static_cast<int>(getpid()),
+			static_cast<unsigned long long>(seq));
+		fd = open(tmpPath.String(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+		if (fd >= 0)
+			break;
+		if (errno != EEXIST)
+			return false;
+	}
+	if (fd < 0)
+		return false;
+
+	const uint8_t* ptr = static_cast<const uint8_t*>(data);
+	size_t left = len;
+	while (left > 0) {
+		ssize_t n = write(fd, ptr, left);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			unlink(tmpPath.String());
+			return false;
+		}
+		ptr += static_cast<size_t>(n);
+		left -= static_cast<size_t>(n);
+	}
+	if (fsync(fd) != 0) {
+		close(fd);
+		unlink(tmpPath.String());
+		return false;
+	}
+	if (close(fd) != 0) {
+		unlink(tmpPath.String());
+		return false;
+	}
+	if (rename(tmpPath.String(), targetPath) != 0) {
+		unlink(tmpPath.String());
+		return false;
+	}
+	return true;
+}
+
+static bool
+atomic_write_bmessage_private(const char* targetPath, const BMessage& msg)
+{
+	ssize_t flatSize = msg.FlattenedSize();
+	if (flatSize <= 0 || flatSize > 4 * 1024 * 1024)
+		return false;
+	std::unique_ptr<char[]> buf(new (std::nothrow) char[static_cast<size_t>(flatSize)]);
+	if (!buf)
+		return false;
+	if (msg.Flatten(buf.get(), flatSize) != B_OK)
+		return false;
+	return atomic_write_bytes_private(targetPath, buf.get(), static_cast<size_t>(flatSize));
+}
+
 struct BtDiscoveredItem {
 	std::string name;
 	std::string addr;
@@ -452,10 +537,9 @@ struct BtDiscoveredItem {
 
 class ShellBtDiscoveryListener : public Bluetooth::DiscoveryListener {
 public:
-	explicit ShellBtDiscoveryListener(sem_id sem)
+	ShellBtDiscoveryListener()
 		:
-		Bluetooth::DiscoveryListener(),
-		fSem(sem)
+		Bluetooth::DiscoveryListener()
 	{
 	}
 
@@ -464,6 +548,16 @@ public:
 		for (Bluetooth::RemoteDevice* rd : fOwned)
 			delete rd;
 		fOwned.clear();
+	}
+
+	void SetSem(sem_id sem)
+	{
+		fSem.store(sem, std::memory_order_release);
+	}
+
+	void DetachSem()
+	{
+		fSem.store(-1, std::memory_order_release);
 	}
 
 	void DeviceDiscovered(Bluetooth::RemoteDevice* btDevice,
@@ -487,21 +581,21 @@ public:
 
 	void InquiryResponse(int /*discType*/) override
 	{
-		std::lock_guard<std::mutex> guard(fMutex);
-		if (fSem >= 0)
-			release_sem(fSem);
+		sem_id sem = fSem.load(std::memory_order_acquire);
+		if (sem >= 0)
+			release_sem(sem);
 	}
 
 	std::vector<BtDiscoveredItem> TakeItemsAndDetachSem()
 	{
+		fSem.store(-1, std::memory_order_release);
 		std::lock_guard<std::mutex> guard(fMutex);
-		fSem = -1;
 		return fItems;
 	}
 
 private:
 	std::mutex fMutex;
-	sem_id fSem;
+	std::atomic<sem_id> fSem{-1};
 	std::vector<BtDiscoveredItem> fItems;
 	std::vector<Bluetooth::RemoteDevice*> fOwned;
 };
@@ -971,8 +1065,15 @@ renku_shell_watcher_start(void)
 			B_LOW_PRIORITY,
 			reinterpret_cast<void*>(static_cast<intptr_t>(gAcStopPipe[0])));
 		if (tid >= 0) {
-			gAcWatchThread = tid;
-			resume_thread(tid);
+			if (resume_thread(tid) == B_OK) {
+				gAcWatchThread = tid;
+			} else {
+				kill_thread(tid);
+				close(gAcStopPipe[0]);
+				close(gAcStopPipe[1]);
+				gAcStopPipe[0] = -1;
+				gAcStopPipe[1] = -1;
+			}
 		} else {
 			close(gAcStopPipe[0]);
 			close(gAcStopPipe[1]);
@@ -1007,7 +1108,8 @@ renku_shell_watcher_stop(void)
 			(void)write(gAcStopPipe[1], &wake, 1);
 		}
 		status_t exitCode = B_OK;
-		wait_for_thread(gAcWatchThread, &exitCode);
+		while (wait_for_thread(gAcWatchThread, &exitCode) == B_INTERRUPTED) {
+		}
 		gAcWatchThread = -1;
 	}
 	if (gAcStopPipe[0] >= 0) {
@@ -1024,7 +1126,7 @@ renku_shell_watcher_stop(void)
 	if (notifServer.IsValid()) {
 		BMessage unsub(kNotifUnsubscribe);
 		unsub.AddMessenger("target", target);
-		notifServer.SendMessage(&unsub);
+		notifServer.SendMessage(&unsub, static_cast<BHandler*>(nullptr), kIpcTimeout);
 	}
 	stop_watching_network(target);
 	BMediaRoster* roster = BMediaRoster::CurrentRoster();
@@ -1034,8 +1136,17 @@ renku_shell_watcher_stop(void)
 		be_roster->StopWatching(target);
 	stop_watching(target);
 
-	if (gWatcherLooper->Lock())
+	thread_id looperTid = gWatcherLooper->Thread();
+	if (gWatcherLooper->Lock()) {
 		gWatcherLooper->Quit();
+	} else {
+		send_quit_bounded(BMessenger(nullptr, gWatcherLooper));
+	}
+	if (looperTid >= 0 && looperTid != find_thread(nullptr)) {
+		status_t exitCode = B_OK;
+		while (wait_for_thread(looperTid, &exitCode) == B_INTERRUPTED) {
+		}
+	}
 	gWatcherLooper = nullptr;
 	gWatcherEvents.store(0, std::memory_order_relaxed);
 	return 0;
@@ -1134,7 +1245,8 @@ renku_shell_send_test_notification(const char* group, const char* title,
 	msg.AddString("_group", g);
 	msg.AddString("_title", t);
 	msg.AddString("_content", c);
-	return (server.SendMessage(&msg) == B_OK) ? 0 : -2;
+	return (server.SendMessage(&msg, static_cast<BHandler*>(nullptr), kIpcTimeout) == B_OK)
+		? 0 : -2;
 }
 
 int32_t
@@ -1158,8 +1270,12 @@ renku_shell_set_night_shift(uint8_t enabled, uint32_t kelvin)
 	if (kelvin > 6500U)
 		kelvin = 6500U;
 	typedef status_t (*SetNightShiftFn)(bool, uint32);
-	static SetNightShiftFn fn = reinterpret_cast<SetNightShiftFn>(
-		dlsym(RTLD_DEFAULT, "_Z18set_ui_night_shiftbj"));
+	static std::once_flag once;
+	static SetNightShiftFn fn = nullptr;
+	std::call_once(once, []() {
+		fn = reinterpret_cast<SetNightShiftFn>(
+			dlsym(RTLD_DEFAULT, "_Z18set_ui_night_shiftbj"));
+	});
 	if (fn == nullptr)
 		return -1;
 	return (fn(enabled != 0, kelvin) == B_OK) ? 0 : -2;
@@ -1169,13 +1285,22 @@ int32_t
 renku_shell_set_appearance_mode(uint8_t mode)
 {
 	typedef status_t (*SetModeFn)(int32);
-	static SetModeFn fn = reinterpret_cast<SetModeFn>(
-		dlsym(RTLD_DEFAULT, "_Z22set_ui_appearance_mode15appearance_mode"));
+	static std::once_flag once;
+	static SetModeFn fn = nullptr;
+	std::call_once(once, []() {
+		fn = reinterpret_cast<SetModeFn>(
+			dlsym(RTLD_DEFAULT, "_Z22set_ui_appearance_mode15appearance_mode"));
+	});
 	if (fn == nullptr)
 		return -1;
 	BApplication* tempApp = nullptr;
-	if (be_app == nullptr)
+	if (be_app == nullptr) {
 		tempApp = new (std::nothrow) BApplication("application/x-vnd.RenkuOS-Shell-CLI");
+		if (tempApp == nullptr || tempApp->InitCheck() != B_OK) {
+			delete tempApp;
+			return -3;
+		}
+	}
 	status_t st = fn(static_cast<int32>(mode));
 	delete tempApp;
 	return (st == B_OK) ? 0 : -2;
@@ -1185,8 +1310,12 @@ int32_t
 renku_shell_set_accent_color(uint32_t rgb)
 {
 	typedef status_t (*SetAccentFn)(rgb_color);
-	static SetAccentFn fn = reinterpret_cast<SetAccentFn>(
-		dlsym(RTLD_DEFAULT, "_Z19set_ui_accent_color9rgb_color"));
+	static std::once_flag once;
+	static SetAccentFn fn = nullptr;
+	std::call_once(once, []() {
+		fn = reinterpret_cast<SetAccentFn>(
+			dlsym(RTLD_DEFAULT, "_Z19set_ui_accent_color9rgb_color"));
+	});
 	if (fn == nullptr)
 		return -1;
 	rgb_color c;
@@ -1228,53 +1357,62 @@ renku_shell_set_keep_awake(uint8_t enabled)
 	BMessage ssMsg;
 	{
 		BFile f(ssPath.Path(), B_READ_ONLY);
-		if (f.InitCheck() == B_OK)
-			ssMsg.Unflatten(&f);
+		status_t initSt = f.InitCheck();
+		if (initSt == B_OK) {
+			off_t sz = 0;
+			if (f.GetSize(&sz) != B_OK)
+				return -2;
+			if (sz > 0 && ssMsg.Unflatten(&f) != B_OK)
+				return -2;
+		} else if (initSt != B_ENTRY_NOT_FOUND) {
+			return -2;
+		}
 	}
 
 	int32 curFlags = 0x0f;
 	ssMsg.FindInt32("timeflags", &curFlags);
 
+	bool writeSidecarAfter = false;
+	bool removeSidecarAfter = false;
+	int32 sidecarFlagsToWrite = curFlags;
+
 	if (enabled != 0) {
-		if (access(sidecar.Path(), F_OK) != 0) {
-			int fd = open(sidecar.Path(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-			if (fd >= 0) {
-				char buf[32];
-				int n = snprintf(buf, sizeof(buf), "%d\n", static_cast<int>(curFlags));
-				if (n > 0)
-					(void)write(fd, buf, static_cast<size_t>(n));
-				close(fd);
-			}
-		}
+		struct stat scSt = {};
+		if (lstat(sidecar.Path(), &scSt) != 0)
+			writeSidecarAfter = true;
 		if (ssMsg.ReplaceInt32("timeflags", 0) != B_OK)
 			ssMsg.AddInt32("timeflags", 0);
 	} else {
 		int32 savedFlags = 0x0f;
-		FILE* sf = fopen(sidecar.Path(), "r");
-		if (sf != nullptr) {
-			int v = 0x0f;
-			if (fscanf(sf, "%d", &v) == 1)
-				savedFlags = static_cast<int32>(v);
-			fclose(sf);
+		int sfd = open(sidecar.Path(), O_RDONLY | O_NOFOLLOW);
+		if (sfd >= 0) {
+			char buf[32] = {};
+			ssize_t n = read(sfd, buf, sizeof(buf) - 1);
+			close(sfd);
+			if (n > 0) {
+				char* endp = nullptr;
+				long v = std::strtol(buf, &endp, 10);
+				if (endp != buf && v >= 0 && v <= 0xffff)
+					savedFlags = static_cast<int32>(v);
+			}
 		}
-		unlink(sidecar.Path());
+		removeSidecarAfter = true;
 		if (ssMsg.ReplaceInt32("timeflags", savedFlags) != B_OK)
 			ssMsg.AddInt32("timeflags", savedFlags);
 	}
 
-	BString tmp(ssPath.Path());
-	tmp << ".renku_tmp";
-	BFile out(tmp.String(), B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
-	if (out.InitCheck() != B_OK)
-		return -2;
-	if (ssMsg.Flatten(&out) != B_OK) {
-		out.Unset();
-		unlink(tmp.String());
+	if (!atomic_write_bmessage_private(ssPath.Path(), ssMsg))
 		return -3;
+
+	if (writeSidecarAfter) {
+		char buf[32];
+		int n = snprintf(buf, sizeof(buf), "%d\n", static_cast<int>(sidecarFlagsToWrite));
+		if (n > 0)
+			(void)atomic_write_bytes_private(sidecar.Path(), buf, static_cast<size_t>(n));
+	} else if (removeSidecarAfter) {
+		unlink(sidecar.Path());
 	}
-	out.Sync();
-	out.Unset();
-	return (rename(tmp.String(), ssPath.Path()) == 0) ? 0 : -4;
+	return 0;
 }
 
 int32_t
@@ -1356,12 +1494,18 @@ renku_shell_query_status(RenkuShellStatusRaw* out)
 		typedef bool (*GetNsEnabledFn)(void);
 		typedef uint32 (*GetNsKelvinFn)(void);
 		typedef int32 (*GetAppModeFn)(void);
-		static GetNsEnabledFn getEn = reinterpret_cast<GetNsEnabledFn>(
-			dlsym(RTLD_DEFAULT, "_Z22ui_night_shift_enabledv"));
-		static GetNsKelvinFn getK = reinterpret_cast<GetNsKelvinFn>(
-			dlsym(RTLD_DEFAULT, "_Z21ui_night_shift_kelvinv"));
-		static GetAppModeFn getMode = reinterpret_cast<GetAppModeFn>(
-			dlsym(RTLD_DEFAULT, "_Z18ui_appearance_modev"));
+		static std::once_flag once;
+		static GetNsEnabledFn getEn = nullptr;
+		static GetNsKelvinFn getK = nullptr;
+		static GetAppModeFn getMode = nullptr;
+		std::call_once(once, []() {
+			getEn = reinterpret_cast<GetNsEnabledFn>(
+				dlsym(RTLD_DEFAULT, "_Z22ui_night_shift_enabledv"));
+			getK = reinterpret_cast<GetNsKelvinFn>(
+				dlsym(RTLD_DEFAULT, "_Z21ui_night_shift_kelvinv"));
+			getMode = reinterpret_cast<GetAppModeFn>(
+				dlsym(RTLD_DEFAULT, "_Z18ui_appearance_modev"));
+		});
 		if (getEn != nullptr)
 			out->night_shift_enabled = getEn() ? 1 : 0;
 		if (getK != nullptr)
@@ -1769,6 +1913,10 @@ renku_shell_decode_media_thumbnail(const char* path, int64_t position_us,
 		return -1;
 	}
 
+	struct stat pathSt = {};
+	if (lstat(path, &pathSt) != 0 || !S_ISREG(pathSt.st_mode))
+		return -2;
+
 	entry_ref ref;
 	if (get_ref_for_path(path, &ref) != B_OK)
 		return -2;
@@ -1851,15 +1999,22 @@ renku_shell_decode_media_thumbnail(const char* path, int64_t position_us,
 		}
 	}
 
-	std::vector<uint8_t> raw(static_cast<size_t>(stride) * static_cast<size_t>(dh), 0);
+	const size_t bufBytes = static_cast<size_t>(stride) * static_cast<size_t>(dh);
+	std::unique_ptr<uint8_t[]> raw(new (std::nothrow) uint8_t[bufBytes]);
+	if (!raw) {
+		file->ReleaseTrack(videoTrack);
+		delete file;
+		return -7;
+	}
+	std::memset(raw.get(), 0, bufBytes);
 	int64 framesRead = 1;
 	media_header mh = {};
-	status_t readSt = videoTrack->ReadFrames(raw.data(), &framesRead, &mh);
+	status_t readSt = videoTrack->ReadFrames(raw.get(), &framesRead, &mh);
 	if ((readSt != B_OK || framesRead <= 0) && didSeek) {
 		int64 zero = 0;
 		if (videoTrack->SeekToFrame(&zero) == B_OK) {
 			framesRead = 1;
-			readSt = videoTrack->ReadFrames(raw.data(), &framesRead, &mh);
+			readSt = videoTrack->ReadFrames(raw.get(), &framesRead, &mh);
 		}
 	}
 	file->ReleaseTrack(videoTrack);
@@ -1883,7 +2038,7 @@ renku_shell_decode_media_thumbnail(const char* path, int64_t position_us,
 
 			uint64_t sb = 0, sg = 0, sr = 0, cnt = 0;
 			for (uint32_t sy = sy0; sy < sy1; ++sy) {
-				const uint8_t* row = raw.data() + static_cast<size_t>(sy) * stride;
+				const uint8_t* row = raw.get() + static_cast<size_t>(sy) * stride;
 				for (uint32_t sx = sx0; sx < sx1; ++sx) {
 					const uint8_t* px = row + static_cast<size_t>(sx) * 4;
 					sb += px[0];
@@ -2038,8 +2193,9 @@ renku_shell_set_bluetooth_enabled(uint8_t enabled)
 	}
 	if (be_roster->IsRunning(kBluetoothServerSig)) {
 		BMessenger bt(kBluetoothServerSig);
-		if (bt.SendMessage(B_QUIT_REQUESTED) != B_OK)
+		if (send_quit_bounded(bt) != B_OK) {
 			return -3;
+		}
 	}
 	return 0;
 }
@@ -2055,7 +2211,8 @@ int32_t
 renku_shell_list_bluetooth_devices(uint8_t do_scan, RenkuBtCallback cb,
 	void* user_data)
 {
-	Bluetooth::LocalDevice* local = acquire_bt_local_device();
+	std::lock_guard<std::mutex> btGuard(gBtLocalMutex);
+	Bluetooth::LocalDevice* local = acquire_bt_local_device_locked();
 	if (local == nullptr)
 		return -1;
 
@@ -2096,19 +2253,33 @@ renku_shell_list_bluetooth_devices(uint8_t do_scan, RenkuBtCallback cb,
 		if (agent != nullptr) {
 			sem_id doneSem = create_sem(0, "renku_bt_scan");
 			if (doneSem >= 0) {
-				auto* listener = new (std::nothrow) ShellBtDiscoveryListener(doneSem);
+				auto* listener = new (std::nothrow) ShellBtDiscoveryListener();
 				if (listener != nullptr) {
+					listener->SetSem(doneSem);
+					thread_id listenerTid = listener->Thread();
 					const uint32 kGiacAccessCode = 0x9E8B33U;
 					if (agent->StartInquiry(kGiacAccessCode, listener, 5) == B_OK) {
-						status_t waitSt = acquire_sem_etc(doneSem, 1,
-							B_RELATIVE_TIMEOUT, 6200000LL);
+						bigtime_t deadline = system_time() + 6200000LL;
+						status_t waitSt = B_INTERRUPTED;
+						while (waitSt == B_INTERRUPTED) {
+							waitSt = acquire_sem_etc(doneSem, 1,
+								B_ABSOLUTE_TIMEOUT, deadline);
+						}
 						if (waitSt != B_OK)
 							agent->CancelInquiry(listener);
 					}
 					std::vector<BtDiscoveredItem> discovered;
+					listener->DetachSem();
 					if (listener->Lock()) {
 						discovered = listener->TakeItemsAndDetachSem();
 						listener->Quit();
+					} else {
+						send_quit_bounded(BMessenger(nullptr, listener));
+					}
+					if (listenerTid >= 0 && listenerTid != find_thread(nullptr)) {
+						status_t dummy = B_OK;
+						while (wait_for_thread(listenerTid, &dummy) == B_INTERRUPTED) {
+						}
 					}
 					for (const BtDiscoveredItem& item : discovered) {
 						cb(item.name.c_str(), item.addr.c_str(),
@@ -2128,7 +2299,8 @@ renku_shell_bluetooth_connect(const char* address, uint8_t connect)
 {
 	if (address == nullptr || address[0] == '\0')
 		return -1;
-	Bluetooth::LocalDevice* local = acquire_bt_local_device();
+	std::lock_guard<std::mutex> btGuard(gBtLocalMutex);
+	Bluetooth::LocalDevice* local = acquire_bt_local_device_locked();
 	if (local == nullptr)
 		return -2;
 
@@ -2160,6 +2332,44 @@ renku_shell_bluetooth_connect(const char* address, uint8_t connect)
 }
 
 int32_t
+renku_shell_is_team_shell(int32_t pid)
+{
+	if (pid <= 10 || pid == static_cast<int32_t>(getpid()))
+		return 0;
+	team_info ti = {};
+	if (get_team_info(static_cast<team_id>(pid), &ti) != B_OK)
+		return 0;
+
+	if (be_roster != nullptr) {
+		app_info ai;
+		if (be_roster->GetRunningAppInfo(static_cast<team_id>(pid), &ai) == B_OK) {
+			if (std::strcmp(ai.signature, "application/x-vnd.RenkuOS-ControlCenter") == 0
+				|| std::strcmp(ai.signature, "application/x-vnd.RenkuOS-NotificationCenter") == 0) {
+				return 1;
+			}
+		}
+	}
+	if (std::strstr(ti.args, "RenkuControlCenter") != nullptr
+		|| std::strstr(ti.args, "RenkuNotificationCenter") != nullptr
+		|| std::strstr(ti.args, "renku-control-center") != nullptr
+		|| std::strstr(ti.args, "renku-notification-center") != nullptr) {
+		return 1;
+	}
+	return 0;
+}
+
+int32_t
+renku_shell_dismiss_team(int32_t pid)
+{
+	if (renku_shell_is_team_shell(pid) != 1)
+		return -1;
+	BMessenger target(nullptr, static_cast<team_id>(pid));
+	if (target.IsValid() && send_quit_bounded(target) == B_OK)
+		return 0;
+	return (kill(static_cast<pid_t>(pid), SIGTERM) == 0) ? 0 : -2;
+}
+
+int32_t
 renku_shell_install_shortcut(const char* settings_path, const char* command,
 	const char* match_substr, uint32_t key_code, uint32_t required_mods,
 	uint32_t forbidden_mods)
@@ -2172,8 +2382,16 @@ renku_shell_install_shortcut(const char* settings_path, const char* command,
 	BMessage existing;
 	{
 		BFile readFile(settings_path, B_READ_ONLY);
-		if (readFile.InitCheck() == B_OK)
-			existing.Unflatten(&readFile);
+		status_t initSt = readFile.InitCheck();
+		if (initSt == B_OK) {
+			off_t sz = 0;
+			if (readFile.GetSize(&sz) != B_OK)
+				return -2;
+			if (sz > 0 && existing.Unflatten(&readFile) != B_OK)
+				return -2;
+		} else if (initSt != B_ENTRY_NOT_FOUND) {
+			return -2;
+		}
 	}
 
 	BMessage updated;
@@ -2181,9 +2399,11 @@ renku_shell_install_shortcut(const char* settings_path, const char* command,
 	BMessage spec;
 	while (existing.FindMessage("spec", idx++, &spec) == B_OK) {
 		const char* cmd = nullptr;
-		if (spec.FindString("command", &cmd) == B_OK && cmd != nullptr
-			&& std::strstr(cmd, match_substr) != nullptr) {
-			continue;
+		if (spec.FindString("command", &cmd) == B_OK && cmd != nullptr) {
+			const char* slash = std::strrchr(cmd, '/');
+			const char* base = (slash != nullptr) ? (slash + 1) : cmd;
+			if (std::strcmp(cmd, command) == 0 || std::strcmp(base, match_substr) == 0)
+				continue;
 		}
 		updated.AddMessage("spec", &spec);
 	}
@@ -2212,23 +2432,30 @@ renku_shell_install_shortcut(const char* settings_path, const char* command,
 
 	updated.AddMessage("spec", &newSpec);
 
-	BString tmpPath(settings_path);
-	tmpPath << ".tmp." << static_cast<int>(getpid());
-	{
-		BFile writeFile(tmpPath.String(),
-			B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
-		if (writeFile.InitCheck() != B_OK)
-			return -2;
-		if (updated.Flatten(&writeFile) != B_OK) {
-			unlink(tmpPath.String());
-			return -3;
-		}
-	}
-	if (rename(tmpPath.String(), settings_path) != 0) {
-		unlink(tmpPath.String());
-		return -4;
-	}
+	if (!atomic_write_bmessage_private(settings_path, updated))
+		return -3;
 	return 0;
+}
+
+static bool
+is_allowed_launch_path_cpp(const char* path)
+{
+	if (path == nullptr || path[0] != '/')
+		return false;
+	if (std::strstr(path, "/../") != nullptr)
+		return false;
+	struct stat st = {};
+	if (lstat(path, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))
+		return false;
+	char* resolved = realpath(path, nullptr);
+	if (resolved == nullptr)
+		return false;
+	bool allowed = (std::strcmp(resolved, "/boot/system/Tracker") == 0)
+		|| (std::strncmp(resolved, "/boot/system/apps/", 18) == 0 && resolved[18] != '\0')
+		|| (std::strncmp(resolved, "/boot/system/preferences/", 25) == 0 && resolved[25] != '\0')
+		|| (std::strncmp(resolved, "/boot/home/config/apps/", 23) == 0 && resolved[23] != '\0');
+	free(resolved);
+	return allowed;
 }
 
 int32_t
@@ -2236,6 +2463,8 @@ renku_shell_launch_path(const char* path)
 {
 	if (path == nullptr || path[0] == '\0' || be_roster == nullptr)
 		return -1;
+	if (!is_allowed_launch_path_cpp(path))
+		return -4;
 	entry_ref ref;
 	if (get_ref_for_path(path, &ref) != B_OK)
 		return -2;
@@ -2269,7 +2498,8 @@ namespace {
 static std::mutex gLoadImageMutex;
 
 struct StdinFeederArg {
-	int fd;
+	int fd = -1;
+	bigtime_t deadline = 0;
 	std::vector<uint8_t> data;
 };
 
@@ -2278,14 +2508,41 @@ stdin_feeder_thread_fn(void* raw)
 {
 	auto* arg = static_cast<StdinFeederArg*>(raw);
 	if (arg != nullptr) {
+		int fl = fcntl(arg->fd, F_GETFL, 0);
+		if (fl >= 0)
+			fcntl(arg->fd, F_SETFL, fl | O_NONBLOCK);
 		const uint8_t* ptr = arg->data.data();
 		size_t left = arg->data.size();
 		while (left > 0) {
-			ssize_t n = write(arg->fd, ptr, left);
-			if (n <= 0)
+			bigtime_t now = system_time();
+			if (now >= arg->deadline)
 				break;
-			ptr += static_cast<size_t>(n);
-			left -= static_cast<size_t>(n);
+			int waitMs = static_cast<int>((arg->deadline - now + 999LL) / 1000LL);
+			if (waitMs > 50)
+				waitMs = 50;
+			struct pollfd pfd;
+			pfd.fd = arg->fd;
+			pfd.events = POLLOUT;
+			pfd.revents = 0;
+			int prc = poll(&pfd, 1, waitMs);
+			if (prc < 0) {
+				if (errno == EINTR)
+					continue;
+				break;
+			}
+			if (prc == 0)
+				continue;
+			if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+				break;
+			ssize_t n = write(arg->fd, ptr, left);
+			if (n > 0) {
+				ptr += static_cast<size_t>(n);
+				left -= static_cast<size_t>(n);
+			} else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+				continue;
+			} else {
+				break;
+			}
 		}
 		close(arg->fd);
 		delete arg;
@@ -2315,11 +2572,17 @@ renku_shell_run_plugin_nofork(const char* const* argv, int32_t argc,
 	const uint8_t* stdin_data, uint32_t stdin_len, uint32_t timeout_ms,
 	uint8_t* out_buf, uint32_t out_cap, uint32_t* out_len)
 {
+	static const uint32_t kMaxPluginOutCap = 256U * 1024U;
 	if (argv == nullptr || argc < 1 || argv[0] == nullptr
-		|| out_buf == nullptr || out_cap == 0 || out_len == nullptr) {
+		|| out_buf == nullptr || out_cap == 0 || out_cap > kMaxPluginOutCap
+		|| out_len == nullptr) {
 		return -1;
 	}
 	*out_len = 0;
+	if (timeout_ms < 50U)
+		timeout_ms = 50U;
+	if (timeout_ms > 30000U)
+		timeout_ms = 30000U;
 
 	int outPipe[2] = { -1, -1 };
 	if (pipe(outPipe) != 0)
@@ -2401,18 +2664,28 @@ renku_shell_run_plugin_nofork(const char* const* argv, int32_t argc,
 		return -5;
 	}
 
-	// Stream stdin asynchronously so large payloads never deadlock on pipe full
+	const bigtime_t deadline = system_time()
+		+ static_cast<bigtime_t>(timeout_ms) * 1000LL;
+
+	// Stream stdin asynchronously with hard deadline so large payloads or hung
+	// grandchildren never deadlock teardown.
 	thread_id feederTid = -1;
 	if (hasStdin && inPipe[1] >= 0) {
 		auto* arg = new (std::nothrow) StdinFeederArg();
 		if (arg != nullptr) {
 			arg->fd = inPipe[1];
+			arg->deadline = deadline;
 			arg->data.assign(stdin_data, stdin_data + stdin_len);
 			feederTid = spawn_thread(stdin_feeder_thread_fn, "renku_plugin_in",
 				B_LOW_PRIORITY, arg);
 			if (feederTid >= 0) {
-				resume_thread(feederTid);
-				inPipe[1] = -1; // owned by feeder
+				if (resume_thread(feederTid) == B_OK) {
+					inPipe[1] = -1; // owned by feeder
+				} else {
+					kill_thread(feederTid);
+					feederTid = -1;
+					delete arg;
+				}
 			} else {
 				delete arg;
 			}
@@ -2423,20 +2696,22 @@ renku_shell_run_plugin_nofork(const char* const* argv, int32_t argc,
 		}
 	}
 
-	// Non-blocking bounded stdout read with hard deadline
+	// Non-blocking bounded stdout read with hard deadline & strict cap check
 	int flags = fcntl(outPipe[0], F_GETFL, 0);
 	if (flags >= 0)
 		fcntl(outPipe[0], F_SETFL, flags | O_NONBLOCK);
 
-	const bigtime_t deadline = system_time()
-		+ static_cast<bigtime_t>(timeout_ms) * 1000LL;
 	uint32_t totalRead = 0;
 	bool eof = false;
+	bool timedOut = false;
+	bool exceededCap = false;
 
-	while (!eof) {
+	while (!eof && !timedOut && !exceededCap) {
 		bigtime_t now = system_time();
-		if (now >= deadline)
+		if (now >= deadline) {
+			timedOut = true;
 			break;
+		}
 		int waitMs = static_cast<int>((deadline - now + 999LL) / 1000LL);
 		if (waitMs > 50)
 			waitMs = 50;
@@ -2446,21 +2721,37 @@ renku_shell_run_plugin_nofork(const char* const* argv, int32_t argc,
 		pfd.events = POLLIN;
 		pfd.revents = 0;
 		int prc = poll(&pfd, 1, waitMs);
+		if (prc < 0) {
+			if (errno == EINTR)
+				continue;
+			eof = true;
+			break;
+		}
 		if (prc > 0 && (pfd.revents & (POLLIN | POLLHUP)) != 0) {
 			for (;;) {
-				uint8_t sink[512];
-				uint8_t* dst = (totalRead < out_cap) ? (out_buf + totalRead) : sink;
+				if (system_time() >= deadline) {
+					timedOut = true;
+					break;
+				}
+				uint8_t extraByte = 0;
+				uint8_t* dst = (totalRead < out_cap) ? (out_buf + totalRead) : &extraByte;
 				size_t avail = (totalRead < out_cap)
 					? static_cast<size_t>(out_cap - totalRead)
-					: sizeof(sink);
+					: 1U;
 				ssize_t n = read(outPipe[0], dst, avail);
 				if (n > 0) {
-					if (totalRead < out_cap)
+					if (totalRead < out_cap) {
 						totalRead += static_cast<uint32_t>(n);
+					} else {
+						exceededCap = true;
+						break;
+					}
 				} else if (n == 0) {
 					eof = true;
 					break;
 				} else {
+					if (errno == EINTR)
+						continue;
 					if (errno == EAGAIN || errno == EWOULDBLOCK)
 						break;
 					eof = true;
@@ -2473,32 +2764,47 @@ renku_shell_run_plugin_nofork(const char* const* argv, int32_t argc,
 	}
 	close(outPipe[0]);
 
-	// Reap child respecting remaining deadline; kill_team on timeout
+	// Reap child respecting remaining deadline; kill_team on timeout or cap overflow
 	int status = 0;
 	bool exitedOk = false;
-	for (;;) {
-		pid_t w = waitpid(static_cast<pid_t>(childTid), &status, WNOHANG);
-		if (w == static_cast<pid_t>(childTid)) {
-			exitedOk = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-			break;
+	if (timedOut || exceededCap) {
+		kill_team(childTid);
+		while (waitpid(static_cast<pid_t>(childTid), &status, 0) < 0 && errno == EINTR) {
 		}
-		if (w < 0)
-			break;
-		if (system_time() >= deadline) {
-			kill_team(childTid);
-			waitpid(static_cast<pid_t>(childTid), &status, 0);
-			exitedOk = false;
-			break;
+	} else {
+		for (;;) {
+			pid_t w = waitpid(static_cast<pid_t>(childTid), &status, WNOHANG);
+			if (w == static_cast<pid_t>(childTid)) {
+				exitedOk = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+				break;
+			}
+			if (w < 0) {
+				if (errno == EINTR)
+					continue;
+				kill_team(childTid);
+				break;
+			}
+			if (system_time() >= deadline) {
+				timedOut = true;
+				kill_team(childTid);
+				while (waitpid(static_cast<pid_t>(childTid), &status, 0) < 0 && errno == EINTR) {
+				}
+				exitedOk = false;
+				break;
+			}
+			snooze(8000);
 		}
-		snooze(8000);
 	}
 
 	if (feederTid >= 0) {
 		status_t dummy = B_OK;
-		wait_for_thread(feederTid, &dummy);
+		while (wait_for_thread(feederTid, &dummy) == B_INTERRUPTED) {
+		}
 	}
 
-	if (!exitedOk)
+	if (exceededCap)
+		return -7;
+	if (!exitedOk || timedOut)
 		return -6;
 	*out_len = totalRead;
 	return 0;

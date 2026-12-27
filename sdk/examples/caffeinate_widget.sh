@@ -7,7 +7,10 @@
 #   /boot/home/config/non-packaged/add-ons/RenkuShell/ControlCenter/keep_awake
 #   chmod 0755 keep_awake
 
-STATE_FILE="/tmp/renku_shell_keep_awake.state"
+umask 077
+STATE_DIR="${HOME:-/boot/home}/config/cache/RenkuShell"
+mkdir -p "$STATE_DIR"
+STATE_FILE="$STATE_DIR/keep_awake.state"
 
 if [ "$1" = "--action" ] && [ "$2" = "toggle" ]; then
   if [ -f "$STATE_FILE" ]; then

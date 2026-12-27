@@ -91,6 +91,22 @@ pub struct SurfaceRect {
 /// Standard visual margin between Deskbar / screen edge and shell surfaces.
 pub const ANCHOR_GAP: f32 = 8.0;
 
+/// Maximum popover height available without colliding with a horizontal Deskbar.
+/// Vertical Deskbar edges (`LeftTop`/`RightTop`/`LeftBottom`/`RightBottom`) sit
+/// beside the popover rather than above/below it, so they must not shrink height.
+pub fn popover_max_height(layout: DesktopLayout) -> f32 {
+    let horiz_deskbar_h = match layout.deskbar_location {
+        DeskbarLocation::Top | DeskbarLocation::Bottom => {
+            (layout.deskbar_bottom - layout.deskbar_top).max(0.0)
+        }
+        DeskbarLocation::LeftTop
+        | DeskbarLocation::RightTop
+        | DeskbarLocation::LeftBottom
+        | DeskbarLocation::RightBottom => 0.0,
+    };
+    (layout.screen_height - horiz_deskbar_h - 40.0).max(460.0)
+}
+
 /// Anchors a floating popover (e.g. Control Center) cleanly adjacent to Deskbar
 /// without ever overlapping the Deskbar frame or leaving screen bounds.
 pub fn compute_popover_rect(layout: DesktopLayout, width: f32, height: f32) -> SurfaceRect {
@@ -323,5 +339,28 @@ mod tests {
         assert_ne!(flags.0 & renku_window::WindowFlags::SHADOW.0, 0);
         assert_eq!(flags.0 & renku_window::WindowFlags::DESKBAR.0, 0);
         assert_eq!(flags.0 & renku_window::WindowFlags::MATCH_SCREEN.0, 0);
+    }
+
+    #[test]
+    fn vertical_deskbar_does_not_shrink_popover_max_height() {
+        let vertical = DesktopLayout {
+            screen_width: 1280.0,
+            screen_height: 800.0,
+            deskbar_location: DeskbarLocation::RightTop,
+            deskbar_left: 1120.0,
+            deskbar_top: 0.0,
+            deskbar_right: 1279.0,
+            deskbar_bottom: 799.0,
+            deskbar_expanded: true,
+        };
+        assert_eq!(popover_max_height(vertical), 760.0);
+
+        let bottom = DesktopLayout {
+            deskbar_location: DeskbarLocation::Bottom,
+            deskbar_top: 760.0,
+            deskbar_bottom: 799.0,
+            ..vertical
+        };
+        assert_eq!(popover_max_height(bottom), 721.0);
     }
 }

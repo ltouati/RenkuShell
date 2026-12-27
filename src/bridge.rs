@@ -265,6 +265,8 @@ mod sys {
             user_data: *mut c_void,
         ) -> i32;
         pub fn renku_shell_bluetooth_connect(address: *const c_char, connect: u8) -> i32;
+        pub fn renku_shell_is_team_shell(pid: i32) -> i32;
+        pub fn renku_shell_dismiss_team(pid: i32) -> i32;
     }
 
     pub unsafe fn c_buf_to_string(buf: &[c_char]) -> String {
@@ -1069,19 +1071,115 @@ pub fn list_wifi_networks(do_scan: bool) -> Vec<WifiNetwork> {
     }
 }
 
+/// Terminates the entire process group headed by `pid` on non-Haiku Unix hosts
+/// (used when a bounded plugin exceeds its timeout so grandchildren do not leak).
+#[cfg(all(unix, not(target_os = "haiku")))]
+pub fn kill_process_group(pid: u32) {
+    if let Ok(pgid) = i32::try_from(pid)
+        && pgid > 1
+    {
+        // SAFETY: child was spawned into its own process group (`process_group(0)`).
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
+/// Returns the effective UID of the current process (isolated here so pure-Rust
+/// modules retain `#![forbid(unsafe_code)]`).
+pub fn current_euid() -> u32 {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions or failure modes.
+        unsafe { libc::geteuid() as u32 }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+/// Verifies whether `pid` belongs to a live RenkuShell surface process.
+pub fn is_shell_team(pid: i32) -> bool {
+    if pid <= 10 {
+        return false;
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_is_team_shell(pid) == 1 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        // SAFETY: kill(pid, 0) only checks process existence without delivering a signal.
+        if unsafe { libc::kill(pid, 0) != 0 } {
+            return false;
+        }
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        let cmdline = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let matches_shell = |s: &str| {
+            let lower = s.to_ascii_lowercase();
+            lower.contains("renku-control-center")
+                || lower.contains("renku-notification-center")
+                || lower.contains("renkucontrolcenter")
+                || lower.contains("renkunotificationcenter")
+        };
+        matches_shell(&comm) || matches_shell(&cmdline)
+    }
+}
+
+/// Cleanly requests a verified RenkuShell process to quit.
+pub fn dismiss_shell_team(pid: i32) -> bool {
+    if !is_shell_team(pid) {
+        return false;
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_shell_dismiss_team(pid) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        // SAFETY: target PID was just verified as a user-owned RenkuShell process.
+        unsafe { libc::kill(pid, libc::SIGTERM) == 0 }
+    }
+}
+
+fn validate_wifi_password(password: Option<&str>) -> Result<Option<&str>, ()> {
+    match password {
+        Some(p) if !p.is_empty() => {
+            if p.as_bytes().contains(&0) {
+                Err(())
+            } else {
+                Ok(Some(p))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 pub fn join_wifi_network(ssid: &str, password: Option<&str>) -> bool {
+    let Ok(validated_pw) = validate_wifi_password(password) else {
+        return false;
+    };
     #[cfg(target_os = "haiku")]
     {
         let Some(cs) = sys::to_cstring(ssid) else {
             return false;
         };
-        let cpw = password.filter(|p| !p.is_empty()).and_then(sys::to_cstring);
+        let cpw = match validated_pw {
+            Some(p) => {
+                let Some(c) = sys::to_cstring(p) else {
+                    return false;
+                };
+                Some(c)
+            }
+            None => None,
+        };
         let pw_ptr = cpw.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
         unsafe { sys::renku_shell_join_wifi_network(cs.as_ptr(), pw_ptr) == 0 }
     }
     #[cfg(not(target_os = "haiku"))]
     {
-        let _ = (ssid, password);
+        let _ = (ssid, validated_pw);
         false
     }
 }
@@ -1205,5 +1303,18 @@ pub fn remove_tray() -> Result<(), String> {
     #[cfg(not(target_os = "haiku"))]
     {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wifi_password_with_embedded_nul_is_rejected_not_downgraded() {
+        assert_eq!(validate_wifi_password(None), Ok(None));
+        assert_eq!(validate_wifi_password(Some("")), Ok(None));
+        assert_eq!(validate_wifi_password(Some("secret123")), Ok(Some("secret123")));
+        assert_eq!(validate_wifi_password(Some("bad\0pass")), Err(()));
     }
 }

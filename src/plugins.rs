@@ -23,10 +23,8 @@ use std::collections::HashMap;
 use std::fs;
 #[cfg(not(target_os = "haiku"))]
 use std::io::{Read, Write};
-#[cfg(target_os = "haiku")]
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 #[cfg(not(target_os = "haiku"))]
 use std::process::{Command, Stdio};
 #[cfg(not(target_os = "haiku"))]
@@ -170,26 +168,139 @@ pub fn discover_rule_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
     found
 }
 
+fn is_trusted_dir(dir: &Path) -> bool {
+    let euid = crate::bridge::current_euid();
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+        return false;
+    }
+    let dir_uid = dir_meta.uid();
+    if dir_uid != 0 && dir_uid != euid {
+        return false;
+    }
+    // Plugin/rule directory itself must never be group- or world-writable.
+    if (dir_meta.permissions().mode() & 0o022) != 0 {
+        return false;
+    }
+
+    // Walk every ancestor up to root: no symlinks, owned by root or euid,
+    // and never group/world-writable unless sticky (e.g., /tmp in host tests).
+    let mut cur = dir.parent();
+    while let Some(anc) = cur {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(anc) else {
+            return false;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return false;
+        }
+        let uid = meta.uid();
+        if uid != 0 && uid != euid {
+            return false;
+        }
+        let mode = meta.permissions().mode();
+        if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
+            return false;
+        }
+        cur = anc.parent();
+    }
+    true
+}
+
 fn is_safe_regular_file(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if !is_trusted_dir(parent) {
+        return false;
+    }
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
     if !meta.is_file() || meta.file_type().is_symlink() {
         return false;
     }
-    // Reject world-writable files to prevent local privilege/tamper escalation.
-    (meta.permissions().mode() & 0o002) == 0
+    let euid = crate::bridge::current_euid();
+    if meta.uid() != 0 && meta.uid() != euid {
+        return false;
+    }
+    // Reject group- or world-writable files to prevent local tamper escalation.
+    (meta.permissions().mode() & 0o022) == 0
 }
 
 fn is_safe_executable(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if !is_trusted_dir(parent) {
+        return false;
+    }
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
     if !meta.is_file() || meta.file_type().is_symlink() {
         return false;
     }
+    let euid = crate::bridge::current_euid();
+    if meta.uid() != 0 && meta.uid() != euid {
+        return false;
+    }
     let mode = meta.permissions().mode();
-    (mode & 0o111) != 0 && (mode & 0o002) == 0
+    // Require executable bit, reject group/world-writable and SUID/SGID binaries.
+    (mode & 0o111) != 0 && (mode & 0o022) == 0 && (mode & 0o6000) == 0
+}
+
+/// Validates that an `open_app` path from declarative JSON rules or plugin
+/// output contains no traversal components, is not a symlink, and stays
+/// strictly within trusted RenkuOS application/preference directories.
+pub fn is_allowed_open_app_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains('\0') || !raw.starts_with('/') {
+        return false;
+    }
+    let path = Path::new(raw);
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir | Component::CurDir) {
+            return false;
+        }
+    }
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "/boot/system/apps/",
+        "/boot/system/preferences/",
+        "/boot/home/config/apps/",
+    ];
+    let lexically_allowed = raw == "/boot/system/Tracker"
+        || ALLOWED_PREFIXES.iter().any(|prefix| {
+            raw.starts_with(prefix) && raw.len() > prefix.len()
+        });
+    if !lexically_allowed {
+        return false;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+        if let Ok(canon) = fs::canonicalize(path) {
+            let Some(cs) = canon.to_str() else {
+                return false;
+            };
+            let canon_ok = cs == "/boot/system/Tracker"
+                || ALLOWED_PREFIXES
+                    .iter()
+                    .any(|prefix| cs.starts_with(prefix) && cs.len() > prefix.len());
+            if !canon_ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_safe_action_id(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('-')
 }
 
 /// Parses `#RRGGBB` into a 24-bit `0xRRGGBB` integer.
@@ -389,7 +500,18 @@ pub fn invoke_widget_action(
     action_id: &str,
     value: Option<f32>,
 ) -> Option<ControlWidget> {
-    if !is_safe_executable(plugin_path) {
+    invoke_widget_action_with_surface(plugin_path, action_id, value, WidgetSurface::ControlCenter)
+}
+
+/// Invokes a widget's `--action` callback while preserving `default_surface`
+/// when the plugin omits `"surface"` from its response JSON.
+pub fn invoke_widget_action_with_surface(
+    plugin_path: &Path,
+    action_id: &str,
+    value: Option<f32>,
+    default_surface: WidgetSurface,
+) -> Option<ControlWidget> {
+    if !is_safe_executable(plugin_path) || !is_safe_action_id(action_id) {
         return None;
     }
     let val_str = value.map(|v| format!("{:.4}", v.clamp(0.0, 1.0)));
@@ -399,12 +521,12 @@ pub fn invoke_widget_action(
         args.push(vs.as_str());
     }
     if let Some(stdout) = run_plugin_bounded(plugin_path, &args, None, PLUGIN_ACTION_TIMEOUT)
-        && let Some(updated) = parse_widget_json(&stdout, plugin_path)
+        && let Some(updated) = parse_widget_json_with_surface(&stdout, plugin_path, default_surface)
     {
         return Some(updated);
     }
     let rendered = run_plugin_bounded(plugin_path, &["--render"], None, PLUGIN_RENDER_TIMEOUT)?;
-    parse_widget_json(&rendered, plugin_path)
+    parse_widget_json_with_surface(&rendered, plugin_path, default_surface)
 }
 
 // ---------------------------------------------------------------------------
@@ -534,17 +656,19 @@ fn parse_actions_array(
             .map(|s| sanitize_text(s, 36))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| label.to_ascii_lowercase());
+        if !is_safe_action_id(&id) {
+            continue;
+        }
         let dismiss_after = obj
             .get("dismiss")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let target = if let Some(app) = obj
-            .get("open_app")
-            .and_then(|v| v.as_str())
-            .map(|s| sanitize_text(s, 256))
-            .filter(|s| s.starts_with('/'))
-        {
+        let target = if let Some(raw_app) = obj.get("open_app").and_then(|v| v.as_str()) {
+            let app = sanitize_text(raw_app, 256);
+            if !is_allowed_open_app_path(&app) {
+                continue;
+            }
             NotificationActionTarget::OpenApp(app)
         } else if let Some(txt) = obj
             .get("copy_text")
@@ -699,13 +823,8 @@ pub fn parse_notification_overrides_json(
 pub fn load_notification_rules_from(dirs: &[PathBuf]) -> Vec<NotificationRuleSpec> {
     let mut all = Vec::new();
     for path in discover_rule_files(dirs) {
-        let Ok(f) = fs::File::open(&path) else {
-            continue;
-        };
-        let mut raw = String::new();
-        if f.take(MAX_RULE_FILE_BYTES)
-            .read_to_string(&mut raw)
-            .is_ok()
+        if let Ok(raw) =
+            renku_kit::read_bounded_file_nofollow(&path, MAX_RULE_FILE_BYTES as usize)
         {
             all.extend(parse_notification_rules_json(&raw));
         }
@@ -877,7 +996,9 @@ pub fn invoke_notification_action(action: &ResolvedNotificationAction, notif_id:
     let mut should_dismiss = action.dismiss_after;
     match &action.target {
         NotificationActionTarget::OpenApp(path) => {
-            let _ = crate::bridge::launch_path(path);
+            if is_allowed_open_app_path(path) {
+                let _ = crate::bridge::launch_path(path);
+            }
         }
         NotificationActionTarget::CopyText(text) => {
             let _ = crate::bridge::copy_text_to_clipboard(text);
@@ -886,7 +1007,7 @@ pub fn invoke_notification_action(action: &ResolvedNotificationAction, notif_id:
             plugin_path,
             action_id,
         } => {
-            if is_safe_executable(plugin_path) {
+            if is_safe_executable(plugin_path) && is_safe_action_id(action_id) {
                 let id_str = notif_id.to_string();
                 if let Some(stdout) = run_plugin_bounded(
                     plugin_path,
@@ -931,6 +1052,9 @@ fn run_plugin_bounded(
 
     #[cfg(not(target_os = "haiku"))]
     {
+        #[cfg(unix)]
+        use std::os::unix::process::CommandExt;
+
         let mut cmd = Command::new(path);
         cmd.args(args)
             .stdin(if stdin_bytes.is_some() {
@@ -940,19 +1064,24 @@ fn run_plugin_bounded(
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = cmd.spawn().ok()?;
-        if let (Some(bytes), Some(mut stdin)) = (stdin_bytes, child.stdin.take()) {
+        let child_pid = child.id();
+        let writer = if let (Some(bytes), Some(mut stdin)) = (stdin_bytes, child.stdin.take()) {
             let payload = bytes.to_vec();
-            thread::spawn(move || {
+            Some(thread::spawn(move || {
                 let _ = stdin.write_all(&payload);
-            });
-        }
+            }))
+        } else {
+            None
+        };
 
         let stdout_pipe = child.stdout.take()?;
         let reader = thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = stdout_pipe.take(MAX_STDOUT_BYTES).read_to_end(&mut buf);
+            let _ = stdout_pipe.take(MAX_STDOUT_BYTES + 1).read_to_end(&mut buf);
             buf
         });
 
@@ -962,6 +1091,8 @@ fn run_plugin_bounded(
                 Ok(Some(status)) => break status.success(),
                 Ok(None) => {
                     if Instant::now() >= deadline {
+                        #[cfg(unix)]
+                        crate::bridge::kill_process_group(child_pid);
                         let _ = child.kill();
                         let _ = child.wait();
                         break false;
@@ -969,6 +1100,8 @@ fn run_plugin_bounded(
                     thread::sleep(Duration::from_millis(8));
                 }
                 Err(_) => {
+                    #[cfg(unix)]
+                    crate::bridge::kill_process_group(child_pid);
                     let _ = child.kill();
                     let _ = child.wait();
                     break false;
@@ -976,10 +1109,13 @@ fn run_plugin_bounded(
             }
         };
 
-        if !exited_ok {
-            return None;
+        if let Some(w) = writer {
+            let _ = w.join();
         }
         let bytes = reader.join().ok()?;
+        if !exited_ok || (bytes.len() as u64) > MAX_STDOUT_BYTES {
+            return None;
+        }
         String::from_utf8(bytes).ok()
     }
 }
@@ -1000,6 +1136,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
         dir
     }
 
@@ -1069,8 +1206,9 @@ echo '{"id":"cpu","kind":"meter","title":"CPU Load","subtitle":"4 cores","icon":
         let rules_dir = temp_dir("rules");
         let plugins_dir = temp_dir("notif-plugins");
 
+        let rule_file = rules_dir.join("01-rules.json");
         fs::write(
-            rules_dir.join("01-rules.json"),
+            &rule_file,
             r##"{
               "rules": [
                 {
@@ -1092,6 +1230,7 @@ echo '{"id":"cpu","kind":"meter","title":"CPU Load","subtitle":"4 cores","icon":
             }"##,
         )
         .unwrap();
+        fs::set_permissions(&rule_file, fs::Permissions::from_mode(0o644)).unwrap();
 
         let plugin_script = plugins_dir.join("01-ci.sh");
         write_exec(
@@ -1220,5 +1359,54 @@ echo '{"id":"desk","kind":"action","title":"Desk Lamp","subtitle":"Off","icon":"
 
         let _ = fs::remove_dir_all(&today_dir);
         let _ = fs::remove_dir_all(&cc_dir);
+    }
+
+    #[test]
+    fn rejects_unsafe_open_app_paths_dash_action_ids_and_suid_plugins() {
+        // CRIT-02: open_app must reject traversal, non-allowlisted dirs, and dash action IDs
+        let rules = parse_notification_rules_json(
+            r#"{
+              "rules": [
+                {
+                  "match_group": "Mail",
+                  "actions": [
+                    {"id": "evil1", "label": "Tmp", "open_app": "/tmp/evil"},
+                    {"id": "evil2", "label": "Trav", "open_app": "/boot/system/apps/../../tmp/evil"},
+                    {"id": "ok1", "label": "Mail", "open_app": "/boot/system/apps/Mail"},
+                    {"id": "--bad-flag", "label": "Copy", "copy_text": "hello"}
+                  ]
+                }
+              ]
+            }"#,
+        );
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].actions.len(), 1);
+        assert_eq!(rules[0].actions[0].id, "ok1");
+        assert_eq!(
+            rules[0].actions[0].target,
+            NotificationActionTarget::OpenApp("/boot/system/apps/Mail".into())
+        );
+
+        // SH-H3: SUID/SGID plugins and plugins in group/world-writable dirs must be rejected
+        let safe_dir = temp_dir("perm-safe");
+        fs::set_permissions(&safe_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let suid = safe_dir.join("suid.sh");
+        write_exec(&suid, "#!/bin/sh\necho ok\n", 0o4755);
+        assert!(
+            discover_executables(std::slice::from_ref(&safe_dir)).is_empty(),
+            "SUID executable must be rejected"
+        );
+
+        let writable_dir = temp_dir("perm-writable");
+        fs::set_permissions(&writable_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let in_writable = writable_dir.join("ok.sh");
+        write_exec(&in_writable, "#!/bin/sh\necho ok\n", 0o755);
+        assert!(
+            discover_executables(std::slice::from_ref(&writable_dir)).is_empty(),
+            "plugin inside world-writable directory must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&safe_dir);
+        let _ = fs::remove_dir_all(&writable_dir);
     }
 }

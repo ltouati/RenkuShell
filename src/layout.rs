@@ -172,7 +172,7 @@ impl ControlCenterLayout {
         let Ok(val) = serde_json::from_str::<Value>(raw) else {
             return Self::default();
         };
-        let order = val
+        let order: Vec<String> = val
             .get("order")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -182,7 +182,7 @@ impl ControlCenterLayout {
                     .collect()
             })
             .unwrap_or_default();
-        let hidden = val
+        let hidden: Vec<String> = val
             .get("hidden")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -192,25 +192,25 @@ impl ControlCenterLayout {
                     .collect()
             })
             .unwrap_or_default();
-        let mut out = Self { order, hidden };
-        out.reconcile_with(&[]);
-        out
+        if order.is_empty() && hidden.is_empty() {
+            return Self::default();
+        }
+        Self { order, hidden }
     }
 
     pub fn default_path() -> PathBuf {
         #[cfg(target_os = "haiku")]
         {
-            PathBuf::from("/boot/home/config/settings/RenkuShell/layout.json")
+            renku_kit::user_home_dir("/boot/home").join("config/settings/RenkuShell/layout.json")
         }
         #[cfg(not(target_os = "haiku"))]
         {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-            PathBuf::from(home).join(".config/RenkuShell/layout.json")
+            renku_kit::user_home_dir("/tmp").join(".config/RenkuShell/layout.json")
         }
     }
 
     pub fn load_from(path: &Path, widget_ids: &[String]) -> Self {
-        let mut layout = std::fs::read_to_string(path)
+        let mut layout = renku_kit::read_bounded_file_nofollow(path, 64 * 1024)
             .map(|s| Self::from_json(&s))
             .unwrap_or_default();
         layout.reconcile_with(widget_ids);
@@ -218,28 +218,8 @@ impl ControlCenterLayout {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(self.to_json().as_bytes())?;
-            f.sync_all()?;
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&tmp, self.to_json())?;
-        }
-        std::fs::rename(tmp, path)
+        renku_kit::atomic_write_private(path, self.to_json().as_bytes())
+            .map_err(std::io::Error::other)
     }
 }
 
@@ -312,5 +292,30 @@ mod tests {
         parsed.reset_defaults(&widgets);
         assert!(parsed.hidden.is_empty());
         assert_eq!(parsed.order.len(), 6);
+    }
+
+    #[test]
+    fn load_from_preserves_saved_sdk_widget_order_and_hidden_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "renku-shell-layout-persist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("layout.json");
+        let widgets = vec!["sdk.vpn".to_string(), "sdk.cpu".to_string()];
+
+        let mut saved = ControlCenterLayout::default();
+        saved.reconcile_with(&widgets);
+        // Move sdk.vpn above media and hide sdk.cpu
+        assert!(saved.move_up("sdk.vpn"));
+        assert!(saved.toggle_visible("sdk.cpu"));
+        saved.save_to(&path).unwrap();
+
+        let reloaded = ControlCenterLayout::load_from(&path, &widgets);
+        assert_eq!(reloaded.order, saved.order);
+        assert!(!reloaded.is_visible("sdk.cpu"));
+        assert!(reloaded.is_visible("sdk.vpn"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

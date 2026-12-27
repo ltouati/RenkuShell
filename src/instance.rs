@@ -4,8 +4,13 @@
 //! Hardened single-instance toggle lock for RenkuShell popovers & drawers.
 //! Re-launching an already-open surface cleanly dismisses it, and opening one
 //! shell surface cleanly dismisses its sibling so popovers never overlap.
+//! Uses `flock` serialization in a private user directory and verifies target
+//! process identity before signaling to prevent PID-reuse kills.
 
-use std::fs;
+#![forbid(unsafe_code)]
+
+use crate::bridge;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -23,17 +28,40 @@ pub enum ToggleAction {
 
 pub fn pid_file_for(surface_name: &str) -> PathBuf {
     let base = if cfg!(target_os = "haiku") {
-        PathBuf::from("/boot/home/config/cache/RenkuShell")
+        renku_kit::user_home_dir("/boot/home").join("config/cache/RenkuShell")
     } else {
-        std::env::temp_dir().join("RenkuShell")
+        renku_kit::user_home_dir("/tmp").join(".cache/RenkuShell")
     };
     base.join(format!("{surface_name}.pid"))
 }
 
-/// Signals any running sibling surface (e.g. closing Notification Center when
-/// opening Control Center) without acquiring its lock. Refuses to follow
-/// symlinks to guard against local temp/cache symlink attacks.
-pub fn dismiss_if_running(path: &Path) -> bool {
+fn lock_path_for(pid_path: &Path) -> PathBuf {
+    let mut name = pid_path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
+    name.push(".lock");
+    pid_path.with_file_name(name)
+}
+
+fn acquire_flock(pid_path: &Path) -> Option<File> {
+    if let Some(parent) = pid_path.parent() {
+        let _ = renku_kit::create_private_dir_all(parent);
+    }
+    let lock_path = lock_path_for(pid_path);
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = opts.open(&lock_path).ok()?;
+    f.lock().ok()?;
+    Some(f)
+}
+
+fn dismiss_if_running_locked(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
@@ -52,8 +80,8 @@ pub fn dismiss_if_running(path: &Path) -> bool {
         let _ = fs::remove_file(path);
         return false;
     }
-    if process_alive(pid) {
-        send_term(pid);
+    if bridge::is_shell_team(pid) {
+        let _ = bridge::dismiss_shell_team(pid);
         let _ = fs::remove_file(path);
         return true;
     }
@@ -61,16 +89,22 @@ pub fn dismiss_if_running(path: &Path) -> bool {
     false
 }
 
-/// Toggle-acquires `path`: if an active process already holds it, signals it to
-/// close and returns `ToggleAction::ClosedExisting`; otherwise writes our PID
-/// with `0600` (`O_NOFOLLOW`) permissions and returns `ToggleAction::Run` + RAII
-/// lock guard.
+/// Signals any running sibling surface (e.g. closing Notification Center when
+/// opening Control Center) without acquiring its lock. Refuses to follow
+/// symlinks and verifies process identity before signaling.
+pub fn dismiss_if_running(path: &Path) -> bool {
+    let _flock = acquire_flock(path);
+    dismiss_if_running_locked(path)
+}
+
+/// Toggle-acquires `path`: serialized via `flock`, if an active verified
+/// RenkuShell process already holds it, signals it to close and returns
+/// `ToggleAction::ClosedExisting`; otherwise writes our PID atomically with
+/// `0600` (`O_EXCL | O_NOFOLLOW`) permissions and returns `ToggleAction::Run`.
 pub fn toggle_acquire(path: PathBuf) -> (ToggleAction, Option<InstanceLock>) {
-    if dismiss_if_running(&path) {
+    let _flock = acquire_flock(&path);
+    if dismiss_if_running_locked(&path) {
         return (ToggleAction::ClosedExisting, None);
-    }
-    if let Some(parent) = path.parent() {
-        create_private_dir(parent);
     }
     let pid_text = format!("{}\n", std::process::id());
     if write_pid_file(&path, &pid_text).is_ok() {
@@ -82,6 +116,7 @@ pub fn toggle_acquire(path: PathBuf) -> (ToggleAction, Option<InstanceLock>) {
 
 impl Drop for InstanceLock {
     fn drop(&mut self) {
+        let _flock = acquire_flock(&self.path);
         if let Ok(raw) = read_pid_file(&self.path)
             && raw.trim().parse::<u32>().ok() == Some(std::process::id())
         {
@@ -90,72 +125,20 @@ impl Drop for InstanceLock {
     }
 }
 
-fn create_private_dir(dir: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = fs::create_dir_all(dir);
-    }
-}
-
 fn read_pid_file(path: &Path) -> std::io::Result<String> {
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        use std::os::unix::fs::OpenOptionsExt;
-        let f = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        let mut buf = String::new();
-        f.take(32).read_to_string(&mut buf)?;
-        Ok(buf)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::read_to_string(path)
-    }
+    renku_kit::read_bounded_file_nofollow(path, 32)
 }
 
 fn write_pid_file(path: &Path, contents: &str) -> std::io::Result<()> {
-    #[cfg(unix)]
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
     {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        f.write_all(contents.as_bytes())
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to overwrite symlink PID file",
+        ));
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, contents)
-    }
-}
-
-fn process_alive(pid: i32) -> bool {
-    if pid <= 10 {
-        return false;
-    }
-    // SAFETY: kill(pid, 0) checks existence without delivering a signal.
-    unsafe { libc::kill(pid, 0) == 0 }
-}
-
-fn send_term(pid: i32) {
-    if pid > 10 {
-        // SAFETY: terminates our own user-owned sibling shell popover.
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
-        }
-    }
+    renku_kit::atomic_write_private(path, contents.as_bytes()).map_err(std::io::Error::other)
 }
 
 #[cfg(test)]
@@ -165,8 +148,9 @@ mod tests {
     #[test]
     fn acquires_and_cleans_up_pid_file_and_ignores_stale_or_low_pids() {
         let dir = std::env::temp_dir().join(format!("renku-shell-inst-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let path = dir.join("cc.pid");
-        let _ = fs::create_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
 
         // Low PID must never be signaled and gets cleaned up cleanly
         fs::write(&path, "1\n").unwrap();
@@ -189,5 +173,39 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pid_file_uses_private_home_cache_and_never_kills_unrelated_process() {
+        let p = pid_file_for("control-center");
+        assert!(
+            !p.starts_with(std::env::temp_dir()),
+            "pid_file_for must not place PID files directly in world-writable temp_dir: {}",
+            p.display()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "renku-shell-inst-verify-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cc.pid");
+        // Spawn an unrelated benign child (`sleep 10`) and write its PID into the PID file.
+        // dismiss_if_running MUST verify process identity and refuse to kill it!
+        let mut child = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .expect("spawn sleep");
+        fs::write(&path, format!("{}\n", child.id())).unwrap();
+        let dismissed = dismiss_if_running(&path);
+        let still_alive = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            !dismissed && still_alive,
+            "dismiss_if_running must never kill an unrelated process on PID reuse!"
+        );
     }
 }

@@ -453,8 +453,8 @@ pub struct NotificationCustomization {
     pub icon: Option<String>,
     pub title: Option<String>,
     pub content: Option<String>,
-    pub pinned: bool,
-    pub hidden: bool,
+    pub pinned: Option<bool>,
+    pub hidden: Option<bool>,
     pub actions: Vec<NotificationAction>,
 }
 
@@ -467,8 +467,8 @@ impl NotificationCustomization {
             icon: None,
             title: None,
             content: None,
-            pinned: false,
-            hidden: false,
+            pinned: None,
+            hidden: None,
             actions: Vec::new(),
         }
     }
@@ -499,12 +499,12 @@ impl NotificationCustomization {
     }
 
     pub fn pinned(mut self, pinned: bool) -> Self {
-        self.pinned = pinned;
+        self.pinned = Some(pinned);
         self
     }
 
     pub fn hidden(mut self, hidden: bool) -> Self {
-        self.hidden = hidden;
+        self.hidden = Some(hidden);
         self
     }
 
@@ -530,11 +530,11 @@ impl NotificationCustomization {
         if let Some(ref c) = self.content {
             out.push_str(&format!(",\"content\":{}", json_str(c)));
         }
-        if self.pinned {
-            out.push_str(",\"pinned\":true");
+        if let Some(p) = self.pinned {
+            out.push_str(&format!(",\"pinned\":{p}"));
         }
-        if self.hidden {
-            out.push_str(",\"hidden\":true");
+        if let Some(h) = self.hidden {
+            out.push_str(&format!(",\"hidden\":{h}"));
         }
         if !self.actions.is_empty() {
             out.push_str(",\"actions\":[");
@@ -562,8 +562,8 @@ pub struct NotificationRule {
     pub accent: Option<String>,
     pub badge: Option<String>,
     pub icon: Option<String>,
-    pub pinned: bool,
-    pub hidden: bool,
+    pub pinned: Option<bool>,
+    pub hidden: Option<bool>,
     pub actions: Vec<NotificationAction>,
 }
 
@@ -591,11 +591,11 @@ impl NotificationRule {
         if let Some(ref v) = self.icon {
             fields.push(format!("\"icon\":{}", json_str(v)));
         }
-        if self.pinned {
-            fields.push("\"pinned\":true".to_string());
+        if let Some(p) = self.pinned {
+            fields.push(format!("\"pinned\":{p}"));
         }
-        if self.hidden {
-            fields.push("\"hidden\":true".to_string());
+        if let Some(h) = self.hidden {
+            fields.push(format!("\"hidden\":{h}"));
         }
         if !self.actions.is_empty() {
             let acts: Vec<String> = self.actions.iter().map(NotificationAction::to_json).collect();
@@ -859,10 +859,29 @@ fn extract_str_field(obj: &str, key: &str) -> Option<String> {
                 't' => out.push('\t'),
                 'u' => {
                     let hex: String = chars.by_ref().take(4).collect();
-                    if let Ok(code) = u32::from_str_radix(&hex, 16)
-                        && let Some(c) = char::from_u32(code)
+                    if hex.len() == 4
+                        && let Ok(code) = u32::from_str_radix(&hex, 16)
                     {
-                        out.push(c);
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            // High surrogate: consume paired low surrogate `\uDC00..\uDFFF`.
+                            let mut clone_it = chars.clone();
+                            if clone_it.next() == Some('\\') && clone_it.next() == Some('u') {
+                                let lo_hex: String = clone_it.by_ref().take(4).collect();
+                                if lo_hex.len() == 4
+                                    && let Ok(lo) = u32::from_str_radix(&lo_hex, 16)
+                                    && (0xDC00..=0xDFFF).contains(&lo)
+                                {
+                                    let combined =
+                                        0x10000 + (((code - 0xD800) << 10) | (lo - 0xDC00));
+                                    if let Some(c) = char::from_u32(combined) {
+                                        out.push(c);
+                                        chars = clone_it;
+                                    }
+                                }
+                            }
+                        } else if let Some(c) = char::from_u32(code) {
+                            out.push(c);
+                        }
                     }
                 }
                 other => out.push(other),
@@ -1028,5 +1047,26 @@ mod tests {
         let both = WidgetSpec::toggle("vpn", "VPN", "Connected", true)
             .surface(WidgetSurface::Both);
         assert!(both.to_json().contains("\"surface\":\"both\""));
+    }
+
+    #[test]
+    fn decodes_utf16_surrogate_pairs_and_serializes_explicit_false_flags() {
+        let stdin = r#"[{"id":7,"timestamp":1,"kind":"information","group":"Chat","title":"Launch \uD83D\uDE80","content":"Hi \uD83D\uDE00","source_sig":"app/chat","source_name":"Chat","read":false}]"#;
+        let parsed = parse_notification_records(stdin);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].title, "Launch 🚀");
+        assert_eq!(parsed[0].content, "Hi 😀");
+
+        let unpin = NotificationCustomization::for_id(7)
+            .pinned(false)
+            .hidden(false)
+            .to_json();
+        assert!(unpin.contains("\"pinned\":false"));
+        assert!(unpin.contains("\"hidden\":false"));
+
+        // Default unset flags remain omitted
+        let minimal = NotificationCustomization::for_id(7).to_json();
+        assert!(!minimal.contains("\"pinned\""));
+        assert!(!minimal.contains("\"hidden\""));
     }
 }

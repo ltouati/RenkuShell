@@ -4,15 +4,21 @@
 // Minimal Rust Control Center widget using `renku-shell-sdk` (zero dependencies).
 
 use renku_shell_sdk::{ControlCenterWidget, WidgetSpec, run_widget};
-use std::path::Path;
+use std::path::PathBuf;
 
-const STATE_FILE: &str = "/tmp/renku_rust_focus_widget.on";
+fn state_file_path() -> PathBuf {
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "/boot/home".to_string());
+    PathBuf::from(home).join("config/cache/RenkuShell/rust_focus_widget.on")
+}
 
 struct FocusModeWidget;
 
 impl ControlCenterWidget for FocusModeWidget {
     fn render(&self) -> WidgetSpec {
-        let active = Path::new(STATE_FILE).exists();
+        let active = state_file_path().exists();
         WidgetSpec::toggle(
             "focus-mode",
             "Focus Mode",
@@ -30,10 +36,14 @@ impl ControlCenterWidget for FocusModeWidget {
         _value: Option<f32>,
     ) -> Result<Option<WidgetSpec>, String> {
         if action_id == "toggle" {
-            if Path::new(STATE_FILE).exists() {
-                let _ = std::fs::remove_file(STATE_FILE);
+            let state_file = state_file_path();
+            if state_file.exists() {
+                let _ = std::fs::remove_file(&state_file);
             } else {
-                let _ = std::fs::write(STATE_FILE, b"1");
+                if let Some(parent) = state_file.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&state_file, b"1");
             }
         }
         Ok(Some(self.render()))

@@ -17,6 +17,7 @@
 #include <Directory.h>
 #include <Drivers.h>
 #include <Entry.h>
+#include <FindDirectory.h>
 #include <Font.h>
 #include <IconUtils.h>
 #include <InterfaceDefs.h>
@@ -26,12 +27,15 @@
 #include <Messenger.h>
 #include <NetworkInterface.h>
 #include <NetworkRoster.h>
+#include <OS.h>
+#include <Path.h>
 #include <PopUpMenu.h>
 #include <Roster.h>
 #include <String.h>
 #include <View.h>
 #include <Window.h>
 
+#include <atomic>
 #include <dirent.h>
 #include <fcntl.h>
 #include <math.h>
@@ -102,6 +106,10 @@ static const uint32 kMsgDndIndefinite = 'rsdi';
 static const uint32 kMsgDndOff = 'rsdo';
 static const uint32 kMsgOpenPluginsFolder = 'rspl';
 static const uint32 kMsgRemoveFromDeskbar = 'rsrm';
+static const uint32 kMsgControlTipReady = 'rstp';
+
+static const bigtime_t kTrayIpcTimeout = 50000; // 50 ms bounded non-blocking timeout
+static std::atomic<bool> gTipRefreshInFlight{false};
 
 
 class _EXPORT RenkuShellTrayView : public BView {
@@ -116,7 +124,9 @@ public:
 		fHoverHalf(0),
 		fIconSize(0),
 		fControlIcon(NULL),
-		fNotifIcon(NULL)
+		fNotifIcon(NULL),
+		fCachedControlTip("Control Center"),
+		fLastTipRefresh(0)
 	{
 	}
 
@@ -129,7 +139,9 @@ public:
 		fHoverHalf(0),
 		fIconSize(0),
 		fControlIcon(NULL),
-		fNotifIcon(NULL)
+		fNotifIcon(NULL),
+		fCachedControlTip("Control Center"),
+		fLastTipRefresh(0)
 	{
 	}
 
@@ -171,19 +183,40 @@ public:
 	{
 		switch (message->what) {
 			case kNotifStateChanged:
+			case B_REPLY:
 			{
+				bool hasState = false;
 				bool dnd = false;
 				int32 unread = 0;
 				int64 until = 0;
-				if (message->FindBool("dnd", &dnd) == B_OK)
+				if (message->FindBool("dnd", &dnd) == B_OK) {
 					fDnd = dnd;
-				if (message->FindInt64("dnd_until", &until) == B_OK)
+					hasState = true;
+				}
+				if (message->FindInt64("dnd_until", &until) == B_OK) {
 					fDndUntil = until;
-				if (message->FindInt32("unread_count", &unread) == B_OK)
+					hasState = true;
+				}
+				if (message->FindInt32("unread_count", &unread) == B_OK) {
 					fUnreadCount = unread > 0 ? unread : 0;
-				if (fHoverHalf == 2)
-					_UpdateToolTip(2);
-				Invalidate();
+					hasState = true;
+				}
+				if (hasState) {
+					if (fHoverHalf == 2)
+						_UpdateToolTip(2);
+					Invalidate();
+				}
+				break;
+			}
+			case kMsgControlTipReady:
+			{
+				const char* tipText = NULL;
+				if (message->FindString("tip", &tipText) == B_OK && tipText != NULL) {
+					fCachedControlTip.SetTo(tipText);
+					fLastTipRefresh = system_time();
+					if (fHoverHalf == 1)
+						SetToolTip(fCachedControlTip.String());
+				}
 				break;
 			}
 			case B_COLORS_UPDATED:
@@ -518,9 +551,10 @@ private:
 		return false;
 	}
 
-	void _UpdateToolTip(int hoverHalf)
+	static int32 _ControlTipWorker(void* raw)
 	{
-		if (hoverHalf == 1) {
+		BMessenger* target = static_cast<BMessenger*>(raw);
+		if (target != NULL) {
 			BString tip("Control Center\n");
 			BString net;
 			_ReadNetworkSummary(net);
@@ -528,7 +562,47 @@ private:
 			BString bat;
 			if (_ReadBatterySummary(bat))
 				tip << " · " << bat;
-			SetToolTip(tip.String());
+			BMessage reply(kMsgControlTipReady);
+			reply.AddString("tip", tip);
+			if (target->IsValid())
+				target->SendMessage(&reply, static_cast<BHandler*>(NULL), kTrayIpcTimeout);
+			delete target;
+		}
+		gTipRefreshInFlight.store(false, std::memory_order_release);
+		return 0;
+	}
+
+	void _TriggerAsyncControlTipRefresh()
+	{
+		bigtime_t now = system_time();
+		if (fLastTipRefresh > 0 && (now - fLastTipRefresh) < 5000000LL)
+			return;
+		bool expected = false;
+		if (!gTipRefreshInFlight.compare_exchange_strong(expected, true,
+				std::memory_order_acq_rel)) {
+			return;
+		}
+		BMessenger* target = new(std::nothrow) BMessenger(this);
+		if (target == NULL || !target->IsValid()) {
+			delete target;
+			gTipRefreshInFlight.store(false, std::memory_order_release);
+			return;
+		}
+		thread_id tid = spawn_thread(_ControlTipWorker, "renku_tray_tip",
+			B_LOW_PRIORITY, target);
+		if (tid < 0 || resume_thread(tid) != B_OK) {
+			if (tid >= 0)
+				kill_thread(tid);
+			delete target;
+			gTipRefreshInFlight.store(false, std::memory_order_release);
+		}
+	}
+
+	void _UpdateToolTip(int hoverHalf)
+	{
+		if (hoverHalf == 1) {
+			SetToolTip(fCachedControlTip.String());
+			_TriggerAsyncControlTipRefresh();
 		} else if (hoverHalf == 2) {
 			BString tip("Notification Center\n");
 			if (fDnd) {
@@ -570,20 +644,11 @@ private:
 		BMessage req(subscribe ? kNotifSubscribe : kNotifUnsubscribe);
 		req.AddMessenger("target", BMessenger(this));
 		if (subscribe) {
-			BMessage reply;
-			if (server.SendMessage(&req, &reply, 200000, 200000) == B_OK) {
-				bool dnd = false;
-				int32 unread = 0;
-				int64 until = 0;
-				if (reply.FindBool("dnd", &dnd) == B_OK)
-					fDnd = dnd;
-				if (reply.FindInt64("dnd_until", &until) == B_OK)
-					fDndUntil = until;
-				if (reply.FindInt32("unread_count", &unread) == B_OK)
-					fUnreadCount = unread > 0 ? unread : 0;
-			}
+			// Non-blocking async subscription: reply arrives asynchronously as
+			// B_REPLY in MessageReceived(), never blocking Deskbar's window thread.
+			server.SendMessage(&req, static_cast<BHandler*>(this), kTrayIpcTimeout);
 		} else {
-			server.SendMessage(&req);
+			server.SendMessage(&req, static_cast<BHandler*>(NULL), kTrayIpcTimeout);
 		}
 	}
 
@@ -610,7 +675,7 @@ private:
 			req.AddBool("dnd", enabled);
 			if (enabled && dndUntil > 0)
 				req.AddInt64("dnd_until", dndUntil);
-			server.SendMessage(&req);
+			server.SendMessage(&req, static_cast<BHandler*>(NULL), kTrayIpcTimeout);
 		}
 	}
 
@@ -639,19 +704,51 @@ private:
 
 	void _OpenPluginsFolder()
 	{
-		const char* base = "/boot/home/config/non-packaged/add-ons/RenkuShell";
-		create_directory(base, 0755);
-		BString sub;
-		sub.SetToFormat("%s/ControlCenter", base);
-		create_directory(sub.String(), 0755);
-		sub.SetToFormat("%s/Today", base);
-		create_directory(sub.String(), 0755);
-		sub.SetToFormat("%s/Notifications", base);
-		create_directory(sub.String(), 0755);
+		if (be_roster == NULL)
+			return;
+		BPath basePath;
+		if (find_directory(B_USER_NONPACKAGED_ADDONS_DIRECTORY, &basePath) != B_OK)
+			return;
+		if (basePath.Append("RenkuShell") != B_OK)
+			return;
 
-		entry_ref ref;
-		if (get_ref_for_path(base, &ref) == B_OK && be_roster != NULL)
-			be_roster->Launch(&ref);
+		create_directory(basePath.Path(), 0700);
+		struct stat st;
+		memset(&st, 0, sizeof(st));
+		if (lstat(basePath.Path(), &st) != 0 || !S_ISDIR(st.st_mode))
+			return;
+
+		static const char* const kSubdirs[] = { "ControlCenter", "Today", "Notifications" };
+		for (size_t i = 0; i < sizeof(kSubdirs) / sizeof(kSubdirs[0]); ++i) {
+			BPath sub(basePath);
+			if (sub.Append(kSubdirs[i]) == B_OK)
+				create_directory(sub.Path(), 0700);
+		}
+
+		const char* argv[1] = { basePath.Path() };
+		be_roster->Launch("application/x-vnd.Be-TRAK", 1, argv);
+	}
+
+	static BMenuItem* _AddMenuItem(BMenu* menu, const char* label, uint32 what,
+		bool marked = false)
+	{
+		if (menu == NULL)
+			return NULL;
+		BMessage* msg = new(std::nothrow) BMessage(what);
+		if (msg == NULL)
+			return NULL;
+		BMenuItem* item = new(std::nothrow) BMenuItem(label, msg);
+		if (item == NULL) {
+			delete msg;
+			return NULL;
+		}
+		if (marked)
+			item->SetMarked(true);
+		if (!menu->AddItem(item)) {
+			delete item;
+			return NULL;
+		}
+		return item;
 	}
 
 	void _ShowContextMenu(BPoint screenWhere)
@@ -660,40 +757,27 @@ private:
 		if (menu == NULL)
 			return;
 		menu->SetAsyncAutoDestruct(true);
-		menu->AddItem(new BMenuItem("Control Center",
-			new BMessage(kMsgOpenControlCenter)));
-		menu->AddItem(new BMenuItem("Notification Center",
-			new BMessage(kMsgOpenNotificationCenter)));
-		menu->AddItem(new BMenuItem("Customize Control Center…",
-			new BMessage(kMsgCustomizeControls)));
+		_AddMenuItem(menu, "Control Center", kMsgOpenControlCenter);
+		_AddMenuItem(menu, "Notification Center", kMsgOpenNotificationCenter);
+		_AddMenuItem(menu, "Customize Control Center…", kMsgCustomizeControls);
 		menu->AddSeparatorItem();
 
 		BMenu* dndMenu = new(std::nothrow) BMenu("Do Not Disturb");
 		if (dndMenu != NULL) {
-			dndMenu->AddItem(new BMenuItem("For 1 Hour",
-				new BMessage(kMsgDndOneHour)));
-			dndMenu->AddItem(new BMenuItem("Until Evening (19:00)",
-				new BMessage(kMsgDndUntilEvening)));
-			BMenuItem* indef = new BMenuItem("Until Turned Off",
-				new BMessage(kMsgDndIndefinite));
-			if (fDnd && fDndUntil <= 0)
-				indef->SetMarked(true);
-			dndMenu->AddItem(indef);
+			_AddMenuItem(dndMenu, "For 1 Hour", kMsgDndOneHour);
+			_AddMenuItem(dndMenu, "Until Evening (19:00)", kMsgDndUntilEvening);
+			_AddMenuItem(dndMenu, "Until Turned Off", kMsgDndIndefinite,
+				fDnd && fDndUntil <= 0);
 			dndMenu->AddSeparatorItem();
-			BMenuItem* offItem = new BMenuItem("Turn Off",
-				new BMessage(kMsgDndOff));
-			if (!fDnd)
-				offItem->SetMarked(true);
-			dndMenu->AddItem(offItem);
+			_AddMenuItem(dndMenu, "Turn Off", kMsgDndOff, !fDnd);
 			dndMenu->SetTargetForItems(this);
-			menu->AddItem(dndMenu);
+			if (!menu->AddItem(dndMenu))
+				delete dndMenu;
 		}
 
 		menu->AddSeparatorItem();
-		menu->AddItem(new BMenuItem("Open Plugins Folder",
-			new BMessage(kMsgOpenPluginsFolder)));
-		menu->AddItem(new BMenuItem("Remove from Deskbar",
-			new BMessage(kMsgRemoveFromDeskbar)));
+		_AddMenuItem(menu, "Open Plugins Folder", kMsgOpenPluginsFolder);
+		_AddMenuItem(menu, "Remove from Deskbar", kMsgRemoveFromDeskbar);
 		menu->SetTargetForItems(this);
 		menu->Go(screenWhere, true, true, true);
 	}
@@ -705,6 +789,8 @@ private:
 	int32		fIconSize;
 	BBitmap*	fControlIcon;
 	BBitmap*	fNotifIcon;
+	BString		fCachedControlTip;
+	bigtime_t	fLastTipRefresh;
 };
 
 

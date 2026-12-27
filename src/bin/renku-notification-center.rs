@@ -58,6 +58,7 @@ struct NotificationCenterView {
     app_icons: HashMap<String, Option<Arc<RenderImage>>>,
     expanded_groups: HashSet<String>,
     scrollbar: ScrollBarState,
+    reload_gen: u64,
     focus_handle: FocusHandle,
     opened_at: Instant,
     drawer_height: f32,
@@ -213,6 +214,13 @@ impl NotificationCenterView {
                     last_widget_sync = Instant::now();
                 }
 
+                let existing_entries = if events.intersects(SystemEvents::WIDGETS) {
+                    weak.read_with(cx, |this, _| this.snapshot.entries.clone())
+                        .ok()
+                } else {
+                    None
+                };
+
                 let bg = cx.background_executor().spawn(async move {
                     let status = bridge::query_status();
                     let today = if refresh_widgets {
@@ -220,9 +228,12 @@ impl NotificationCenterView {
                     } else {
                         None
                     };
-                    (status, today)
+                    let custom = existing_entries
+                        .as_deref()
+                        .map(plugins::customize_notifications);
+                    (status, today, custom)
                 });
-                let (mut incoming_status, incoming_today) = bg.await;
+                let (mut incoming_status, incoming_today, incoming_custom) = bg.await;
 
                 let alive = weak
                     .update(cx, |this, cx| {
@@ -240,13 +251,11 @@ impl NotificationCenterView {
                                 &HashSet::new(),
                             );
                         }
-                        if events.intersects(SystemEvents::WIDGETS) {
-                            let updated_custom =
-                                plugins::customize_notifications(&this.snapshot.entries);
-                            if updated_custom != this.customized {
-                                this.customized = updated_custom;
-                                widgets_changed = true;
-                            }
+                        if let Some(updated_custom) = incoming_custom
+                            && updated_custom != this.customized
+                        {
+                            this.customized = updated_custom;
+                            widgets_changed = true;
                         }
                         if diff.changed || widgets_changed || clock_changed {
                             cx.notify();
@@ -282,6 +291,7 @@ impl NotificationCenterView {
             app_icons,
             expanded_groups: HashSet::new(),
             scrollbar: ScrollBarState::new(),
+            reload_gen: 0,
             focus_handle,
             opened_at: Instant::now(),
             drawer_height,
@@ -290,66 +300,132 @@ impl NotificationCenterView {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        self.snapshot = bridge::query_notifications();
-        self.customized = plugins::customize_notifications(&self.snapshot.entries);
-        self.today_widgets = plugins::load_today_widgets();
-        self.status = bridge::query_status();
-        for e in &self.snapshot.entries {
-            let sig = e.source_sig.trim();
-            if !sig.is_empty() && !self.app_icons.contains_key(sig) {
-                self.app_icons
-                    .insert(sig.to_string(), load_icon_render_image(sig, 24));
+        self.reload_gen = self.reload_gen.wrapping_add(1);
+        let gen_token = self.reload_gen;
+        let cached_sigs: HashSet<String> = self.app_icons.keys().cloned().collect();
+        let bg = cx.background_executor().spawn(async move {
+            let snapshot = bridge::query_notifications();
+            let customized = plugins::customize_notifications(&snapshot.entries);
+            let today_widgets = plugins::load_today_widgets();
+            let status = bridge::query_status();
+            let mut new_icons = Vec::new();
+            let mut seen = cached_sigs;
+            for e in &snapshot.entries {
+                let sig = e.source_sig.trim();
+                if !sig.is_empty() && seen.insert(sig.to_string()) {
+                    new_icons.push((sig.to_string(), load_icon_render_image(sig, 24)));
+                }
             }
-        }
-        if self.snapshot.unread_count > 0 {
-            let _ = bridge::mark_notifications_read();
-        }
-        cx.notify();
+            if snapshot.unread_count > 0 {
+                let _ = bridge::mark_notifications_read();
+            }
+            (snapshot, customized, today_widgets, status, new_icons)
+        });
+        cx.spawn(async move |weak, cx| {
+            let (snapshot, customized, today_widgets, mut status, new_icons) = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.reload_gen != gen_token {
+                    return;
+                }
+                status.dark_mode = this.theme.is_dark();
+                this.snapshot = snapshot;
+                this.customized = customized;
+                this.today_widgets = today_widgets;
+                this.status = status;
+                for (sig, icon) in new_icons {
+                    this.app_icons.insert(sig, icon);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn apply_dnd_preset(&mut self, preset: DndPreset, cx: &mut Context<Self>) {
         let now = current_unix_secs();
         let (h, m) = bridge::current_local_hm();
         let (enabled, until) = compute_dnd_until(preset, now, h, m);
-        let _ = bridge::set_dnd_until(enabled, until);
         self.snapshot.dnd = enabled;
         self.snapshot.dnd_until = until;
         self.status.dnd_enabled = enabled;
         self.status.dnd_until = until;
         self.show_dnd_presets = false;
         cx.notify();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = bridge::set_dnd_until(enabled, until);
+            })
+            .detach();
     }
 
     fn dismiss_group(&mut self, group: String, cx: &mut Context<Self>) {
-        let _ = bridge::dismiss_group(&group);
         self.snapshot.entries.retain(|e| e.group != group);
-        self.customized = plugins::customize_notifications(&self.snapshot.entries);
+        self.customized.entries.retain(|e| e.group != group);
         self.expanded_groups.remove(&group);
+        self.reload_gen = self.reload_gen.wrapping_add(1);
+        let gen_token = self.reload_gen;
+        let entries_snapshot = self.snapshot.entries.clone();
         cx.notify();
+        let bg = cx.background_executor().spawn(async move {
+            let _ = bridge::dismiss_group(&group);
+            plugins::customize_notifications(&entries_snapshot)
+        });
+        cx.spawn(async move |weak, cx| {
+            let customized = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.reload_gen == gen_token {
+                    this.customized = customized;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn mute_app(&mut self, app_key: String, cx: &mut Context<Self>) {
         if app_key.is_empty() {
             return;
         }
-        let _ = bridge::set_app_muted(&app_key, true, true);
         if !self.snapshot.muted_apps.contains(&app_key) {
             self.snapshot.muted_apps.push(app_key.clone());
         }
         self.snapshot
             .entries
             .retain(|e| e.source_sig != app_key && e.group != app_key);
-        self.customized = plugins::customize_notifications(&self.snapshot.entries);
+        self.customized
+            .entries
+            .retain(|e| e.source_sig != app_key && e.group != app_key);
+        self.reload_gen = self.reload_gen.wrapping_add(1);
+        let gen_token = self.reload_gen;
+        let entries_snapshot = self.snapshot.entries.clone();
         cx.notify();
+        let bg = cx.background_executor().spawn(async move {
+            let _ = bridge::set_app_muted(&app_key, true, true);
+            plugins::customize_notifications(&entries_snapshot)
+        });
+        cx.spawn(async move |weak, cx| {
+            let customized = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.reload_gen == gen_token {
+                    this.customized = customized;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn unmute_app(&mut self, app_key: String, cx: &mut Context<Self>) {
-        let _ = bridge::set_app_muted(&app_key, false, false);
         self.snapshot.muted_apps.retain(|a| a != &app_key);
         if self.snapshot.muted_apps.is_empty() {
             self.show_muted_view = false;
         }
         cx.notify();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = bridge::set_app_muted(&app_key, false, false);
+            })
+            .detach();
     }
 
     fn launch_notification(&mut self, id: i64, sig: String, cx: &mut Context<Self>) {
@@ -360,21 +436,29 @@ impl NotificationCenterView {
     }
 
     fn clear_all(&mut self, cx: &mut Context<Self>) {
-        let _ = bridge::clear_notifications();
         self.snapshot.entries.clear();
         self.customized = CustomizedNotifications::default();
         self.snapshot.unread_count = 0;
         self.expanded_groups.clear();
         self.scrollbar.offset = 0;
         cx.notify();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = bridge::clear_notifications();
+            })
+            .detach();
     }
 
     fn dismiss_entry(&mut self, id: i64, cx: &mut Context<Self>) {
-        let _ = bridge::dismiss_notification(id);
         self.snapshot.entries.retain(|e| e.id != id);
         self.customized.entries.retain(|e| e.id != id);
         self.customized.styles.remove(&id);
         cx.notify();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = bridge::dismiss_notification(id);
+            })
+            .detach();
     }
 
     fn run_custom_action(
@@ -404,23 +488,24 @@ impl NotificationCenterView {
         cx.notify();
     }
 
-    fn trigger_today_widget(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(widget) = self.today_widgets.get(index) else {
+    fn trigger_today_widget(&mut self, widget_id: String, cx: &mut Context<Self>) {
+        let Some(widget) = self.today_widgets.iter().find(|w| w.id == widget_id) else {
             return;
         };
         let path = widget.plugin_path.clone();
+        let surface = widget.surface;
         let action_id = if widget.kind == ControlWidgetKind::Toggle {
             "toggle"
         } else {
             "trigger"
         };
-        let bg = cx
-            .background_executor()
-            .spawn(async move { plugins::invoke_widget_action(&path, action_id, None) });
+        let bg = cx.background_executor().spawn(async move {
+            plugins::invoke_widget_action_with_surface(&path, action_id, None, surface)
+        });
         cx.spawn(async move |weak, cx| {
             if let Some(updated) = bg.await {
                 let _ = weak.update(cx, |this, cx| {
-                    if let Some(slot) = this.today_widgets.get_mut(index) {
+                    if let Some(slot) = this.today_widgets.iter_mut().find(|w| w.id == widget_id) {
                         *slot = updated;
                         cx.notify();
                     }
@@ -893,6 +978,7 @@ impl Render for NotificationCenterView {
                 let icon_fg = if widget.active { w_on_accent } else { card_text };
                 let badge_px = (m.plain_font * 1.9).round().clamp(24.0, 32.0);
                 let glyph_px = (badge_px * 0.62).round() as u32;
+                let wid = widget.id.clone();
 
                 let mut widget_card = div()
                     .id(("nc-today-widget", w_idx))
@@ -908,7 +994,7 @@ impl Render for NotificationCenterView {
                     .flex_col()
                     .gap(px(5.0))
                     .on_click(cx.listener(move |this, _ev, _win, cx| {
-                        this.trigger_today_widget(w_idx, cx);
+                        this.trigger_today_widget(wid.clone(), cx);
                     }));
 
                 let mut top = div()
@@ -1513,6 +1599,10 @@ fn main() {
     let platform_for_run = platform.clone();
     let app = Application::with_platform(platform);
     app.run(move |cx: &mut App| {
+        cx.on_app_quit(|_| async {
+            bridge::system_watcher_stop();
+        })
+        .detach();
         let theme = HaikuTheme::from_system();
         let catalog = Catalog::from_system_locale();
         let layout = bridge::query_desktop_layout(scale_factor);
@@ -1526,7 +1616,6 @@ fn main() {
             height,
         } = compute_drawer_rect_sized(layout, drawer_w, drawer_max_h);
 
-        platform_for_run.set_next_window_flags(shell_popover_window_flags());
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(x), px(y)),
@@ -1537,19 +1626,20 @@ fn main() {
             ..Default::default()
         };
 
-        cx.open_window(options, move |window, cx| {
-            cx.new(|cx| {
-                NotificationCenterView::new(
-                    theme,
-                    catalog,
-                    height,
-                    !keep_open,
-                    preview_sample,
-                    window,
-                    cx,
-                )
+        platform_for_run
+            .open_window_with_flags(shell_popover_window_flags(), options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    NotificationCenterView::new(
+                        theme,
+                        catalog,
+                        height,
+                        !keep_open,
+                        preview_sample,
+                        window,
+                        cx,
+                    )
+                })
             })
-        })
-        .detach();
+            .detach();
     });
 }

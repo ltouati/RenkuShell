@@ -11,6 +11,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="${VERSION:-0.1.0}"
+if [[ ! "$VERSION" =~ ^[0-9A-Za-z._~-]+$ ]]; then
+  echo "Error: invalid VERSION '$VERSION'" >&2
+  exit 1
+fi
 HAIKU_BUILD="${HAIKU_BUILD:-/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64}"
 SYSROOT="${HAIKU_SYSROOT:-$HAIKU_BUILD/cross-tools-x86_64/sysroot}"
 CROSS_CXX="${CROSS_CXX:-$HAIKU_BUILD/cross-tools-x86_64/bin/x86_64-unknown-haiku-g++}"
@@ -62,7 +66,7 @@ INC="$SYSROOT/boot/system/develop/headers"
   --sysroot="$SYSROOT" \
   -shared -fPIC -O2 -Wall -Wextra -Werror -fno-exceptions -Wl,--no-undefined \
   -I"$INC" -I"$INC/os" -I"$INC/os/app" -I"$INC/os/interface" \
-  -I"$INC/os/net" -I"$INC/os/storage" -I"$INC/os/support" \
+  -I"$INC/os/kernel" -I"$INC/os/net" -I"$INC/os/storage" -I"$INC/os/support" \
   "$ROOT_DIR/tray/RenkuShellTray.cpp" \
   -L"$SYSROOT/boot/system/develop/lib" \
   -lbe -lbnetapi -lnetwork -lroot \
