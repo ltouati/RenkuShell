@@ -629,63 +629,56 @@ impl Render for ControlCenterView {
                                     .child(SharedString::from(ns_label_str)),
                             )
                     }),
+            );
+
+        let cast_tile = div()
+            .id("cc-cast-tile")
+            .cursor_pointer()
+            .w(px(42.0))
+            .flex_shrink_0()
+            .rounded(px(12.0))
+            .bg(rgb(card_bg))
+            .hover(|s| s.bg(rgb(btn_hover)))
+            .border_1()
+            .border_color(rgb(card_border))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    this.open_app("/boot/system/apps/RenkuCast", cx);
+                }),
             )
             .child(
                 div()
-                    .id("cc-cast-tile")
-                    .cursor_pointer()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .px(px(4.0))
-                    .py(px(7.0))
-                    .rounded(px(10.0))
-                    .bg(rgb(card_bg))
-                    .hover(|s| s.bg(rgb(btn_hover)))
-                    .border_1()
-                    .border_color(rgb(card_border))
+                    .w(px((icon_md as f32 + 12.0).max(28.0)))
+                    .h(px((icon_md as f32 + 12.0).max(28.0)))
+                    .rounded_full()
+                    .bg(rgb(if is_dark { 0x353944 } else { 0xe4e8f0 }))
                     .flex()
-                    .flex_col()
-                    .justify_center()
                     .items_center()
-                    .gap(px(4.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _ev, _win, cx| {
-                            cx.stop_propagation();
-                            this.open_app("/boot/system/apps/RenkuCast", cx);
-                        }),
-                    )
+                    .justify_center()
                     .child(
-                        div()
-                            .w(px((icon_md as f32 + 10.0).max(26.0)))
-                            .h(px((icon_md as f32 + 10.0).max(26.0)))
-                            .rounded_full()
-                            .bg(rgb(if is_dark { 0x353944 } else { 0xe4e8f0 }))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                img(icon_image(
-                                    ShellIcon::ScreenMirroring,
-                                    icon_md,
-                                    panel_text,
-                                    if is_dark { 0x353944 } else { 0xe4e8f0 },
-                                ))
-                                .w(px(icon_md as f32))
-                                .h(px(icon_md as f32)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .max_w_full()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(tile_label_sz))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(panel_text))
-                            .child(SharedString::from("Cast")),
+                        img(icon_image(
+                            ShellIcon::ScreenMirroring,
+                            icon_md,
+                            panel_text,
+                            if is_dark { 0x353944 } else { 0xe4e8f0 },
+                        ))
+                        .w(px(icon_md as f32))
+                        .h(px(icon_md as f32)),
                     ),
             );
+
+        let dnd_and_cast_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .gap(px(gap_sm))
+            .child(div().flex_1().min_w(px(0.0)).child(dnd_tile))
+            .child(cast_tile);
 
         let top_grid = div()
             .w_full()
@@ -700,7 +693,7 @@ impl Render for ControlCenterView {
                     .flex()
                     .flex_col()
                     .gap(px(gap_sm))
-                    .child(dnd_tile)
+                    .child(dnd_and_cast_row)
                     .child(quick_tiles),
             );
 
