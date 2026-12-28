@@ -649,7 +649,7 @@ impl Render for ControlCenterView {
                 MouseButton::Left,
                 cx.listener(|this, _ev, _win, cx| {
                     cx.stop_propagation();
-                    this.open_app("/boot/system/apps/RenkuCast", cx);
+                    this.open_app("/boot/system/apps/Cast", cx);
                 }),
             )
             .child(
