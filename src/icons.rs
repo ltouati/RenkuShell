@@ -43,6 +43,7 @@ pub enum ShellIcon {
     Warning,
     Terminal,
     Mail,
+    ScreenMirroring,
 }
 
 impl ShellIcon {
@@ -69,6 +70,7 @@ impl ShellIcon {
             "warning" | "alert" | "error" => Self::Warning,
             "terminal" | "code" | "build" | "cli" => Self::Terminal,
             "mail" | "message" | "chat" => Self::Mail,
+            "cast" | "airplay" | "mirror" | "screen_mirroring" => Self::ScreenMirroring,
             _ => Self::Bolt,
         }
     }
@@ -313,6 +315,7 @@ pub fn draw_icon_canvas(icon: ShellIcon, size_px: u32, fg: u32, bg: u32) -> AaCa
         ShellIcon::Warning => draw_warning(&mut c, s, fg),
         ShellIcon::Terminal => draw_terminal(&mut c, s, fg),
         ShellIcon::Mail => draw_mail(&mut c, s, fg),
+        ShellIcon::ScreenMirroring => draw_screen_mirroring(&mut c, s, fg, bg),
     }
 
     c
@@ -766,6 +769,42 @@ fn draw_mail(c: &mut AaCanvas, s: f32, fg: u32) {
     c.stroke_line(s * 0.84, s * 0.27, s * 0.50, s * 0.56, stroke, fg);
 }
 
+/// Draws the macOS Control Center Screen Mirroring / Cast glyph: two crisp
+/// overlapping rounded display rectangles (back top-left, front bottom-right
+/// with a clean background knockout so the overlap reads effortlessly).
+fn draw_screen_mirroring(c: &mut AaCanvas, s: f32, fg: u32, bg: u32) {
+    let stroke = (s * 0.095).max(1.3);
+    let r = (s * 0.12).max(1.6);
+    // Back rounded rectangle (top-left)
+    stroke_rounded_rect(
+        c,
+        RoundedRectSpec {
+            x0: s * 0.13,
+            y0: s * 0.16,
+            x1: s * 0.67,
+            y1: s * 0.62,
+            radius: r,
+            width: stroke,
+            color: fg,
+        },
+    );
+    // Knockout interior of front rectangle so back frame doesn't bleed through
+    fill_rect(c, s * 0.33, s * 0.38, s * 0.87, s * 0.84, bg);
+    // Front rounded rectangle (bottom-right)
+    stroke_rounded_rect(
+        c,
+        RoundedRectSpec {
+            x0: s * 0.33,
+            y0: s * 0.38,
+            x1: s * 0.87,
+            y1: s * 0.84,
+            radius: r,
+            width: stroke,
+            color: fg,
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,6 +855,7 @@ mod tests {
             ShellIcon::Warning,
             ShellIcon::Terminal,
             ShellIcon::Mail,
+            ShellIcon::ScreenMirroring,
         ];
         for icon in icons {
             let canvas = draw_icon_canvas(icon, 20, 0xffffff, 0x336698);
