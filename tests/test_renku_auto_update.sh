@@ -226,6 +226,12 @@ printf 'hey %s\n' "$*" >> "${MOCK_LOG_DIR:?}/actions.log"
 MOCK_HEY
   chmod 0755 "$sb/bin/hey"
 
+  cat >"$sb/bin/launch_roster" <<'MOCK_LAUNCH_ROSTER'
+#!/usr/bin/env bash
+printf 'launch_roster %s\n' "$*" >> "${MOCK_LOG_DIR:?}/actions.log"
+MOCK_LAUNCH_ROSTER
+  chmod 0755 "$sb/bin/launch_roster"
+
   # Mirrors real Haiku src/bin/notify.cpp: rejects bare `--` as an unrecognized option!
   cat >"$sb/bin/notify" <<'MOCK_NOTIFY'
 #!/usr/bin/env bash
@@ -288,6 +294,9 @@ seed_all_releases() {
   seed_release "$sb" "ltouati/RenkuCast" "v0.1.0" "renku_cast" "cast-0.1.0"
   seed_release "$sb" "ltouati/RenkuCapture" "v0.1.0" "renku_capture" "capture-0.1.0"
   seed_release "$sb" "ltouati/RenkuConsole" "v0.1.0" "renku_console" "console-0.1.0"
+  seed_release "$sb" "ltouati/RenkuNotes" "v0.1.1" "renku_notes" "notes-0.1.1"
+  seed_release "$sb" "ltouati/RenkuAirPrint" "v0.1.0" "renku_airprint" "airprint-0.1.0"
+  seed_release "$sb" "ltouati/RenkuMdns" "v0.1.0" "renku_mdns" "mdns-0.1.0"
 }
 
 run_updater() {
@@ -390,6 +399,9 @@ touch "$SB/pkgs/renku_preview-0.1.0-1-x86_64.hpkg"
 touch "$SB/pkgs/renku_cast-0.1.0-1-x86_64.hpkg"
 touch "$SB/pkgs/renku_capture-0.1.0-1-x86_64.hpkg"
 touch "$SB/pkgs/renku_console-0.1.0-1-x86_64.hpkg"
+touch "$SB/pkgs/renku_notes-0.1.1-1-x86_64.hpkg"
+touch "$SB/pkgs/renku_airprint-0.1.0-1-x86_64.hpkg"
+touch "$SB/pkgs/renku_mdns-0.1.0-1-x86_64.hpkg"
 OUT="$(run_updater "$SB")"
 assert_contains "$OUT" "ahead" "reports newer local renku_spotlight as ahead"
 if [[ ! -f "$SB/logs/pkgman.log" ]]; then
@@ -593,6 +605,26 @@ if [[ ! -d "$SB/state/auto-update.lock" ]]; then
 else
   fail "SIGTERM left stale lock dir behind"
 fi
+
+echo "=== Test 15: New desktop & service components (notes, airprint, mdns) ==="
+SB="$(setup_sandbox)"; ALL_SANDBOXES+=("$SB")
+seed_all_releases "$SB"
+touch "$SB/pkgs/renku_notes-0.1.0-1-x86_64.hpkg"
+OUT="$(run_updater "$SB" --only notes,airprint,mdns)"
+PKGMAN_LINE="$(cat "$SB/logs/pkgman.log")"
+assert_contains "$PKGMAN_LINE" "renku_notes-0.1.1-1-x86_64.hpkg" "upgrades renku_notes to 0.1.1"
+assert_contains "$PKGMAN_LINE" "renku_airprint-0.1.0-1-x86_64.hpkg" "installs renku_airprint 0.1.0"
+assert_contains "$PKGMAN_LINE" "renku_mdns-0.1.0-1-x86_64.hpkg" "installs renku_mdns 0.1.0"
+assert_eq "$(cat "$SB/state/auto-update-notes.tag")" "v0.1.1" "records notes state tag"
+assert_eq "$(cat "$SB/state/auto-update-airprint.tag")" "v0.1.0" "records airprint state tag"
+assert_eq "$(cat "$SB/state/auto-update-mdns.tag")" "v0.1.0" "records mdns state tag"
+ACTIONS="$(cat "$SB/logs/actions.log")"
+assert_contains "$ACTIONS" "launch_roster restart renku_mdnsd" "restarts renku_mdnsd service on mdns update"
+assert_contains "$ACTIONS" "launch_roster restart renku_airprintd" "restarts renku_airprintd service on airprint update"
+BOGUS_ERR="$(run_updater "$SB" --only bogus 2>&1 || true)"
+assert_contains "$BOGUS_ERR" "notes" "unknown component error lists notes"
+assert_contains "$BOGUS_ERR" "airprint" "unknown component error lists airprint"
+assert_contains "$BOGUS_ERR" "mdns" "unknown component error lists mdns"
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"

@@ -2,9 +2,10 @@
 # Copyright 2026, RenkuOS Contributors.
 # SPDX-License-Identifier: MIT
 #
-# Auto-update RenkuOS desktop .hpkg packages (RenkuDeskbar, RenkuShell,
-# RenkuMissionControl, RenkuSpotLight, RenkuQuickLook) from GitHub Releases,
-# and optionally delegate to `rsl-auto-update` for Virtualization/RSL/Venus.
+# Auto-update RenkuOS desktop & service .hpkg packages (RenkuDeskbar, RenkuShell,
+# RenkuMissionControl, RenkuSpotLight, RenkuQuickLook, RenkuPreview, RenkuCast,
+# RenkuCapture, RenkuConsole, RenkuNotes, RenkuAirPrint, RenkuMdns) from GitHub
+# Releases, and optionally delegate to `rsl-auto-update` for Virtualization/RSL/Venus.
 #
 # Dependencies: bash, curl, sha256sum, pkgman, grep, sed, awk (all built into RenkuOS).
 
@@ -40,7 +41,19 @@ COMPONENT_SPECS=(
     "cast|${RENKU_CAST_REPO:-ltouati/RenkuCast}|renku_cast|RenkuCast|cast"
     "capture|${RENKU_CAPTURE_REPO:-ltouati/RenkuCapture}|renku_capture|RenkuCapture|capture"
     "console|${RENKU_CONSOLE_REPO:-ltouati/RenkuConsole}|renku_console|RenkuConsole|console"
+    "notes|${RENKU_NOTES_REPO:-ltouati/RenkuNotes}|renku_notes|RenkuNotes|notes"
+    "airprint|${RENKU_AIRPRINT_REPO:-ltouati/RenkuAirPrint}|renku_airprint|RenkuAirPrint|airprint"
+    "mdns|${RENKU_MDNS_REPO:-ltouati/RenkuMdns}|renku_mdns|RenkuMdns|mdns"
 )
+
+valid_component_ids_csv() {
+    local csv="" spec cid
+    for spec in "${COMPONENT_SPECS[@]}"; do
+        cid="${spec%%|*}"
+        csv="${csv:+${csv},}${cid}"
+    done
+    printf '%s\n' "$csv"
+}
 
 CHECK_ONLY=0
 FORCE=0
@@ -55,13 +68,16 @@ ACTION="run"
 INSTALL_DAEMON_INTERVAL=1800
 
 usage() {
-    cat <<'EOF'
+    local valid_csv
+    valid_csv="$(valid_component_ids_csv)"
+    cat <<EOF
 Usage: renku-auto-update [options]
 
-Checks GitHub Releases for all RenkuOS desktop packages (RenkuDeskbar,
-RenkuShell, RenkuMissionControl, RenkuSpotLight, RenkuQuickLook), verifies
-SHA-256 checksums, installs updates atomically via `pkgman install -R -y`,
-and cleanly restarts RenkuDeskbar + re-registers RenkuShellTray when updated.
+Checks GitHub Releases for all RenkuOS desktop & service packages (RenkuDeskbar,
+RenkuShell, RenkuMissionControl, RenkuSpotLight, RenkuQuickLook, RenkuPreview,
+RenkuCast, RenkuCapture, RenkuConsole, RenkuNotes, RenkuAirPrint, RenkuMdns),
+verifies SHA-256 checksums, installs updates atomically via \`pkgman install -R -y\`,
+and cleanly restarts updated desktop/launch services.
 
 Options:
   --check                     Check for updates without downloading or installing
@@ -69,10 +85,9 @@ Options:
   --installed-only            Only update components already installed (default in --daemon mode)
   --install-missing           Also install missing components in --daemon mode
   --only <csv>                Limit to comma-separated components:
-                              deskbar,shell,mission-control,spotlight,quicklook,
-                              preview,cast,capture,console
+                              ${valid_csv}
   --with-rsl, --all           Also invoke rsl-auto-update (Virtualization Kit, RSL, Venus)
-  --no-restart                Do not restart RenkuDeskbar or re-register RenkuShellTray
+  --no-restart                Do not restart RenkuDeskbar, RenkuShellTray, or launch services
   --daemon [seconds]          Run continuously every N seconds (default: 1800, min: 60)
   --install-daemon [seconds]  Install user launch_daemon auto-update service (default: 1800s)
   --uninstall-daemon          Remove user launch_daemon auto-update service
@@ -268,7 +283,7 @@ if [[ -n "$ONLY_CSV" ]]; then
             fi
         done
         if [[ "$matched" -eq 0 ]]; then
-            echo "Error: unknown component '${req}' (valid: deskbar,shell,mission-control,spotlight,quicklook)" >&2
+            echo "Error: unknown component '${req}' (valid: $(valid_component_ids_csv))" >&2
             exit 2
         fi
     done
@@ -610,12 +625,21 @@ quit_app_if_running() {
     fi
 }
 
+restart_launch_service() {
+    local svc="$1"
+    if command -v launch_roster >/dev/null 2>&1; then
+        launch_roster restart "$svc" >/dev/null 2>&1 || true
+    fi
+}
+
 restart_updated_services() {
     local deskbar_updated="$1"
     local shell_updated="$2"
     local mc_updated="$3"
     local spotlight_updated="$4"
     local quicklook_updated="$5"
+    local mdns_updated="$6"
+    local airprint_updated="$7"
 
     if [[ "$NO_RESTART" -eq 1 ]]; then
         log "Skipping service restart (--no-restart)."
@@ -634,6 +658,12 @@ restart_updated_services() {
     fi
     if [[ "$quicklook_updated" -eq 1 ]]; then
         quit_app_if_running "application/x-vnd.RenkuOS-QuickLook"
+    fi
+    if [[ "$mdns_updated" -eq 1 ]]; then
+        restart_launch_service "renku_mdnsd"
+    fi
+    if [[ "$airprint_updated" -eq 1 ]]; then
+        restart_launch_service "renku_airprintd"
     fi
 
     local wait_secs=0
@@ -728,6 +758,8 @@ run_once() {
     local mc_updated=0
     local spotlight_updated=0
     local quicklook_updated=0
+    local mdns_updated=0
+    local airprint_updated=0
 
     local spec cid repo prefix display group
     for spec in "${COMPONENT_SPECS[@]}"; do
@@ -797,6 +829,8 @@ run_once() {
             mission-control) mc_updated=1 ;;
             spotlight) spotlight_updated=1 ;;
             quicklook) quicklook_updated=1 ;;
+            mdns) mdns_updated=1 ;;
+            airprint) airprint_updated=1 ;;
         esac
     done
 
@@ -821,7 +855,7 @@ run_once() {
                 summary="${summary:+${summary}, }${lbl}"
             done
             log "Updated: ${summary}"
-            restart_updated_services "$deskbar_updated" "$shell_updated" "$mc_updated" "$spotlight_updated" "$quicklook_updated"
+            restart_updated_services "$deskbar_updated" "$shell_updated" "$mc_updated" "$spotlight_updated" "$quicklook_updated" "$mdns_updated" "$airprint_updated"
             notify_user "Updated: ${summary}"
         else
             log "ERROR: pkgman install failed; leaving state tags unchanged."
