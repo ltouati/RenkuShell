@@ -16,7 +16,7 @@ STATE_DIR="${RENKU_UPDATE_STATE_DIR:-/boot/home/config/settings/renku-auto-updat
 PKG_DIR="${RENKU_PKG_DIR:-/boot/system/packages}"
 USER_PKG_DIR="${RENKU_USER_PKG_DIR:-/boot/home/config/packages}"
 LAUNCH_DIR="${RENKU_LAUNCH_DIR:-/boot/home/config/settings/launch}"
-DESKBAR_BIN="${RENKU_DESKBAR_BIN:-/boot/system/apps/RenkuDeskbar}"
+DESKBAR_BIN="${RENKU_DESKBAR_BIN:-/boot/system/apps/Deskbar}"
 SHELL_BIN="${RENKU_SHELL_BIN:-/boot/system/bin/renku-shell}"
 RSL_UPDATER_BIN="${RENKU_RSL_UPDATER_BIN:-}"
 RESTART_WAIT_SECS="${RENKU_RESTART_WAIT_SECS:-2}"
@@ -611,7 +611,7 @@ is_selected() {
 
 is_renku_deskbar_running() {
     ps 2>/dev/null | awk '
-        NR > 1 && ($1 ~ /(^|\/)RenkuDeskbar$/ || $1 ~ /(^|\/)renku-deskbar$/) {
+        NR > 1 && ($1 ~ /\/apps\/Deskbar$/ || $1 ~ /(^|\/)RenkuDeskbar$/ || $1 ~ /(^|\/)renku-deskbar$/) {
             found = 1
             exit
         }

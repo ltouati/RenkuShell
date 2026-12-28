@@ -52,7 +52,7 @@ pub fn default_shell_shortcuts(cc_bin: &str, nc_bin: &str) -> [ShortcutBinding; 
         ShortcutBinding {
             display_keys: "Alt+Shift+C",
             command: cc_bin.to_string(),
-            match_substr: "RenkuControlCenter",
+            match_substr: "ControlCenter",
             key_code: HAIKU_KEY_C,
             required_mods: required,
             forbidden_mods: forbidden,
@@ -60,7 +60,7 @@ pub fn default_shell_shortcuts(cc_bin: &str, nc_bin: &str) -> [ShortcutBinding; 
         ShortcutBinding {
             display_keys: "Alt+Shift+N",
             command: nc_bin.to_string(),
-            match_substr: "RenkuNotificationCenter",
+            match_substr: "NotificationCenter",
             key_code: HAIKU_KEY_N,
             required_mods: required,
             forbidden_mods: forbidden,
@@ -82,14 +82,14 @@ pub fn install_shell_shortcuts() -> Result<Vec<String>, String> {
         ));
     }
     let shortcuts_path_str = shortcuts_path.to_string_lossy().into_owned();
-    let cc_user = home.join("config/apps/RenkuControlCenter");
-    let nc_user = home.join("config/apps/RenkuNotificationCenter");
+    let cc_user = home.join("config/apps/ControlCenter");
+    let nc_user = home.join("config/apps/NotificationCenter");
     let cc = resolve_shell_binary(
-        "/boot/system/apps/RenkuControlCenter",
+        "/boot/system/apps/ControlCenter",
         &cc_user.to_string_lossy(),
     );
     let nc = resolve_shell_binary(
-        "/boot/system/apps/RenkuNotificationCenter",
+        "/boot/system/apps/NotificationCenter",
         &nc_user.to_string_lossy(),
     );
     let bindings = default_shell_shortcuts(&cc, &nc);
@@ -129,12 +129,12 @@ mod tests {
     #[test]
     fn defines_disjoint_alt_shift_c_and_n_shortcuts() {
         let bindings = default_shell_shortcuts(
-            "/boot/system/apps/RenkuControlCenter",
-            "/boot/system/apps/RenkuNotificationCenter",
+            "/boot/system/apps/ControlCenter",
+            "/boot/system/apps/NotificationCenter",
         );
         assert_eq!(bindings[0].display_keys, "Alt+Shift+C");
         assert_eq!(bindings[0].key_code, HAIKU_KEY_C);
-        assert_eq!(bindings[0].match_substr, "RenkuControlCenter");
+        assert_eq!(bindings[0].match_substr, "ControlCenter");
         assert_eq!(
             bindings[0].required_mods,
             HAIKU_MOD_COMMAND | HAIKU_MOD_SHIFT
@@ -143,7 +143,7 @@ mod tests {
 
         assert_eq!(bindings[1].display_keys, "Alt+Shift+N");
         assert_eq!(bindings[1].key_code, HAIKU_KEY_N);
-        assert_eq!(bindings[1].match_substr, "RenkuNotificationCenter");
+        assert_eq!(bindings[1].match_substr, "NotificationCenter");
         assert_eq!(
             bindings[1].required_mods,
             HAIKU_MOD_COMMAND | HAIKU_MOD_SHIFT

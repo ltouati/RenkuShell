@@ -2426,7 +2426,9 @@ renku_shell_is_team_shell(int32_t pid)
 	argv0[i] = '\0';
 	const char* slash = std::strrchr(argv0, '/');
 	const char* base = (slash != nullptr) ? (slash + 1) : argv0;
-	if (std::strcmp(base, "RenkuControlCenter") == 0
+	if (std::strcmp(base, "ControlCenter") == 0
+		|| std::strcmp(base, "NotificationCenter") == 0
+		|| std::strcmp(base, "RenkuControlCenter") == 0
 		|| std::strcmp(base, "RenkuNotificationCenter") == 0
 		|| std::strcmp(base, "renku-control-center") == 0
 		|| std::strcmp(base, "renku-notification-center") == 0) {

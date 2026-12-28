@@ -82,10 +82,10 @@ mkdir -p "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Shell"
 mkdir -p "$OUT_DIR"
 
 # 1. Stage Rust + GPUI binaries
-cp "$CC_BIN" "$STAGE_DIR/apps/RenkuControlCenter"
-chmod 0755 "$STAGE_DIR/apps/RenkuControlCenter"
-cp "$NC_BIN" "$STAGE_DIR/apps/RenkuNotificationCenter"
-chmod 0755 "$STAGE_DIR/apps/RenkuNotificationCenter"
+cp "$CC_BIN" "$STAGE_DIR/apps/ControlCenter"
+chmod 0755 "$STAGE_DIR/apps/ControlCenter"
+cp "$NC_BIN" "$STAGE_DIR/apps/NotificationCenter"
+chmod 0755 "$STAGE_DIR/apps/NotificationCenter"
 cp "$CLI_BIN" "$STAGE_DIR/bin/renku-shell"
 chmod 0755 "$STAGE_DIR/bin/renku-shell"
 cp "$ROOT_DIR/packaging/renku-auto-update" "$STAGE_DIR/bin/renku-auto-update"
@@ -165,10 +165,10 @@ embed_rdef() {
   echo "[OK] Embedded & verified $(basename "$target_bin") resources via ${backend} (${expected_sig})"
 }
 
-embed_rdef "$STAGE_DIR/apps/RenkuControlCenter" \
+embed_rdef "$STAGE_DIR/apps/ControlCenter" \
   "$ROOT_DIR/packaging/RenkuControlCenter.rdef" \
   "application/x-vnd.RenkuOS-ControlCenter"
-embed_rdef "$STAGE_DIR/apps/RenkuNotificationCenter" \
+embed_rdef "$STAGE_DIR/apps/NotificationCenter" \
   "$ROOT_DIR/packaging/RenkuNotificationCenter.rdef" \
   "application/x-vnd.RenkuOS-NotificationCenter"
 embed_rdef "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray" \
@@ -176,8 +176,8 @@ embed_rdef "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray" \
   "application/x-vnd.RenkuOS-ShellTray"
 
 # 4. Deskbar menu entries, post-install / first-login hooks, license, and .catkeys locales
-ln -sf "../../../../apps/RenkuControlCenter" "$STAGE_DIR/data/deskbar/menu/Applications/Control Center"
-ln -sf "../../../../apps/RenkuNotificationCenter" "$STAGE_DIR/data/deskbar/menu/Applications/Notification Center"
+ln -sf "../../../../apps/ControlCenter" "$STAGE_DIR/data/deskbar/menu/Applications/Control Center"
+ln -sf "../../../../apps/NotificationCenter" "$STAGE_DIR/data/deskbar/menu/Applications/Notification Center"
 cp "$ROOT_DIR/packaging/post-install/renku_shell_post_install.sh" \
   "$STAGE_DIR/boot/post-install/renku_shell_post_install.sh"
 chmod 0755 "$STAGE_DIR/boot/post-install/renku_shell_post_install.sh"

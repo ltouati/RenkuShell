@@ -1411,6 +1411,8 @@ fn is_shell_team_exe_name(name: &str) -> bool {
         trimmed.to_ascii_lowercase().as_str(),
         "renku-control-center"
             | "renku-notification-center"
+            | "controlcenter"
+            | "notificationcenter"
             | "renkucontrolcenter"
             | "renkunotificationcenter"
     )
@@ -1692,6 +1694,8 @@ mod tests {
     #[test]
     fn shell_team_exe_matcher_rejects_unrelated_commands() {
         assert!(is_shell_team_exe_name("renku-control-center"));
+        assert!(is_shell_team_exe_name("ControlCenter"));
+        assert!(is_shell_team_exe_name("NotificationCenter"));
         assert!(is_shell_team_exe_name("RenkuNotificationCenter"));
         assert!(is_shell_team_exe_name("renku-control-center (deleted)"));
         assert!(!is_shell_team_exe_name("grep"));

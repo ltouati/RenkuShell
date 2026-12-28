@@ -133,15 +133,15 @@ fn main() -> ExitCode {
             }
         }
         Some("--control-center") => {
-            if let Err(err) = Command::new("/boot/system/apps/RenkuControlCenter").spawn() {
-                eprintln!("Failed to launch RenkuControlCenter: {err}");
+            if let Err(err) = Command::new("/boot/system/apps/ControlCenter").spawn() {
+                eprintln!("Failed to launch ControlCenter: {err}");
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
         }
         Some("--notification-center") => {
-            if let Err(err) = Command::new("/boot/system/apps/RenkuNotificationCenter").spawn() {
-                eprintln!("Failed to launch RenkuNotificationCenter: {err}");
+            if let Err(err) = Command::new("/boot/system/apps/NotificationCenter").spawn() {
+                eprintln!("Failed to launch NotificationCenter: {err}");
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS

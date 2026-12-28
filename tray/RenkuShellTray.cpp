@@ -230,13 +230,13 @@ public:
 				BView::MessageReceived(message);
 				break;
 			case kMsgOpenControlCenter:
-				_LaunchApp("RenkuControlCenter", NULL);
+				_LaunchApp("ControlCenter", NULL);
 				break;
 			case kMsgOpenNotificationCenter:
-				_LaunchApp("RenkuNotificationCenter", NULL);
+				_LaunchApp("NotificationCenter", NULL);
 				break;
 			case kMsgCustomizeControls:
-				_LaunchApp("RenkuControlCenter", "--pane=customize");
+				_LaunchApp("ControlCenter", "--pane=customize");
 				break;
 			case kMsgDndOneHour:
 				_SetDnd(true, static_cast<int64>(time(NULL)) + 3600);
@@ -293,9 +293,9 @@ public:
 
 		BRect b = Bounds();
 		if (where.x < b.Width() * 0.5f)
-			_LaunchApp("RenkuControlCenter", NULL);
+			_LaunchApp("ControlCenter", NULL);
 		else
-			_LaunchApp("RenkuNotificationCenter", NULL);
+			_LaunchApp("NotificationCenter", NULL);
 	}
 
 	virtual void Draw(BRect)
