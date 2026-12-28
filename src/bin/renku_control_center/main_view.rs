@@ -409,19 +409,20 @@ impl Render for ControlCenterView {
 
         let dnd_title_str = self.catalog.tr("Do Not Disturb").to_string();
         let dnd_tile_bg = if dnd_on { accent } else { card_bg };
-        let dnd_sub_font = m.sub_font;
+        let dnd_sub_font = (m.sub_font - 0.8).max(10.0);
 
         let dnd_tile = div()
             .id("cc-dnd-tile")
             .cursor_pointer()
             .w_full()
-            .p(px(gap_sm))
+            .px(px(5.0))
+            .py(px(gap_sm))
             .rounded(px(4.0))
             .border_1()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(gap_sm))
+            .gap(px(4.0))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _win, cx| {
@@ -634,9 +635,9 @@ impl Render for ControlCenterView {
         let cast_tile = div()
             .id("cc-cast-tile")
             .cursor_pointer()
-            .w(px(42.0))
+            .w(px(36.0))
             .flex_shrink_0()
-            .rounded(px(12.0))
+            .rounded(px(10.0))
             .bg(rgb(card_bg))
             .hover(|s| s.bg(rgb(btn_hover)))
             .border_1()
@@ -653,8 +654,8 @@ impl Render for ControlCenterView {
             )
             .child(
                 div()
-                    .w(px((icon_md as f32 + 12.0).max(28.0)))
-                    .h(px((icon_md as f32 + 12.0).max(28.0)))
+                    .w(px(26.0))
+                    .h(px(26.0))
                     .rounded_full()
                     .bg(rgb(if is_dark { 0x353944 } else { 0xe4e8f0 }))
                     .flex()
@@ -663,12 +664,12 @@ impl Render for ControlCenterView {
                     .child(
                         img(icon_image(
                             ShellIcon::ScreenMirroring,
-                            icon_md,
+                            icon_sm,
                             panel_text,
                             if is_dark { 0x353944 } else { 0xe4e8f0 },
                         ))
-                        .w(px(icon_md as f32))
-                        .h(px(icon_md as f32)),
+                        .w(px(icon_sm as f32))
+                        .h(px(icon_sm as f32)),
                     ),
             );
 
