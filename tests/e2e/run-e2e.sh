@@ -2,41 +2,194 @@
 # Copyright 2026, RenkuOS Contributors.
 # SPDX-License-Identifier: MIT
 #
-# Live QEMU E2E suite for RenkuShell:
-#   1. Verifies ControlCenter, NotificationCenter, renku-shell CLI, and renku-auto-update.
-#   2. Launches ControlCenter (--keep-open) and sub-pane (--pane=display) with screenshots.
-#   3. Launches NotificationCenter (--keep-open --preview-sample) and captures screenshot.
+# Deep QEMU E2E test suite for RenkuShell (ControlCenter, NotificationCenter,
+# RenkuShellTray replicant, SDK plugins, notification_server & renku-auto-update)
+# with per-case ✓/✗ reporting.
 
 set -euo pipefail
 
-echo "=== [RenkuShell E2E] Starting ==="
-test -x /boot/system/apps/ControlCenter
-test -x /boot/system/apps/NotificationCenter
-test -x /boot/system/bin/renku-shell
-test -x /boot/system/bin/renku-auto-update
-bash -n /boot/system/bin/renku-auto-update
+SC_FILE="/boot/home/config/settings/shortcuts_settings"
+CC_PLUG_DIR="/boot/home/config/non-packaged/add-ons/RenkuShell/ControlCenter"
+TODAY_PLUG_DIR="/boot/home/config/non-packaged/add-ons/RenkuShell/Today"
+NOTIF_RULE_DIR="/boot/home/config/settings/RenkuShell/notifications.d"
 
-# 1. ControlCenter main popover
-/boot/system/apps/ControlCenter --keep-open </dev/null >/tmp/cc_main.log 2>&1 &
-sleep 3
-e2e_wait_proc "/boot/system/apps/ControlCenter" 10
-e2e_screenshot control_center
-e2e_kill_app "/boot/system/apps/ControlCenter"
-sleep 1
+case_binaries_sdk_and_shortcuts() {
+  test -x /boot/system/apps/ControlCenter
+  test -x /boot/system/apps/NotificationCenter
+  test -x /boot/system/bin/renku-shell
+  test -x /boot/system/bin/renku-auto-update
+  test -f /boot/system/add-ons/RenkuShell/RenkuShellTray
+  bash -n /boot/system/bin/renku-auto-update
 
-# 2. ControlCenter Display sub-pane
-/boot/system/apps/ControlCenter --keep-open --pane=display </dev/null >/tmp/cc_disp.log 2>&1 &
-sleep 3
-e2e_wait_proc "/boot/system/apps/ControlCenter" 10
-e2e_screenshot control_center_display
-e2e_kill_app "/boot/system/apps/ControlCenter"
-sleep 1
+  SDK_OUT="$(/boot/system/bin/renku-shell --sdk-dirs)"
+  echo "$SDK_OUT" | grep -q "ControlCenter"
+  echo "$SDK_OUT" | grep -q "Today"
+  echo "$SDK_OUT" | grep -q "notifications.d"
 
-# 3. NotificationCenter with sample notifications
-/boot/system/apps/NotificationCenter --keep-open --preview-sample </dev/null >/tmp/nc_sample.log 2>&1 &
-sleep 3
-e2e_wait_proc "/boot/system/apps/NotificationCenter" 10
-e2e_screenshot notification_center
-e2e_kill_app "/boot/system/apps/NotificationCenter"
+  /boot/system/bin/renku-shell --install-shortcuts
+  test -s "$SC_FILE"
+  grep -qa "ControlCenter" "$SC_FILE"
+  grep -qa "NotificationCenter" "$SC_FILE"
 
-echo "=== [RenkuShell E2E] PASS ==="
+  # Security: untrusted tray path MUST be rejected
+  ! /boot/system/bin/renku-shell --install-tray /tmp/evil_tray 2>/dev/null
+}
+
+case_deskbar_tray_replicant_lifecycle() {
+  /boot/system/bin/renku-shell --remove-tray >/dev/null 2>&1 || true
+  /boot/system/bin/renku-shell --install-tray
+  # Idempotent second install succeeds cleanly
+  /boot/system/bin/renku-shell --install-tray
+}
+
+case_live_notification_server_and_rules() {
+  mkdir -p "$NOTIF_RULE_DIR"
+  cat > "$NOTIF_RULE_DIR/e2e_rule.json" <<'EOF'
+{"match_group":"E2EMail","badge":"VIP","pinned":true}
+EOF
+  /boot/system/bin/renku-shell --test-notification "E2EBuild" "Build Passed" "Kernel compiled cleanly"
+  /boot/system/bin/renku-shell --test-notification "E2EBuild" "Tests Passed" "42/42 unit tests green"
+  /boot/system/bin/renku-shell --test-notification "E2EMail" "Urgent Release" "Ready for QA"
+  sleep 1
+  # Open NotificationCenter WITHOUT --preview-sample to verify real notification_server delivery
+  /boot/system/apps/NotificationCenter --keep-open < /dev/null > /tmp/nc_live.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/NotificationCenter" 15
+  sleep 2.5
+  e2e_screenshot notification_center_live
+  kill -0 "$PID"
+  e2e_kill_app "apps/NotificationCenter"
+  wait "$PID" 2>/dev/null || true
+  rm -f "$NOTIF_RULE_DIR/e2e_rule.json"
+}
+
+case_sdk_control_center_and_today_plugins() {
+  mkdir -p "$CC_PLUG_DIR" "$TODAY_PLUG_DIR"
+  rm -f /tmp/e2e_cc_rendered /tmp/e2e_today_rendered
+  cat > "$CC_PLUG_DIR/e2e_cc_widget" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--render" ]; then
+  touch /tmp/e2e_cc_rendered
+  printf '{"id":"e2e-cc","title":"E2E Widget","subtitle":"Active","active":true,"kind":"toggle"}\n'
+fi
+EOF
+  cat > "$TODAY_PLUG_DIR/e2e_today_widget" <<'EOF'
+#!/bin/sh
+if [ "$1" = "--render" ]; then
+  touch /tmp/e2e_today_rendered
+  printf '{"id":"e2e-today","title":"E2E Today","subtitle":"All systems nominal","lines":["QEMU CI OK"]}\n'
+fi
+EOF
+  chmod 0755 "$CC_PLUG_DIR/e2e_cc_widget" "$TODAY_PLUG_DIR/e2e_today_widget"
+
+  LIST_OUT="$(/boot/system/bin/renku-shell --list-plugins)"
+  echo "$LIST_OUT"
+  echo "$LIST_OUT" | grep -q "e2e_cc_widget"
+  echo "$LIST_OUT" | grep -q "e2e_today_widget"
+
+  /boot/system/apps/ControlCenter --keep-open < /dev/null > /tmp/cc_plug.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/ControlCenter" 15
+  sleep 2.5
+  test -f /tmp/e2e_cc_rendered
+  e2e_screenshot control_center_with_plugin
+  kill -0 "$PID"
+  e2e_kill_app "apps/ControlCenter"
+  wait "$PID" 2>/dev/null || true
+
+  /boot/system/apps/NotificationCenter --keep-open < /dev/null > /tmp/nc_plug.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/NotificationCenter" 15
+  sleep 2.5
+  test -f /tmp/e2e_today_rendered
+  e2e_screenshot notification_center_today_plugin
+  kill -0 "$PID"
+  e2e_kill_app "apps/NotificationCenter"
+  wait "$PID" 2>/dev/null || true
+
+  rm -f "$CC_PLUG_DIR/e2e_cc_widget" "$TODAY_PLUG_DIR/e2e_today_widget" /tmp/e2e_cc_rendered /tmp/e2e_today_rendered
+}
+
+case_mutual_exclusion_and_toggle() {
+  /boot/system/apps/ControlCenter --keep-open < /dev/null > /tmp/cc_mx.log 2>&1 &
+  CC_PID=$!
+  e2e_wait_proc "apps/ControlCenter" 15
+  sleep 1.5
+
+  # Launching NotificationCenter must auto-dismiss ControlCenter
+  /boot/system/apps/NotificationCenter --keep-open --preview-sample < /dev/null > /tmp/nc_mx.log 2>&1 &
+  NC_PID=$!
+  e2e_wait_proc "apps/NotificationCenter" 15
+  DISMISSED=0
+  for _ in $(seq 1 25); do
+    if ! kill -0 "$CC_PID" 2>/dev/null; then
+      DISMISSED=1
+      break
+    fi
+    sleep 0.2
+  done
+  test "$DISMISSED" -eq 1
+  wait "$CC_PID" 2>/dev/null || true
+
+  # Launching NotificationCenter again toggles it closed cleanly
+  /boot/system/apps/NotificationCenter >/dev/null 2>&1 || true
+  TOGGLED=0
+  for _ in $(seq 1 25); do
+    if ! kill -0 "$NC_PID" 2>/dev/null; then
+      TOGGLED=1
+      break
+    fi
+    sleep 0.2
+  done
+  test "$TOGGLED" -eq 1
+  wait "$NC_PID" 2>/dev/null || true
+}
+
+case_subpanes_and_appearance() {
+  for pane in display sound dnd customize wifi battery; do
+    /boot/system/apps/ControlCenter --keep-open "--pane=${pane}" < /dev/null > "/tmp/cc_${pane}.log" 2>&1 &
+    PID=$!
+    e2e_wait_proc "apps/ControlCenter" 15
+    sleep 1.8
+    kill -0 "$PID"
+    case "$pane" in
+      display|dnd|customize) e2e_screenshot "control_center_${pane}" ;;
+    esac
+    e2e_kill_app "apps/ControlCenter"
+    wait "$PID" 2>/dev/null || true
+  done
+
+  /boot/system/bin/renku-shell --appearance dark
+  /boot/system/apps/ControlCenter --keep-open < /dev/null > /tmp/cc_dark.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/ControlCenter" 15
+  sleep 2
+  e2e_screenshot control_center_dark
+  kill -0 "$PID"
+  e2e_kill_app "apps/ControlCenter"
+  wait "$PID" 2>/dev/null || true
+  /boot/system/bin/renku-shell --appearance light
+}
+
+case_auto_update_daemon_lifecycle() {
+  /boot/system/bin/renku-auto-update --help >/dev/null
+  TMP_LAUNCH="/tmp/e2e_shell_launch"
+  TMP_STATE="/tmp/e2e_shell_upd"
+  rm -rf "$TMP_LAUNCH" "$TMP_STATE"
+  RENKU_LAUNCH_DIR="$TMP_LAUNCH" RENKU_UPDATE_STATE_DIR="$TMP_STATE" \
+    /boot/system/bin/renku-auto-update --install-daemon 300
+  test -f "$TMP_LAUNCH/renku-auto-update"
+  grep -q "300" "$TMP_LAUNCH/renku-auto-update"
+  RENKU_LAUNCH_DIR="$TMP_LAUNCH" RENKU_UPDATE_STATE_DIR="$TMP_STATE" \
+    /boot/system/bin/renku-auto-update --uninstall-daemon
+  test ! -f "$TMP_LAUNCH/renku-auto-update"
+  rm -rf "$TMP_LAUNCH" "$TMP_STATE"
+}
+
+e2e_run "Binaries, SDK dirs, global shortcuts & untrusted tray rejection" case_binaries_sdk_and_shortcuts
+e2e_run "Deskbar RenkuShellTray replicant install/remove/idempotency" case_deskbar_tray_replicant_lifecycle
+e2e_run "Live notification_server delivery + declarative notifications.d rule" case_live_notification_server_and_rules
+e2e_run "ControlCenter & Today runtime SDK plugin discovery and live rendering" case_sdk_control_center_and_today_plugins
+e2e_run "ControlCenter <-> NotificationCenter mutual exclusion & toggle" case_mutual_exclusion_and_toggle
+e2e_run "All 6 ControlCenter sub-panes + dark/light appearance switching" case_subpanes_and_appearance
+e2e_run "renku-auto-update offline --install-daemon / --uninstall-daemon" case_auto_update_daemon_lifecycle
