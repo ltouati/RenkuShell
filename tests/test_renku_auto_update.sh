@@ -298,6 +298,7 @@ seed_all_releases() {
   seed_release "$sb" "ltouati/RenkuAirPrint" "v0.1.0" "renku_airprint" "airprint-0.1.0"
   seed_release "$sb" "ltouati/RenkuMdns" "v0.1.0" "renku_mdns" "mdns-0.1.0"
   seed_release "$sb" "ltouati/RenkuDrop" "v0.1.0" "renku_drop" "drop-0.1.0"
+  seed_release "$sb" "ltouati/RenkuPasswords" "v0.1.0" "renku_passwords" "passwords-0.1.0"
 }
 
 run_updater() {
@@ -404,6 +405,7 @@ touch "$SB/pkgs/renku_notes-0.1.1-1-x86_64.hpkg"
 touch "$SB/pkgs/renku_airprint-0.1.0-1-x86_64.hpkg"
 touch "$SB/pkgs/renku_mdns-0.1.0-1-x86_64.hpkg"
 touch "$SB/pkgs/renku_drop-0.1.0-1-x86_64.hpkg"
+touch "$SB/pkgs/renku_passwords-0.1.0-1-x86_64.hpkg"
 OUT="$(run_updater "$SB")"
 assert_contains "$OUT" "ahead" "reports newer local renku_spotlight as ahead"
 if [[ ! -f "$SB/logs/pkgman.log" ]]; then
@@ -608,20 +610,22 @@ else
   fail "SIGTERM left stale lock dir behind"
 fi
 
-echo "=== Test 15: New desktop & service components (notes, airprint, mdns, drop) ==="
+echo "=== Test 15: New desktop & service components (notes, airprint, mdns, drop, passwords) ==="
 SB="$(setup_sandbox)"; ALL_SANDBOXES+=("$SB")
 seed_all_releases "$SB"
 touch "$SB/pkgs/renku_notes-0.1.0-1-x86_64.hpkg"
-OUT="$(run_updater "$SB" --only notes,airprint,mdns,drop)"
+OUT="$(run_updater "$SB" --only notes,airprint,mdns,drop,passwords)"
 PKGMAN_LINE="$(cat "$SB/logs/pkgman.log")"
 assert_contains "$PKGMAN_LINE" "renku_notes-0.1.1-1-x86_64.hpkg" "upgrades renku_notes to 0.1.1"
 assert_contains "$PKGMAN_LINE" "renku_airprint-0.1.0-1-x86_64.hpkg" "installs renku_airprint 0.1.0"
 assert_contains "$PKGMAN_LINE" "renku_mdns-0.1.0-1-x86_64.hpkg" "installs renku_mdns 0.1.0"
 assert_contains "$PKGMAN_LINE" "renku_drop-0.1.0-1-x86_64.hpkg" "installs renku_drop 0.1.0"
+assert_contains "$PKGMAN_LINE" "renku_passwords-0.1.0-1-x86_64.hpkg" "installs renku_passwords 0.1.0"
 assert_eq "$(cat "$SB/state/auto-update-notes.tag")" "v0.1.1" "records notes state tag"
 assert_eq "$(cat "$SB/state/auto-update-airprint.tag")" "v0.1.0" "records airprint state tag"
 assert_eq "$(cat "$SB/state/auto-update-mdns.tag")" "v0.1.0" "records mdns state tag"
 assert_eq "$(cat "$SB/state/auto-update-drop.tag")" "v0.1.0" "records drop state tag"
+assert_eq "$(cat "$SB/state/auto-update-passwords.tag")" "v0.1.0" "records passwords state tag"
 ACTIONS="$(cat "$SB/logs/actions.log")"
 assert_contains "$ACTIONS" "launch_roster restart renku_mdnsd" "restarts renku_mdnsd service on mdns update"
 assert_contains "$ACTIONS" "launch_roster restart renku_airprintd" "restarts renku_airprintd service on airprint update"
@@ -630,6 +634,7 @@ assert_contains "$BOGUS_ERR" "notes" "unknown component error lists notes"
 assert_contains "$BOGUS_ERR" "airprint" "unknown component error lists airprint"
 assert_contains "$BOGUS_ERR" "mdns" "unknown component error lists mdns"
 assert_contains "$BOGUS_ERR" "drop" "unknown component error lists drop"
+assert_contains "$BOGUS_ERR" "passwords" "unknown component error lists passwords"
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"

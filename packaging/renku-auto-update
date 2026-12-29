@@ -4,8 +4,9 @@
 #
 # Auto-update RenkuOS desktop & service .hpkg packages (RenkuDeskbar, RenkuShell,
 # RenkuMissionControl, RenkuSpotLight, RenkuQuickLook, RenkuPreview, RenkuCast,
-# RenkuCapture, RenkuConsole, RenkuNotes, RenkuAirPrint, RenkuMdns, RenkuDrop) from
-# GitHub Releases, and optionally delegate to `rsl-auto-update` for Virtualization/RSL/Venus.
+# RenkuCapture, RenkuConsole, RenkuNotes, RenkuAirPrint, RenkuMdns, RenkuDrop,
+# RenkuPasswords) from GitHub Releases, and optionally delegate to `rsl-auto-update`
+# for Virtualization/RSL/Venus.
 #
 # Dependencies: bash, curl, sha256sum, pkgman, grep, sed, awk (all built into RenkuOS).
 
@@ -45,6 +46,7 @@ COMPONENT_SPECS=(
     "airprint|${RENKU_AIRPRINT_REPO:-ltouati/RenkuAirPrint}|renku_airprint|RenkuAirPrint|airprint"
     "mdns|${RENKU_MDNS_REPO:-ltouati/RenkuMdns}|renku_mdns|RenkuMdns|mdns"
     "drop|${RENKU_DROP_REPO:-ltouati/RenkuDrop}|renku_drop|RenkuDrop|drop"
+    "passwords|${RENKU_PASSWORDS_REPO:-ltouati/RenkuPasswords}|renku_passwords|RenkuPasswords|passwords"
 )
 
 valid_component_ids_csv() {
@@ -77,7 +79,7 @@ Usage: renku-auto-update [options]
 Checks GitHub Releases for all RenkuOS desktop & service packages (RenkuDeskbar,
 RenkuShell, RenkuMissionControl, RenkuSpotLight, RenkuQuickLook, RenkuPreview,
 RenkuCast, RenkuCapture, RenkuConsole, RenkuNotes, RenkuAirPrint, RenkuMdns,
-RenkuDrop), verifies SHA-256 checksums, installs updates atomically via
+RenkuDrop, RenkuPasswords), verifies SHA-256 checksums, installs updates atomically via
 \`pkgman install -R -y\`, and cleanly restarts updated desktop/launch services.
 
 Options:
