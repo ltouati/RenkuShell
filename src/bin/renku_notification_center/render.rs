@@ -3,8 +3,8 @@
 
 use crate::view::{BASE_DRAWER_WIDTH, NotificationCenterView};
 use gpui::{
-    Context, ImageSource, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, img, px, rgb,
+    Context, ImageSource, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, img, px, rgb,
 };
 use renku_kit::animation::RenkuAnimateExt;
 use renku_kit::{B_DARKEN_2_TINT, renku_vertical_scrollbar, tint_color};
@@ -117,77 +117,86 @@ impl Render for NotificationCenterView {
         let has_items = !self.snapshot.entries.is_empty();
 
         // Header strip: Date + Timed DND selector + Clear All
-        let dnd_btn = div()
-            .id("nc-dnd-toggle")
-            .cursor_pointer()
-            .px(px(9.0))
-            .py(px(4.0))
-            .rounded(px(3.0))
-            .border_1()
-            .text_size(px(m.sub_font))
-            .text_color(rgb(if dnd_active { on_accent } else { panel_text }))
-            .on_click(cx.listener(|this, _ev, _win, cx| {
-                this.show_dnd_presets = !this.show_dnd_presets;
-                cx.notify();
-            }))
-            .child(SharedString::from(dnd_label))
-            .animated("nc-dnd-toggle-anim", toggle_bg_motion())
-            .bg(if dnd_active { accent } else { btn_bg })
-            .border_color(if dnd_active { accent } else { card_border });
+        let dnd_btn = self.track_rect(
+            "nc-dnd-toggle",
+            div()
+                .id("nc-dnd-toggle")
+                .cursor_pointer()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(3.0))
+                .border_1()
+                .text_size(px(m.sub_font))
+                .text_color(rgb(if dnd_active { on_accent } else { panel_text }))
+                .on_click(cx.listener(|this, _ev, _win, cx| {
+                    this.show_dnd_presets = !this.show_dnd_presets;
+                    cx.notify();
+                }))
+                .child(SharedString::from(dnd_label)),
+        )
+        .animated("nc-dnd-toggle-anim", toggle_bg_motion())
+        .bg(if dnd_active { accent } else { btn_bg })
+        .border_color(if dnd_active { accent } else { card_border });
 
-        let clear_btn = div()
-            .id("nc-clear-all")
-            .when(has_items, |d| d.cursor_pointer())
-            .px(px(9.0))
-            .py(px(4.0))
-            .rounded(px(3.0))
-            .bg(rgb(btn_bg))
-            .border_1()
-            .border_color(rgb(card_border))
-            .text_size(px(m.sub_font))
-            .text_color(rgb(if has_items { panel_text } else { muted_panel }))
-            .on_click(cx.listener(|this, _ev, _win, cx| {
-                if !this.snapshot.entries.is_empty() {
-                    this.clear_all(cx);
-                }
-            }))
-            .child(SharedString::from(self.catalog.tr("Clear All").to_string()));
+        let clear_btn = self.track_rect(
+            "nc-clear-all",
+            div()
+                .id("nc-clear-all")
+                .when(has_items, |d| d.cursor_pointer())
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(3.0))
+                .bg(rgb(btn_bg))
+                .border_1()
+                .border_color(rgb(card_border))
+                .text_size(px(m.sub_font))
+                .text_color(rgb(if has_items { panel_text } else { muted_panel }))
+                .on_click(cx.listener(|this, _ev, _win, cx| {
+                    if !this.snapshot.entries.is_empty() {
+                        this.clear_all(cx);
+                    }
+                }))
+                .child(SharedString::from(self.catalog.tr("Clear All").to_string())),
+        );
 
-        let today_toggle_btn = div()
-            .id("nc-today-toggle")
-            .cursor_pointer()
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(3.0))
-            .bg(rgb(btn_bg))
-            .border_1()
-            .border_color(rgb(card_border))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .text_size(px(m.sub_font))
-            .text_color(rgb(panel_text))
-            .on_click(cx.listener(|this, _ev, _win, cx| {
-                this.today_expanded = !this.today_expanded;
-                this.today_user_toggled = true;
-                cx.notify();
-            }))
-            .child(SharedString::from(self.catalog.tr("Today").to_string()))
-            .child(
-                img(icon_image(
-                    if self.today_expanded {
-                        ShellIcon::ChevronUp
-                    } else {
-                        ShellIcon::ChevronDown
-                    },
-                    12,
-                    panel_text,
-                    btn_bg,
-                ))
-                .w(px(12.0))
-                .h(px(12.0)),
-            );
+        let today_toggle_btn = self.track_rect(
+            "nc-today-toggle",
+            div()
+                .id("nc-today-toggle")
+                .cursor_pointer()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(3.0))
+                .bg(rgb(btn_bg))
+                .border_1()
+                .border_color(rgb(card_border))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(m.sub_font))
+                .text_color(rgb(panel_text))
+                .on_click(cx.listener(|this, _ev, _win, cx| {
+                    this.today_expanded = !this.today_expanded;
+                    this.today_user_toggled = true;
+                    cx.notify();
+                }))
+                .child(SharedString::from(self.catalog.tr("Today").to_string()))
+                .child(
+                    img(icon_image(
+                        if self.today_expanded {
+                            ShellIcon::ChevronUp
+                        } else {
+                            ShellIcon::ChevronDown
+                        },
+                        12,
+                        panel_text,
+                        btn_bg,
+                    ))
+                    .w(px(12.0))
+                    .h(px(12.0)),
+                ),
+        );
 
         let mut header = div()
             .w_full()
@@ -251,7 +260,9 @@ impl Render for NotificationCenterView {
             ];
             let mut preset_bar = div().w_full().flex().flex_row().gap(px(4.0));
             for (p_idx, (preset, lbl)) in presets.into_iter().enumerate() {
-                preset_bar = preset_bar.child(
+                preset_bar = preset_bar.child(self.track_rect_idx(
+                    "nc-dnd-preset",
+                    p_idx,
                     div()
                         .id(("nc-dnd-preset", p_idx))
                         .cursor_pointer()
@@ -270,7 +281,7 @@ impl Render for NotificationCenterView {
                             this.apply_dnd_preset(preset, cx);
                         }))
                         .child(SharedString::from(self.catalog.tr(lbl).to_string())),
-                );
+                ));
             }
             header = header.child(div().w_full().overflow_hidden().child(
                 preset_bar.with_appear_transition(
@@ -313,52 +324,59 @@ impl Render for NotificationCenterView {
         for (t_idx, (tab, lbl)) in tabs.into_iter().enumerate() {
             let active = !self.show_muted_view && self.filter == tab;
             filter_bar = filter_bar.child(
-                div()
-                    .id(("nc-filter-tab", t_idx))
-                    .cursor_pointer()
-                    .px(px(8.0))
-                    .py(px(2.5))
-                    .rounded(px(3.0))
-                    .border_1()
-                    .text_size(px((m.sub_font - 1.0).max(9.5)))
-                    .font_weight(if active {
-                        gpui::FontWeight::SEMIBOLD
-                    } else {
-                        gpui::FontWeight::NORMAL
-                    })
-                    .text_color(rgb(if active { on_accent } else { panel_text }))
-                    .on_click(cx.listener(move |this, _ev, _win, cx| {
-                        this.set_filter(tab, cx);
-                    }))
-                    .child(SharedString::from(lbl))
-                    .animated(("nc-filter-tab-anim", t_idx), toggle_bg_motion())
-                    .bg(if active { accent } else { btn_bg })
-                    .border_color(if active { accent } else { card_border }),
+                self.track_rect_idx(
+                    "nc-filter-tab",
+                    t_idx,
+                    div()
+                        .id(("nc-filter-tab", t_idx))
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded(px(3.0))
+                        .border_1()
+                        .text_size(px((m.sub_font - 1.0).max(9.5)))
+                        .font_weight(if active {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(rgb(if active { on_accent } else { panel_text }))
+                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                            this.set_filter(tab, cx);
+                        }))
+                        .child(SharedString::from(lbl)),
+                )
+                .animated(("nc-filter-tab-anim", t_idx), toggle_bg_motion())
+                .bg(if active { accent } else { btn_bg })
+                .border_color(if active { accent } else { card_border }),
             );
         }
         if !self.snapshot.muted_apps.is_empty() {
             let active = self.show_muted_view;
             filter_bar = filter_bar.child(
-                div()
-                    .id("nc-filter-muted")
-                    .cursor_pointer()
-                    .px(px(8.0))
-                    .py(px(2.5))
-                    .rounded(px(3.0))
-                    .border_1()
-                    .text_size(px((m.sub_font - 1.0).max(9.5)))
-                    .text_color(rgb(if active { on_accent } else { panel_text }))
-                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                        this.toggle_muted_view(cx);
-                    }))
-                    .child(format!(
-                        "{} ({})",
-                        self.catalog.tr("Muted"),
-                        self.snapshot.muted_apps.len()
-                    ))
-                    .animated("nc-filter-muted-anim", toggle_bg_motion())
-                    .bg(if active { accent } else { btn_bg })
-                    .border_color(if active { accent } else { card_border }),
+                self.track_rect(
+                    "nc-filter-muted",
+                    div()
+                        .id("nc-filter-muted")
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded(px(3.0))
+                        .border_1()
+                        .text_size(px((m.sub_font - 1.0).max(9.5)))
+                        .text_color(rgb(if active { on_accent } else { panel_text }))
+                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                            this.toggle_muted_view(cx);
+                        }))
+                        .child(format!(
+                            "{} ({})",
+                            self.catalog.tr("Muted"),
+                            self.snapshot.muted_apps.len()
+                        )),
+                )
+                .animated("nc-filter-muted-anim", toggle_bg_motion())
+                .bg(if active { accent } else { btn_bg })
+                .border_color(if active { accent } else { card_border }),
             );
         }
 
@@ -670,7 +688,9 @@ impl Render for NotificationCenterView {
                                 .text_color(rgb(card_text))
                                 .child(SharedString::from(app_key.clone())),
                         )
-                        .child(
+                        .child(self.track_rect_idx(
+                            "nc-unmute-app",
+                            m_idx,
                             div()
                                 .id(("nc-unmute-app", m_idx))
                                 .cursor_pointer()
@@ -688,7 +708,7 @@ impl Render for NotificationCenterView {
                                 .child(SharedString::from(
                                     self.catalog.tr("Unmute").to_string(),
                                 )),
-                        ),
+                        )),
                 );
             }
         } else if self.visible_cards.is_empty() {
@@ -835,37 +855,45 @@ impl Render for NotificationCenterView {
                 }
 
                 let mute_key = notification_app_key(&card.item);
-                let mute_btn = div()
-                    .id(("nc-mute", id_key))
-                    .when(!is_exiting, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.bg(rgb(btn_bg)).text_color(rgb(card_text)))
-                            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                this.mute_app(mute_key.clone(), cx);
-                            }))
-                    })
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(2.0))
-                    .text_size(px((m.sub_font - 1.5).max(9.5)))
-                    .text_color(rgb(muted_card))
-                    .child(SharedString::from(self.catalog.tr("Mute").to_string()));
+                let mute_btn = self.track_rect_idx(
+                    "nc-mute",
+                    idx,
+                    div()
+                        .id(("nc-mute", id_key))
+                        .when(!is_exiting, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(rgb(btn_bg)).text_color(rgb(card_text)))
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.mute_app(mute_key.clone(), cx);
+                                }))
+                        })
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(2.0))
+                        .text_size(px((m.sub_font - 1.5).max(9.5)))
+                        .text_color(rgb(muted_card))
+                        .child(SharedString::from(self.catalog.tr("Mute").to_string())),
+                );
 
-                let dismiss_btn = div()
-                    .id(("nc-dismiss", id_key))
-                    .when(!is_exiting, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.bg(rgb(btn_bg)).text_color(rgb(card_text)))
-                            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                this.dismiss_entry(id, cx);
-                            }))
-                    })
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(2.0))
-                    .text_size(px(m.sub_font))
-                    .text_color(rgb(muted_card))
-                    .child("×");
+                let dismiss_btn = self.track_rect_idx(
+                    "nc-dismiss",
+                    idx,
+                    div()
+                        .id(("nc-dismiss", id_key))
+                        .when(!is_exiting, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(rgb(btn_bg)).text_color(rgb(card_text)))
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.dismiss_entry(id, cx);
+                                }))
+                        })
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(2.0))
+                        .text_size(px(m.sub_font))
+                        .text_color(rgb(muted_card))
+                        .child("×"),
+                );
 
                 let top_row = div()
                     .w_full()
@@ -1000,7 +1028,9 @@ impl Render for NotificationCenterView {
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            .child(
+                            .child(self.track_rect_idx(
+                                "nc-group-toggle",
+                                idx,
                                 div()
                                     .id(("nc-group-toggle", id_key))
                                     .when(!is_exiting, |d| {
@@ -1020,8 +1050,10 @@ impl Render for NotificationCenterView {
                                     .text_size(px((m.sub_font - 0.5).max(10.0)))
                                     .text_color(rgb(panel_text))
                                     .child(toggle_label),
-                            )
-                            .child(
+                            ))
+                            .child(self.track_rect_idx(
+                                "nc-group-dismiss",
+                                idx,
                                 div()
                                     .id(("nc-group-dismiss", id_key))
                                     .when(!is_exiting, |d| {
@@ -1043,7 +1075,7 @@ impl Render for NotificationCenterView {
                                     .child(SharedString::from(
                                         self.catalog.tr("Dismiss Group").to_string(),
                                     )),
-                            ),
+                            )),
                     );
                 }
 
@@ -1085,28 +1117,48 @@ impl Render for NotificationCenterView {
             .child(cards_col);
 
         if self.scrollbar.is_scrollable() {
-            let track_h = list_h.max(120.0);
+            let bar_h = list_h.max(120.0);
+            let arrow_count = if self.theme.double_arrows { 4.0 } else { 2.0 };
+            let track_h = (bar_h - arrow_count * m.scrollbar_breadth).max(m.min_knob_size);
+            let (_thumb_top, _thumb_h, travel_px) = self.scrollbar.thumb_geometry(
+                track_h,
+                self.theme.proportional_scrollbar,
+                m.min_knob_size,
+            );
+            self.scrollbar_travel_px = travel_px;
+
             let step_ent = cx.entity().downgrade();
             let page_ent = cx.entity().downgrade();
-            body_row = body_row.child(renku_vertical_scrollbar(
-                &self.theme,
-                &self.scrollbar,
-                track_h,
-                move |delta, _win, app| {
-                    let _ = step_ent.update(app, |this, cx| {
-                        this.scrollbar.scroll_by(delta);
-                        cx.notify();
-                    });
-                },
-                move |dir, _win, app| {
-                    let _ = page_ent.update(app, |this, cx| {
-                        let page = this.scrollbar.visible_items.max(1) as isize;
-                        this.scrollbar.scroll_by(dir * page);
-                        cx.notify();
-                    });
-                },
-                |_ev, _win, _app| {},
+            let thumb_ent = cx.entity().downgrade();
+            body_row = body_row.child(self.track_rect(
+                "nc-scrollbar",
+                renku_vertical_scrollbar(
+                    &self.theme,
+                    &self.scrollbar,
+                    bar_h,
+                    move |delta, _win, app| {
+                        let _ = step_ent.update(app, |this, cx| {
+                            this.scrollbar.scroll_by(delta);
+                            cx.notify();
+                        });
+                    },
+                    move |delta, _win, app| {
+                        let _ = page_ent.update(app, |this, cx| {
+                            this.scrollbar.scroll_by(delta);
+                            cx.notify();
+                        });
+                    },
+                    move |ev, _win, app| {
+                        let _ = thumb_ent.update(app, |this, cx| {
+                            this.scrollbar.begin_drag(f32::from(ev.position.y));
+                            cx.notify();
+                        });
+                    },
+                ),
             ));
+        } else {
+            self.scrollbar_travel_px = 0.0;
+            self.scrollbar.end_drag();
         }
 
         div()
@@ -1119,6 +1171,9 @@ impl Render for NotificationCenterView {
             .border_color(rgb(outer_border))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll(cx.listener(Self::on_scroll))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(
                 div()
                     .size_full()

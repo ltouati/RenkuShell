@@ -49,6 +49,42 @@ pub fn compute_dnd_until(
 
 /// Formats a concise human status label for DND (`"Off"`, `"On"`, `"54m left"`,
 /// `"2h 15m left"`).
+pub fn resolve_active_dnd_preset(
+    dnd_enabled: bool,
+    dnd_until: i64,
+    now_secs: i64,
+    local_hour: u8,
+    local_min: u8,
+    selected_hint: Option<(DndPreset, i64)>,
+) -> Option<DndPreset> {
+    if !dnd_enabled {
+        return Some(DndPreset::Off);
+    }
+    if dnd_until <= 0 {
+        return Some(DndPreset::Indefinite);
+    }
+    if dnd_until <= now_secs {
+        return Some(DndPreset::Off);
+    }
+    if let Some((preset, saved_until)) = selected_hint
+        && saved_until == dnd_until
+        && matches!(preset, DndPreset::ForOneHour | DndPreset::UntilEvening)
+    {
+        return Some(preset);
+    }
+    let (_, evening_until) =
+        compute_dnd_until(DndPreset::UntilEvening, now_secs, local_hour, local_min);
+    if (dnd_until - evening_until).abs() <= 90 {
+        return Some(DndPreset::UntilEvening);
+    }
+    if dnd_until.saturating_sub(now_secs) <= 3660 {
+        return Some(DndPreset::ForOneHour);
+    }
+    None
+}
+
+/// Formats a concise human status label for DND (`"Off"`, `"On"`, `"54m left"`,
+/// `"2h 15m left"`).
 pub fn format_dnd_remaining(
     dnd: bool,
     dnd_until: i64,
@@ -292,6 +328,62 @@ mod tests {
         assert_eq!(format_dnd_remaining(true, 9_100, 1000, &en), "2h 15m left");
         // Extreme timestamps must saturate cleanly without i64 overflow
         assert!(format_dnd_remaining(true, i64::MAX, 0, &en).ends_with("left"));
+    }
+
+    #[test]
+    fn resolves_active_dnd_preset_for_timed_indefinite_off_and_expired_states() {
+        assert_eq!(
+            resolve_active_dnd_preset(false, 0, 10_000, 14, 0, None),
+            Some(DndPreset::Off)
+        );
+        assert_eq!(
+            resolve_active_dnd_preset(true, 0, 10_000, 14, 0, None),
+            Some(DndPreset::Indefinite)
+        );
+        // Expired deadline resolves to Off
+        assert_eq!(
+            resolve_active_dnd_preset(true, 9_999, 10_000, 14, 0, None),
+            Some(DndPreset::Off)
+        );
+
+        // Timed 1h inferred without hint (at 14:00, evening is 5h away)
+        let (_, one_h_until) = compute_dnd_until(DndPreset::ForOneHour, 10_000, 14, 0);
+        assert_eq!(
+            resolve_active_dnd_preset(true, one_h_until, 10_000, 14, 0, None),
+            Some(DndPreset::ForOneHour)
+        );
+
+        // Timed UntilEvening inferred without hint (at 14:30, 19:00 is 4h30m away)
+        let (_, eve_until) = compute_dnd_until(DndPreset::UntilEvening, 10_000, 14, 30);
+        assert_eq!(
+            resolve_active_dnd_preset(true, eve_until, 10_030, 14, 30, None),
+            Some(DndPreset::UntilEvening)
+        );
+
+        // At 18:00 (where 1h == 19:00), an explicit selection hint disambiguates cleanly
+        let (_, at_18_until) = compute_dnd_until(DndPreset::ForOneHour, 10_000, 18, 0);
+        assert_eq!(
+            resolve_active_dnd_preset(
+                true,
+                at_18_until,
+                10_000,
+                18,
+                0,
+                Some((DndPreset::ForOneHour, at_18_until)),
+            ),
+            Some(DndPreset::ForOneHour)
+        );
+        assert_eq!(
+            resolve_active_dnd_preset(
+                true,
+                at_18_until,
+                10_000,
+                18,
+                0,
+                Some((DndPreset::UntilEvening, at_18_until)),
+            ),
+            Some(DndPreset::UntilEvening)
+        );
     }
 
     #[test]

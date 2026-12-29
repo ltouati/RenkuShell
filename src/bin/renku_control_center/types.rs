@@ -6,11 +6,12 @@ use renku_kit::{HaikuTheme, SliderState, TextInputState};
 use renku_shell::bridge;
 use renku_shell::devices::{AudioOutputDevice, BluetoothDeviceInfo, WifiNetwork};
 use renku_shell::i18n::Catalog;
-use renku_shell::layout::ControlCenterLayout;
+use renku_shell::layout::{ControlCenterLayout, DndPreset};
 use renku_shell::plugins::ControlWidget;
 use renku_shell::shell_anim::PaneNavState;
 use renku_shell::status::SystemStatus;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -39,6 +40,27 @@ pub(crate) fn cap_wifi_password_append(current_bytes: usize, text: &str) -> Stri
         rem_bytes -= clen;
     }
     out
+}
+
+/// Splits `text` at character index `cursor_chars` into `(before, after)`
+/// display strings, masking characters with `•` when `reveal` is `false`.
+pub(crate) fn split_wifi_password_for_caret(
+    text: &str,
+    cursor_chars: usize,
+    reveal: bool,
+) -> (String, String) {
+    let total_chars = text.chars().count();
+    let cursor = cursor_chars.min(total_chars);
+    if reveal {
+        let byte_idx = text
+            .char_indices()
+            .nth(cursor)
+            .map(|(b, _)| b)
+            .unwrap_or(text.len());
+        (text[..byte_idx].to_string(), text[byte_idx..].to_string())
+    } else {
+        ("•".repeat(cursor), "•".repeat(total_chars - cursor))
+    }
 }
 
 pub(crate) fn estimated_widgets_height(widget_count: usize, font_scale: f32) -> f32 {
@@ -114,6 +136,7 @@ pub(crate) struct ControlCenterConfig {
     pub(crate) dismiss_on_blur: bool,
     pub(crate) popover_width: f32,
     pub(crate) initial_pane: ActivePane,
+    pub(crate) layout_path: Option<PathBuf>,
 }
 
 pub(crate) struct ControlCenterView {
@@ -139,7 +162,9 @@ pub(crate) struct ControlCenterView {
     pub(crate) audio_gen: u64,
     pub(crate) scan_animating: bool,
     pub(crate) layout: ControlCenterLayout,
+    pub(crate) layout_path: PathBuf,
     pub(crate) raw_saved_layout: Option<ControlCenterLayout>,
+    pub(crate) active_dnd_preset: Option<(DndPreset, i64)>,
     pub(crate) custom_widgets: Vec<ControlWidget>,
     pub(crate) widget_sliders: HashMap<String, SliderState>,
     pub(crate) widget_action_gen: HashMap<String, u64>,
@@ -169,6 +194,8 @@ pub(crate) struct ControlCenterView {
     pub(crate) opened_at: Instant,
     pub(crate) dismiss_on_blur: bool,
     pub(crate) popover_width: f32,
+    #[cfg(test)]
+    pub(crate) test_rects: std::rc::Rc<std::cell::RefCell<HashMap<String, gpui::Bounds<gpui::Pixels>>>>,
 }
 
 impl Drop for ControlCenterView {
@@ -206,5 +233,29 @@ mod tests {
 
         // Control chars are stripped before counting bytes.
         assert_eq!(cap_wifi_password_append(0, "a\nb\rc\x07d"), "abcd");
+    }
+
+    #[test]
+    fn split_wifi_password_for_caret_handles_ascii_utf8_and_bounds() {
+        assert_eq!(
+            split_wifi_password_for_caret("secret", 0, true),
+            (String::new(), "secret".to_string())
+        );
+        assert_eq!(
+            split_wifi_password_for_caret("secret", 3, true),
+            ("sec".to_string(), "ret".to_string())
+        );
+        assert_eq!(
+            split_wifi_password_for_caret("secret", 99, true),
+            ("secret".to_string(), String::new())
+        );
+        assert_eq!(
+            split_wifi_password_for_caret("café!", 3, true),
+            ("caf".to_string(), "é!".to_string())
+        );
+        assert_eq!(
+            split_wifi_password_for_caret("café!", 3, false),
+            ("•••".to_string(), "••".to_string())
+        );
     }
 }

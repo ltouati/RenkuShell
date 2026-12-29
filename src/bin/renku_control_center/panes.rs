@@ -81,7 +81,7 @@ impl ControlCenterView {
             .into_any_element()
     }
 
-    pub(crate) fn render_wifi_pane(&self, st: PaneStyle, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(crate) fn render_wifi_pane(&mut self, st: PaneStyle, cx: &mut Context<Self>) -> gpui::AnyElement {
         let chevron_sz = (14.0 * st.font_scale).round() as u32;
         let back_sz = (24.0 * st.font_scale).round();
         let lock_sz = (12.0 * st.font_scale).round() as u32;
@@ -211,30 +211,63 @@ impl ControlCenterView {
             );
         }
 
-        if let Some(ref pw_ssid) = self.wifi_password_ssid {
-            let pw_raw = self.wifi_password_input.text();
-            let displayed_pw = if self.wifi_password_reveal {
-                pw_raw.to_string()
-            } else {
-                "•".repeat(pw_raw.chars().count())
-            };
-            let is_empty_pw = pw_raw.is_empty();
+        if let Some(pw_ssid) = self.wifi_password_ssid.clone() {
+            self.wifi_password_input.ensure_caret_blink(true, cx);
+            let is_empty_pw = self.wifi_password_input.is_empty();
             let input_bg = if self.theme.is_dark() { 0x222222 } else { 0xffffff };
-            let input_text = if is_empty_pw {
-                st.muted
+            let caret_visible = self.wifi_password_input.caret_visible();
+            let (before, after) = self.wifi_password_display_parts();
+            let caret_h = (st.sub_font + 2.0).max(12.0);
+            let mut caret_bar = div().w(px(1.0)).h(px(caret_h)).flex_shrink_0();
+            if caret_visible {
+                caret_bar = caret_bar.bg(rgb(st.panel_text));
+            }
+
+            let mut field_row = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(3.0))
+                .bg(rgb(input_bg))
+                .border_1()
+                .border_color(rgb(st.accent))
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .items_center();
+
+            if is_empty_pw {
+                field_row = field_row.child(caret_bar.mr(px(2.0))).child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(px(st.sub_font))
+                        .text_color(rgb(st.muted))
+                        .child(SharedString::from(
+                            self.catalog.tr("Password (blank uses saved)").to_string(),
+                        )),
+                );
             } else {
-                st.panel_text
-            };
-            let caret = if self.wifi_password_input.caret_visible() {
-                "|"
-            } else {
-                ""
-            };
-            let field_str = if is_empty_pw {
-                self.catalog.tr("Password (blank uses saved)").to_string()
-            } else {
-                format!("{displayed_pw}{caret}")
-            };
+                if !before.is_empty() {
+                    field_row = field_row.child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(px(st.sub_font))
+                            .text_color(rgb(st.panel_text))
+                            .child(SharedString::from(before)),
+                    );
+                }
+                field_row = field_row.child(caret_bar);
+                if !after.is_empty() {
+                    field_row = field_row.child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(px(st.sub_font))
+                            .text_color(rgb(st.panel_text))
+                            .child(SharedString::from(after)),
+                    );
+                }
+            }
 
             list_body = list_body.child(
                 div()
@@ -261,23 +294,9 @@ impl ControlCenterView {
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(3.0))
-                                    .bg(rgb(input_bg))
-                                    .border_1()
-                                    .border_color(rgb(st.accent))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(px(st.sub_font))
-                                    .text_color(rgb(input_text))
-                                    .child(SharedString::from(field_str)),
-                            )
-                            .child(
+                            .child(field_row)
+                            .child(self.track_rect(
+                                "cc-wifi-pw-reveal",
                                 div()
                                     .id("cc-wifi-pw-reveal")
                                     .cursor_pointer()
@@ -306,7 +325,7 @@ impl ControlCenterView {
                                         }
                                         .to_string(),
                                     )),
-                            ),
+                            )),
                     )
                     .child(
                         div()
@@ -367,6 +386,8 @@ impl ControlCenterView {
                             ),
                     ),
             );
+        } else {
+            self.wifi_password_input.ensure_caret_blink(false, cx);
         }
 
         if self.wifi_networks.is_empty() {
@@ -567,25 +588,29 @@ impl ControlCenterView {
                         );
                     }
 
-                    let mut row = div()
-                        .id(("cc-wifi-net", idx))
-                        .cursor_pointer()
-                        .w_full()
-                        .px(px(st.card_pad))
-                        .py(px(row_pad_y))
-                        .hover(|s| s.bg(rgb(st.row_hover)))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(st.gap_sm))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _ev, _win, cx| {
-                                cx.stop_propagation();
-                                this.prompt_or_join_wifi(ssid_click.clone(), enc_click, cx);
-                            }),
-                        )
+                    let mut row = self.track_rect_idx(
+                        "cc-wifi-net",
+                        idx,
+                        div()
+                            .id(("cc-wifi-net", idx))
+                            .cursor_pointer()
+                            .w_full()
+                            .px(px(st.card_pad))
+                            .py(px(row_pad_y))
+                            .hover(|s| s.bg(rgb(st.row_hover)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(st.gap_sm))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _win, cx| {
+                                    cx.stop_propagation();
+                                    this.prompt_or_join_wifi(ssid_click.clone(), enc_click, cx);
+                                }),
+                            ),
+                    )
                         .child(
                             div()
                                 .w(px(st.circle_sm))
@@ -1541,22 +1566,25 @@ impl ControlCenterView {
 
         let ns_on = self.status.night_shift_enabled;
         let kelvin = self.status.night_shift_kelvin.clamp(2000, 6500);
-        let kelvin_slider_el = renku_smooth_slider(
-            &self.theme,
-            &self.kelvin_slider,
-            track_width,
-            night_amber,
-            ControlState::NORMAL,
-            cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
-                cx.stop_propagation();
-                let next = this.kelvin_slider.begin_drag(
-                    f32::from(ev.position.x),
-                    track_left,
-                    track_width,
-                    SLIDER_THUMB_DIAMETER,
-                );
-                this.apply_kelvin_slider(next, true, cx);
-            }),
+        let kelvin_slider_el = self.track_rect(
+            "cc-kelvin-slider",
+            renku_smooth_slider(
+                &self.theme,
+                &self.kelvin_slider,
+                track_width,
+                night_amber,
+                ControlState::NORMAL,
+                cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
+                    cx.stop_propagation();
+                    let next = this.kelvin_slider.begin_drag(
+                        f32::from(ev.position.x),
+                        track_left,
+                        track_width,
+                        SLIDER_THUMB_DIAMETER,
+                    );
+                    this.apply_kelvin_slider(next, true, cx);
+                }),
+            ),
         );
 
         let night_shift_card = div()
@@ -2155,31 +2183,32 @@ impl ControlCenterView {
             .flex()
             .flex_col();
 
+        let active_preset = self.active_dnd_preset_resolved();
         for (idx, (preset, title, desc)) in presets.into_iter().enumerate() {
-            let is_active = match preset {
-                DndPreset::Off => !self.status.dnd_enabled,
-                DndPreset::Indefinite => self.status.dnd_enabled && self.status.dnd_until <= 0,
-                DndPreset::ForOneHour | DndPreset::UntilEvening => false,
-            };
-            let mut row = div()
-                .id(("cc-dnd-preset", idx))
-                .cursor_pointer()
-                .w_full()
-                .px(px(st.card_pad))
-                .py(px(row_pad_y))
-                .hover(|s| s.bg(rgb(st.row_hover)))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(st.gap_sm))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, _win, cx| {
-                        cx.stop_propagation();
-                        this.apply_dnd_preset(preset, cx);
-                    }),
-                )
+            let is_active = active_preset == Some(preset);
+            let mut row = self.track_rect_idx(
+                "cc-dnd-preset",
+                idx,
+                div()
+                    .id(("cc-dnd-preset", idx))
+                    .cursor_pointer()
+                    .w_full()
+                    .px(px(st.card_pad))
+                    .py(px(row_pad_y))
+                    .hover(|s| s.bg(rgb(st.row_hover)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(st.gap_sm))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.apply_dnd_preset(preset, cx);
+                        }),
+                    ),
+            )
                 .child(
                     div()
                         .flex_1()
@@ -2292,7 +2321,8 @@ impl ControlCenterView {
                             )),
                     ),
             )
-            .child(
+            .child(self.track_rect(
+                "cc-cust-reset",
                 div()
                     .id("cc-cust-reset")
                     .cursor_pointer()
@@ -2317,7 +2347,7 @@ impl ControlCenterView {
                         }),
                     )
                     .child(SharedString::from(self.catalog.tr("Reset").to_string())),
-            );
+            ));
 
         let mut list_card = div()
             .id("cc-cust-list")
@@ -2369,39 +2399,43 @@ impl ControlCenterView {
                         .child({
                             let arrow_sz = (12.0 * st.font_scale).round() as u32;
                             let up_fg = if idx > 0 { st.panel_text } else { st.muted };
-                            div()
-                                .id(("cc-cust-up", idx))
-                                .cursor_pointer()
-                                .w(px((22.0 * st.font_scale).round()))
-                                .h(px((22.0 * st.font_scale).round()))
-                                .rounded(px(3.0))
-                                .bg(rgb(st.btn_bg))
-                                .hover(|s| s.bg(rgb(st.btn_hover)))
-                                .border_1()
-                                .border_color(rgb(st.card_border))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev, _win, cx| {
-                                        cx.stop_propagation();
-                                        if this.layout.move_up(&id_up) {
-                                            this.save_layout(cx);
-                                            cx.notify();
-                                        }
-                                    }),
-                                )
-                                .child(
-                                    img(icon_image(
-                                        ShellIcon::ChevronUp,
-                                        arrow_sz,
-                                        up_fg,
-                                        st.btn_bg,
-                                    ))
-                                    .w(px(arrow_sz as f32))
-                                    .h(px(arrow_sz as f32)),
-                                )
+                            self.track_rect_idx(
+                                "cc-cust-up",
+                                idx,
+                                div()
+                                    .id(("cc-cust-up", idx))
+                                    .cursor_pointer()
+                                    .w(px((22.0 * st.font_scale).round()))
+                                    .h(px((22.0 * st.font_scale).round()))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(st.btn_bg))
+                                    .hover(|s| s.bg(rgb(st.btn_hover)))
+                                    .border_1()
+                                    .border_color(rgb(st.card_border))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _win, cx| {
+                                            cx.stop_propagation();
+                                            if this.layout.move_up(&id_up) {
+                                                this.save_layout(cx);
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child(
+                                        img(icon_image(
+                                            ShellIcon::ChevronUp,
+                                            arrow_sz,
+                                            up_fg,
+                                            st.btn_bg,
+                                        ))
+                                        .w(px(arrow_sz as f32))
+                                        .h(px(arrow_sz as f32)),
+                                    ),
+                            )
                         })
                         .child({
                             let arrow_sz = (12.0 * st.font_scale).round() as u32;
@@ -2410,41 +2444,47 @@ impl ControlCenterView {
                             } else {
                                 st.muted
                             };
-                            div()
-                                .id(("cc-cust-dn", idx))
-                                .cursor_pointer()
-                                .w(px((22.0 * st.font_scale).round()))
-                                .h(px((22.0 * st.font_scale).round()))
-                                .rounded(px(3.0))
-                                .bg(rgb(st.btn_bg))
-                                .hover(|s| s.bg(rgb(st.btn_hover)))
-                                .border_1()
-                                .border_color(rgb(st.card_border))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _ev, _win, cx| {
-                                        cx.stop_propagation();
-                                        if this.layout.move_down(&id_dn) {
-                                            this.save_layout(cx);
-                                            cx.notify();
-                                        }
-                                    }),
-                                )
-                                .child(
-                                    img(icon_image(
-                                        ShellIcon::ChevronDown,
-                                        arrow_sz,
-                                        dn_fg,
-                                        st.btn_bg,
-                                    ))
-                                    .w(px(arrow_sz as f32))
-                                    .h(px(arrow_sz as f32)),
-                                )
+                            self.track_rect_idx(
+                                "cc-cust-dn",
+                                idx,
+                                div()
+                                    .id(("cc-cust-dn", idx))
+                                    .cursor_pointer()
+                                    .w(px((22.0 * st.font_scale).round()))
+                                    .h(px((22.0 * st.font_scale).round()))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(st.btn_bg))
+                                    .hover(|s| s.bg(rgb(st.btn_hover)))
+                                    .border_1()
+                                    .border_color(rgb(st.card_border))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _win, cx| {
+                                            cx.stop_propagation();
+                                            if this.layout.move_down(&id_dn) {
+                                                this.save_layout(cx);
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child(
+                                        img(icon_image(
+                                            ShellIcon::ChevronDown,
+                                            arrow_sz,
+                                            dn_fg,
+                                            st.btn_bg,
+                                        ))
+                                        .w(px(arrow_sz as f32))
+                                        .h(px(arrow_sz as f32)),
+                                    ),
+                            )
                         })
-                        .child(
+                        .child(self.track_rect_idx(
+                            "cc-cust-vis",
+                            idx,
                             div()
                                 .id(("cc-cust-vis", idx))
                                 .cursor_pointer()
@@ -2479,7 +2519,7 @@ impl ControlCenterView {
                                     }
                                     .to_string(),
                                 )),
-                        ),
+                        )),
                 );
             if idx > 0 {
                 row = row.border_t_1().border_color(rgb(st.card_border));

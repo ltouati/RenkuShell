@@ -180,7 +180,7 @@ impl Render for ControlCenterView {
         }
 
         let is_wifi = self.status.network_kind == NetworkKind::Wifi;
-        let mut wifi_row = div()
+        let mut wifi_row = self.track_rect("cc-wifi-row", div()
             .id("cc-wifi-row")
             .cursor_pointer()
             .rounded(px(4.0))
@@ -199,7 +199,8 @@ impl Render for ControlCenterView {
                         this.open_app("/boot/system/preferences/Network", cx);
                     }
                 }),
-            )
+            ));
+        wifi_row = wifi_row
             .child(
                 div()
                     .w(px(circle_lg))
@@ -281,7 +282,8 @@ impl Render for ControlCenterView {
             .justify_between()
             .gap(px(gap_md))
             .child(wifi_row)
-            .child(
+            .child(self.track_rect(
+                "cc-bt-row",
                 div()
                     .id("cc-bt-row")
                     .cursor_pointer()
@@ -386,7 +388,7 @@ impl Render for ControlCenterView {
                                 .h(px(chevron_sz as f32)),
                             ),
                     ),
-            );
+            ));
 
         // Row 1 Right: Do Not Disturb + [Dark Mode | Night Shift]
         let dnd_on = self.status.dnd_enabled;
@@ -411,26 +413,29 @@ impl Render for ControlCenterView {
         let dnd_tile_bg = if dnd_on { accent } else { card_bg };
         let dnd_sub_font = (m.sub_font - 0.8).max(10.0);
 
-        let dnd_tile = div()
-            .id("cc-dnd-tile")
-            .cursor_pointer()
-            .w_full()
-            .px(px(5.0))
-            .py(px(gap_sm))
-            .rounded(px(4.0))
-            .border_1()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _ev, _win, cx| {
-                    cx.stop_propagation();
-                    this.navigate_pane(ActivePane::Dnd);
-                    cx.notify();
-                }),
-            )
+        let dnd_tile = self.track_rect(
+            "cc-dnd-tile",
+            div()
+                .id("cc-dnd-tile")
+                .cursor_pointer()
+                .w_full()
+                .px(px(5.0))
+                .py(px(gap_sm))
+                .rounded(px(4.0))
+                .border_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _win, cx| {
+                        cx.stop_propagation();
+                        this.navigate_pane(ActivePane::Dnd);
+                        cx.notify();
+                    }),
+                ),
+        )
             .child(
                 div()
                     .id("cc-dnd-circle")
@@ -699,22 +704,25 @@ impl Render for ControlCenterView {
             );
 
         // Row 2: Display Brightness card
-        let brightness_slider = renku_smooth_slider(
-            &self.theme,
-            &self.brightness_slider,
-            track_width,
-            accent,
-            ControlState::NORMAL,
-            cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
-                cx.stop_propagation();
-                let next = this.brightness_slider.begin_drag(
-                    f32::from(ev.position.x),
-                    track_left,
-                    track_width,
-                    SLIDER_THUMB_DIAMETER,
-                );
-                this.apply_brightness(next, true, cx);
-            }),
+        let brightness_slider = self.track_rect(
+            "cc-brightness-slider",
+            renku_smooth_slider(
+                &self.theme,
+                &self.brightness_slider,
+                track_width,
+                accent,
+                ControlState::NORMAL,
+                cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
+                    cx.stop_propagation();
+                    let next = this.brightness_slider.begin_drag(
+                        f32::from(ev.position.x),
+                        track_left,
+                        track_width,
+                        SLIDER_THUMB_DIAMETER,
+                    );
+                    this.apply_brightness(next, true, cx);
+                }),
+            ),
         );
         let display_card = div()
             .w_full()
@@ -726,7 +734,8 @@ impl Render for ControlCenterView {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(
+            .child(self.track_rect(
+                "cc-display-header",
                 div()
                     .id("cc-display-header")
                     .cursor_pointer()
@@ -797,27 +806,30 @@ impl Render for ControlCenterView {
                                     ),
                             ),
                     ),
-            )
+            ))
             .child(brightness_slider);
 
         // Row 3: Sound Volume card
         let audio_subtitle = self.status.audio_subtitle(&self.catalog);
-        let volume_slider = renku_smooth_slider(
-            &self.theme,
-            &self.volume_slider,
-            track_width,
-            accent,
-            ControlState::NORMAL,
-            cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
-                cx.stop_propagation();
-                let next = this.volume_slider.begin_drag(
-                    f32::from(ev.position.x),
-                    track_left,
-                    track_width,
-                    SLIDER_THUMB_DIAMETER,
-                );
-                this.apply_volume(next, true, cx);
-            }),
+        let volume_slider = self.track_rect(
+            "cc-volume-slider",
+            renku_smooth_slider(
+                &self.theme,
+                &self.volume_slider,
+                track_width,
+                accent,
+                ControlState::NORMAL,
+                cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
+                    cx.stop_propagation();
+                    let next = this.volume_slider.begin_drag(
+                        f32::from(ev.position.x),
+                        track_left,
+                        track_width,
+                        SLIDER_THUMB_DIAMETER,
+                    );
+                    this.apply_volume(next, true, cx);
+                }),
+            ),
         );
         let speaker_icon = if self.status.muted {
             ShellIcon::SpeakerMuted
@@ -842,7 +854,8 @@ impl Render for ControlCenterView {
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
-                    .child(
+                    .child(self.track_rect(
+                        "cc-sound-header",
                         div()
                             .id("cc-sound-header")
                             .cursor_pointer()
@@ -884,7 +897,7 @@ impl Render for ControlCenterView {
                                     .text_color(rgb(muted))
                                     .child(audio_subtitle),
                             ),
-                    )
+                    ))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -892,7 +905,8 @@ impl Render for ControlCenterView {
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
-                            .child(
+                            .child(self.track_rect(
+                                "cc-mute-toggle",
                                 div()
                                     .id("cc-mute-toggle")
                                     .cursor_pointer()
@@ -912,7 +926,7 @@ impl Render for ControlCenterView {
                                         }),
                                     )
                                     .child(format!("{}%", self.status.volume_percent())),
-                            )
+                            ))
                             .child(
                                 div()
                                     .id("cc-sound-chevron")
@@ -1322,53 +1336,56 @@ impl Render for ControlCenterView {
             } else {
                 muted
             };
-            div()
-                .id("cc-battery-status")
-                .cursor_pointer()
-                .px(px(4.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
-                .hover(|s| s.bg(rgb(row_hover)))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px((5.0 * font_scale).round()))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _ev, _win, cx| {
-                        cx.stop_propagation();
-                        this.open_battery_pane(cx);
-                    }),
-                )
-                .child(
-                    img(battery_icon_image(
-                        pct,
-                        self.status.battery_charging,
-                        bat_h,
-                        muted,
-                        bat_fill,
-                        panel_bg,
-                    ))
-                    .w(px(bat_w as f32))
-                    .h(px(bat_h as f32)),
-                )
-                .child(
-                    div()
-                        .text_size(px(m.sub_font))
-                        .text_color(rgb(pct_color))
-                        .child(format!("{pct}%")),
-                )
-                .child(
-                    img(icon_image(
-                        ShellIcon::ChevronRight,
-                        (10.0 * font_scale).round() as u32,
-                        muted,
-                        panel_bg,
-                    ))
-                    .w(px((10.0 * font_scale).round()))
-                    .h(px((10.0 * font_scale).round())),
-                )
-                .into_any_element()
+            self.track_rect(
+                "cc-battery-status",
+                div()
+                    .id("cc-battery-status")
+                    .cursor_pointer()
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .hover(|s| s.bg(rgb(row_hover)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px((5.0 * font_scale).round()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.open_battery_pane(cx);
+                        }),
+                    )
+                    .child(
+                        img(battery_icon_image(
+                            pct,
+                            self.status.battery_charging,
+                            bat_h,
+                            muted,
+                            bat_fill,
+                            panel_bg,
+                        ))
+                        .w(px(bat_w as f32))
+                        .h(px(bat_h as f32)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(m.sub_font))
+                            .text_color(rgb(pct_color))
+                            .child(format!("{pct}%")),
+                    )
+                    .child(
+                        img(icon_image(
+                            ShellIcon::ChevronRight,
+                            (10.0 * font_scale).round() as u32,
+                            muted,
+                            panel_bg,
+                        ))
+                        .w(px((10.0 * font_scale).round()))
+                        .h(px((10.0 * font_scale).round())),
+                    ),
+            )
+            .into_any_element()
         } else {
             div()
                 .text_size(px(m.sub_font))
@@ -1391,7 +1408,8 @@ impl Render for ControlCenterView {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
+                    .child(self.track_rect(
+                        "cc-open-customize",
                         div()
                             .id("cc-open-customize")
                             .cursor_pointer()
@@ -1415,7 +1433,7 @@ impl Render for ControlCenterView {
                             .child(SharedString::from(
                                 self.catalog.tr("Customize").to_string(),
                             )),
-                    )
+                    ))
                     .child(
                         div()
                             .id("cc-open-appearance")
@@ -1515,7 +1533,9 @@ impl Render for ControlCenterView {
                     );
                 }
 
-                row = row.child(
+                row = row.child(self.track_rect_idx(
+                    "cc-sdk-tile",
+                    w_idx,
                     div()
                         .id(("cc-sdk-tile", w_idx))
                         .cursor_pointer()
@@ -1554,7 +1574,7 @@ impl Render for ControlCenterView {
                                 ),
                         )
                         .child(text_col),
-                );
+                ));
             }
             rows.push(row.into_any_element());
         };
@@ -1835,6 +1855,7 @@ impl ControlCenterView {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(
                 div()
                     .size_full()

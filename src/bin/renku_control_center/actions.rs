@@ -3,13 +3,16 @@
 
 use crate::types::{
     ActivePane, ControlCenterConfig, ControlCenterView, cap_wifi_password_append,
+    split_wifi_password_for_caret,
 };
 use gpui::{Context, KeyDownEvent, MouseMoveEvent, MouseUpEvent, Window};
 use renku_kit::{HaikuTheme, SliderState, TextInputState};
 use renku_shell::bridge;
 use renku_shell::i18n::Catalog;
 use renku_shell::instance::{dismiss_if_running, pid_file_for};
-use renku_shell::layout::{ControlCenterLayout, DndPreset, compute_dnd_until};
+use renku_shell::layout::{
+    ControlCenterLayout, DndPreset, compute_dnd_until, resolve_active_dnd_preset,
+};
 use renku_shell::live_sync::{self, DragGuards, SystemEvents};
 use renku_shell::media_thumb::{load_media_preview, parse_file_uri};
 use renku_shell::plugins::{self, ControlWidget, ControlWidgetKind};
@@ -32,6 +35,7 @@ impl ControlCenterView {
             dismiss_on_blur,
             popover_width,
             initial_pane,
+            layout_path,
         } = cfg;
         let status = SystemStatus {
             dark_mode: theme.is_dark(),
@@ -85,7 +89,8 @@ impl ControlCenterView {
         })
         .detach();
 
-        let raw_saved = ControlCenterLayout::load_raw(&ControlCenterLayout::default_path());
+        let layout_path = layout_path.unwrap_or_else(ControlCenterLayout::default_path);
+        let raw_saved = ControlCenterLayout::load_raw(&layout_path);
         let mut layout = raw_saved.clone();
         layout.reconcile_with(&[]);
         let focus_handle = cx.focus_handle();
@@ -114,7 +119,9 @@ impl ControlCenterView {
             audio_gen: 0,
             scan_animating: false,
             layout,
+            layout_path,
             raw_saved_layout: Some(raw_saved),
+            active_dnd_preset: None,
             custom_widgets: Vec::new(),
             widget_sliders: HashMap::new(),
             widget_action_gen: HashMap::new(),
@@ -144,6 +151,8 @@ impl ControlCenterView {
             opened_at: Instant::now(),
             dismiss_on_blur,
             popover_width,
+            #[cfg(test)]
+            test_rects: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
         };
         view.load_initial_state(initial_pane, cx);
         view.start_live_system_sync(cx);
@@ -1058,6 +1067,7 @@ impl ControlCenterView {
         let next = !self.status.dnd_enabled;
         self.status.dnd_enabled = next;
         self.status.dnd_until = 0;
+        self.active_dnd_preset = None;
         cx.notify();
         cx.background_executor()
             .spawn(async move {
@@ -1072,6 +1082,10 @@ impl ControlCenterView {
         let (enabled, until) = compute_dnd_until(preset, now, h, m);
         self.status.dnd_enabled = enabled;
         self.status.dnd_until = until;
+        self.active_dnd_preset = match preset {
+            DndPreset::ForOneHour | DndPreset::UntilEvening => Some((preset, until)),
+            DndPreset::Off | DndPreset::Indefinite => None,
+        };
         self.navigate_pane(ActivePane::Main);
         cx.notify();
         cx.background_executor()
@@ -1088,6 +1102,7 @@ impl ControlCenterView {
             return;
         }
         self.layout_save_active = true;
+        let save_path = self.layout_path.clone();
         cx.spawn(async move |weak, cx| {
             loop {
                 let next = weak
@@ -1098,11 +1113,10 @@ impl ControlCenterView {
                     let _ = weak.update(cx, |this, _| this.layout_save_active = false);
                     break;
                 };
+                let target_path = save_path.clone();
                 cx.background_executor()
                     .spawn(async move {
-                        if let Err(err) =
-                            layout_snapshot.save_to(&ControlCenterLayout::default_path())
-                        {
+                        if let Err(err) = layout_snapshot.save_to(&target_path) {
                             eprintln!("renku-control-center: failed to save layout: {err}");
                         }
                     })
@@ -1408,6 +1422,86 @@ impl ControlCenterView {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn track_rect<E: gpui::ParentElement + gpui::Styled>(
+        &self,
+        key: &'static str,
+        el: E,
+    ) -> E {
+        use gpui::Styled as _;
+        let map = self.test_rects.clone();
+        el.relative().child(
+            gpui::canvas(
+                move |bounds, _w, _cx| {
+                    map.borrow_mut().insert(key.to_string(), bounds);
+                },
+                |_bounds, (), _w, _cx| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(crate) fn track_rect<E>(&self, _key: &'static str, el: E) -> E {
+        el
+    }
+
+    #[cfg(test)]
+    pub(crate) fn track_rect_idx<E: gpui::ParentElement + gpui::Styled>(
+        &self,
+        prefix: &'static str,
+        idx: usize,
+        el: E,
+    ) -> E {
+        use gpui::Styled as _;
+        let map = self.test_rects.clone();
+        let key = format!("{prefix}-{idx}");
+        el.relative().child(
+            gpui::canvas(
+                move |bounds, _w, _cx| {
+                    map.borrow_mut().insert(key.clone(), bounds);
+                },
+                |_bounds, (), _w, _cx| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(crate) fn track_rect_idx<E>(&self, _prefix: &'static str, _idx: usize, el: E) -> E {
+        el
+    }
+
+    pub(crate) fn wifi_password_display_parts(&self) -> (String, String) {
+        split_wifi_password_for_caret(
+            self.wifi_password_input.text(),
+            self.wifi_password_input.cursor_char_index(),
+            self.wifi_password_reveal,
+        )
+    }
+
+    pub(crate) fn active_dnd_preset_resolved(&self) -> Option<DndPreset> {
+        let now = current_unix_secs();
+        let (h, m) = bridge::current_local_hm();
+        resolve_active_dnd_preset(
+            self.status.dnd_enabled,
+            self.status.dnd_until,
+            now,
+            h,
+            m,
+            self.active_dnd_preset,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_dnd_preset_active(&self, preset: DndPreset) -> bool {
+        self.active_dnd_preset_resolved() == Some(preset)
+    }
+
     pub(crate) fn on_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -1420,11 +1514,12 @@ impl ControlCenterView {
                 "escape" => {
                     self.wifi_password_ssid = None;
                     self.wifi_password_input.zeroize_clear();
+                    self.wifi_password_input.ensure_caret_blink(false, cx);
                     self.wifi_password_reveal = false;
                     cx.notify();
                     return;
                 }
-                "enter" => {
+                "enter" | "return" => {
                     self.submit_wifi_password(cx);
                     return;
                 }
@@ -1483,8 +1578,12 @@ impl ControlCenterView {
         }
 
         if key == "escape" {
-            dismiss_if_running(&pid_file_for("notification-center"));
-            cx.quit();
+            if self.active_pane() != ActivePane::Main {
+                self.go_back_main(cx);
+            } else {
+                dismiss_if_running(&pid_file_for("notification-center"));
+                cx.quit();
+            }
         }
     }
 

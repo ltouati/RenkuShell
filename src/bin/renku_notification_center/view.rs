@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 use gpui::{
-    Bounds, Context, FocusHandle, KeyDownEvent, Pixels, RenderImage, ScrollDelta, ScrollEvent,
-    Window,
+    Bounds, Context, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels,
+    RenderImage, ScrollDelta, ScrollEvent, Window,
 };
 use image::{Frame, RgbaImage};
 use renku_kit::{HaikuTheme, ScrollBarState};
@@ -57,12 +57,15 @@ pub(crate) struct NotificationCenterView {
     pub(crate) measured_list_width: f32,
     pub(crate) pending_reload: bool,
     pub(crate) scrollbar: ScrollBarState,
+    pub(crate) scrollbar_travel_px: f32,
     pub(crate) reload_gen: u64,
     pub(crate) preview_sample: bool,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) opened_at: Instant,
     pub(crate) drawer_height: f32,
     pub(crate) dismiss_on_blur: bool,
+    #[cfg(test)]
+    pub(crate) test_rects: std::rc::Rc<std::cell::RefCell<HashMap<String, Bounds<Pixels>>>>,
 }
 
 impl Drop for NotificationCenterView {
@@ -155,6 +158,7 @@ impl NotificationCenterView {
         cx.observe_window_activation(window, |this, win, cx| {
             if this.dismiss_on_blur
                 && !win.is_window_active()
+                && !this.scrollbar.is_dragging()
                 && this.opened_at.elapsed() > Duration::from_millis(350)
             {
                 cx.quit();
@@ -190,12 +194,15 @@ impl NotificationCenterView {
             measured_list_width: BASE_DRAWER_WIDTH - 24.0,
             pending_reload: false,
             scrollbar: ScrollBarState::new(),
+            scrollbar_travel_px: 0.0,
             reload_gen: 0,
             preview_sample,
             focus_handle,
             opened_at: Instant::now(),
             drawer_height,
             dismiss_on_blur,
+            #[cfg(test)]
+            test_rects: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
         };
         view.customized.entries = view.snapshot.entries.clone();
         view.rebuild_visible_cards();
@@ -782,6 +789,91 @@ impl NotificationCenterView {
         };
         if dy != 0 {
             self.scrollbar.scroll_by(dy);
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn track_rect<E: gpui::ParentElement + gpui::Styled>(
+        &self,
+        key: &'static str,
+        el: E,
+    ) -> E {
+        use gpui::Styled as _;
+        let map = self.test_rects.clone();
+        el.relative().child(
+            gpui::canvas(
+                move |bounds, _w, _cx| {
+                    map.borrow_mut().insert(key.to_string(), bounds);
+                },
+                |_bounds, (), _w, _cx| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(crate) fn track_rect<E>(&self, _key: &'static str, el: E) -> E {
+        el
+    }
+
+    #[cfg(test)]
+    pub(crate) fn track_rect_idx<E: gpui::ParentElement + gpui::Styled>(
+        &self,
+        prefix: &'static str,
+        idx: usize,
+        el: E,
+    ) -> E {
+        use gpui::Styled as _;
+        let map = self.test_rects.clone();
+        let key = format!("{prefix}-{idx}");
+        el.relative().child(
+            gpui::canvas(
+                move |bounds, _w, _cx| {
+                    map.borrow_mut().insert(key.clone(), bounds);
+                },
+                |_bounds, (), _w, _cx| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(crate) fn track_rect_idx<E>(&self, _prefix: &'static str, _idx: usize, el: E) -> E {
+        el
+    }
+
+    pub(crate) fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scrollbar.is_dragging() && event.pressed_button != Some(MouseButton::Left) {
+            self.scrollbar.end_drag();
+            cx.notify();
+            return;
+        }
+        if self
+            .scrollbar
+            .drag_to(f32::from(event.position.y), self.scrollbar_travel_px)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn on_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scrollbar.is_dragging() {
+            self.scrollbar.end_drag();
             cx.notify();
         }
     }

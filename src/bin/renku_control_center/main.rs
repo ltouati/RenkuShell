@@ -9,6 +9,8 @@
 mod actions;
 mod main_view;
 mod panes;
+#[cfg(test)]
+mod tests;
 mod types;
 
 use crate::types::{
@@ -118,6 +120,7 @@ fn main() -> ExitCode {
                             dismiss_on_blur: !keep_open,
                             popover_width: width,
                             initial_pane,
+                            layout_path: None,
                         },
                         window,
                         cx,

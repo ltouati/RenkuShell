@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 mod render;
+#[cfg(test)]
+mod tests;
 mod view;
 
 use crate::view::{BASE_DRAWER_MAX_HEIGHT, BASE_DRAWER_WIDTH, NotificationCenterView};
