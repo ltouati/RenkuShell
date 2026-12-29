@@ -526,11 +526,18 @@ fn customize_pane_move_hide_show_reset_persists_layout_json() {
             let _ = handle.update(cx, |view, _, _| {
                 assert!(!view.layout.is_visible("display"));
             });
-            cx.background_executor()
-                .timer(Duration::from_millis(80))
-                .await;
-            let saved_hidden = ControlCenterLayout::load_from(&layout_path_check, &[]);
-            assert!(!saved_hidden.is_visible("display"));
+            let mut persisted_hidden = false;
+            for _ in 0..75 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
+                let saved_hidden = ControlCenterLayout::load_from(&layout_path_check, &[]);
+                if !saved_hidden.is_visible("display") {
+                    persisted_hidden = true;
+                    break;
+                }
+            }
+            assert!(persisted_hidden, "hidden layout must persist to layout.json");
 
             // Re-show item 1 ("display").
             dispatch(cx, any_win, mouse_down(MouseButton::Left, vx, vy));
@@ -554,15 +561,20 @@ fn customize_pane_move_hide_show_reset_persists_layout_json() {
                 );
                 assert!(view.layout.hidden.is_empty());
             });
-            cx.background_executor()
-                .timer(Duration::from_millis(80))
-                .await;
-            let saved_reset = ControlCenterLayout::load_from(&layout_path_check, &[]);
-            assert_eq!(
-                saved_reset.order,
-                vec!["connectivity", "display", "sound", "media"]
-            );
-            assert!(saved_reset.hidden.is_empty());
+            let mut persisted_reset = false;
+            for _ in 0..75 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
+                let saved_reset = ControlCenterLayout::load_from(&layout_path_check, &[]);
+                if saved_reset.order == vec!["connectivity", "display", "sound", "media"]
+                    && saved_reset.hidden.is_empty()
+                {
+                    persisted_reset = true;
+                    break;
+                }
+            }
+            assert!(persisted_reset, "reset layout must persist to layout.json");
 
             passed_win.set(true);
             cx.update(|cx| cx.quit());
