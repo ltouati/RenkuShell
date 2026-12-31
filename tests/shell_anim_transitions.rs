@@ -120,3 +120,101 @@ fn pane_and_surface_transitions_apply_expected_directional_offsets() {
         assert!(anim.is_settled());
     }
 }
+
+#[test]
+fn window_slide_controller_slides_in_from_closest_edge_and_dismisses_cleanly() {
+    use gpui::{
+        AppContext, Application, Bounds, Context, IntoElement, Render, Window, WindowBounds,
+        WindowKind, WindowOptions, point, px, size,
+    };
+    use renku_shell::anchor::{
+        DeskbarLocation, DesktopLayout, ScreenEdge, closest_screen_edge, compute_popover_rect,
+        shell_popover_window_flags, slide_start_origin,
+    };
+    use renku_shell::shell_anim::WindowSlideController;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    struct DummySlideView;
+    impl Render for DummySlideView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    let layout = DesktopLayout {
+        screen_width: 1440.0,
+        screen_height: 900.0,
+        deskbar_location: DeskbarLocation::Bottom,
+        deskbar_left: 0.0,
+        deskbar_top: 860.0,
+        deskbar_right: 1439.0,
+        deskbar_bottom: 899.0,
+        deskbar_expanded: true,
+    };
+    let target = compute_popover_rect(layout, 360.0, 440.0);
+    let edge = closest_screen_edge(layout, target);
+    assert_eq!(edge, ScreenEdge::Right);
+    let start = slide_start_origin(layout, target, edge);
+    assert_eq!(start, (1440.0, target.y));
+
+    let platform = gpui_renku::RenkuPlatform::new_headless_software(2000);
+    let platform_for_run = platform.clone();
+    let landed = Rc::new(Cell::new(false));
+    let landed_cb = landed.clone();
+
+    Application::with_platform(platform).run(move |cx| {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(start.0), px(start.1)),
+                size(px(target.width), px(target.height)),
+            ))),
+            titlebar: None,
+            kind: WindowKind::PopUp,
+            ..Default::default()
+        };
+        let plat_slide = platform_for_run.clone();
+        let plat_check = platform_for_run.clone();
+        let task = platform_for_run.open_window_with_flags(
+            shell_popover_window_flags(),
+            options,
+            cx,
+            move |window, cx| {
+                let ctrl = WindowSlideController::new_with_durations(
+                    plat_slide,
+                    window.window_handle(),
+                    start,
+                    target,
+                    32,
+                    24,
+                );
+                ctrl.start_slide_in(cx);
+                let dismiss = ctrl.dismiss_callback();
+                let landed_inner = landed_cb.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                    let origin = plat_check
+                        .primary_window_state()
+                        .map(|s| s.lock().bounds.origin)
+                        .expect("window state");
+                    assert_eq!(f32::from(origin.x), target.x);
+                    assert_eq!(f32::from(origin.y), target.y);
+                    landed_inner.set(true);
+                    // Trigger idempotent slide-out dismiss (calling twice must be safe)
+                    cx.update(|cx| {
+                        dismiss(cx);
+                        dismiss(cx);
+                    });
+                })
+                .detach();
+                cx.new(|_| DummySlideView)
+            },
+        );
+        task.detach();
+    });
+
+    assert!(landed.get(), "window must slide smoothly from Right boundary to target");
+}

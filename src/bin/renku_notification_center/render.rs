@@ -18,7 +18,7 @@ use renku_shell::notifications::{
 };
 use renku_shell::shell_anim::{
     drawer_appear_motion, drawer_appear_transition, section_reveal_motion,
-    section_reveal_transition, toggle_bg_motion,
+    section_reveal_transition, toggle_bg_motion, window_slide_content_transition,
 };
 use renku_shell::status::{
     blend_rgb, contrast_on, current_unix_secs, ensure_white_text_accent, format_date_parts,
@@ -1194,7 +1194,11 @@ impl Render for NotificationCenterView {
                             .child(body_row)
                             .with_appear_transition(
                                 "nc-drawer-appear",
-                                drawer_appear_transition(),
+                                if self.dismiss_slide.is_some() {
+                                    window_slide_content_transition()
+                                } else {
+                                    drawer_appear_transition()
+                                },
                                 drawer_appear_motion(),
                             ),
                     ),

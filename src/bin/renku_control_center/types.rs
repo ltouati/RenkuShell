@@ -193,6 +193,7 @@ pub(crate) struct ControlCenterView {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) opened_at: Instant,
     pub(crate) dismiss_on_blur: bool,
+    pub(crate) dismiss_slide: Option<renku_shell::shell_anim::DismissSlideCallback>,
     pub(crate) popover_width: f32,
     #[cfg(test)]
     pub(crate) test_rects: std::rc::Rc<std::cell::RefCell<HashMap<String, gpui::Bounds<gpui::Pixels>>>>,

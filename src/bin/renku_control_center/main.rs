@@ -21,12 +21,14 @@ use gpui::{
 };
 use renku_kit::HaikuTheme;
 use renku_shell::anchor::{
-    SurfaceRect, compute_popover_rect, popover_max_height, shell_popover_window_flags,
+    closest_screen_edge, compute_popover_rect, popover_max_height, shell_popover_window_flags,
+    slide_start_origin,
 };
 use renku_shell::bridge;
 use renku_shell::i18n::Catalog;
 use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, toggle_acquire};
 use renku_shell::plugins;
+use renku_shell::shell_anim::WindowSlideController;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -93,38 +95,46 @@ fn main() -> ExitCode {
         let discovered_widget_count = plugins::discover_executables(&plugin_dirs).len();
         let (pop_w, pop_h, _) =
             popover_dimensions_for_count(&theme, discovered_widget_count, max_h);
-        let SurfaceRect {
-            x,
-            y,
-            width,
-            height,
-        } = compute_popover_rect(layout, pop_w, pop_h);
+        let target = compute_popover_rect(layout, pop_w, pop_h);
+        let edge = closest_screen_edge(layout, target);
+        let start = slide_start_origin(layout, target, edge);
 
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                point(px(x), px(y)),
-                size(px(width), px(height)),
+                point(px(start.0), px(start.1)),
+                size(px(target.width), px(target.height)),
             ))),
             titlebar: None,
             kind: WindowKind::PopUp,
             ..Default::default()
         };
 
+        let platform_for_slide = platform_for_run.clone();
         platform_for_run
             .open_window_with_flags(shell_popover_window_flags(), options, cx, move |window, cx| {
+                let slide = WindowSlideController::new(
+                    platform_for_slide,
+                    window.window_handle(),
+                    start,
+                    target,
+                );
+                slide.start_slide_in(cx);
+                let dismiss_cb = slide.dismiss_callback();
                 cx.new(|cx| {
-                    ControlCenterView::new(
+                    let mut view = ControlCenterView::new(
                         theme,
                         catalog,
                         ControlCenterConfig {
                             dismiss_on_blur: !keep_open,
-                            popover_width: width,
+                            popover_width: target.width,
                             initial_pane,
                             layout_path: None,
                         },
                         window,
                         cx,
-                    )
+                    );
+                    view.set_dismiss_slide(dismiss_cb);
+                    view
                 })
             })
             .detach();

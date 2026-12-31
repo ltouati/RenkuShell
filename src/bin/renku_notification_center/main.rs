@@ -16,10 +16,13 @@ use gpui::{
     App, AppContext, Application, Bounds, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 use renku_kit::HaikuTheme;
-use renku_shell::anchor::{SurfaceRect, compute_drawer_rect_sized, shell_popover_window_flags};
+use renku_shell::anchor::{
+    closest_screen_edge, compute_drawer_rect_sized, shell_popover_window_flags, slide_start_origin,
+};
 use renku_shell::bridge;
 use renku_shell::i18n::Catalog;
 use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, toggle_acquire};
+use renku_shell::shell_anim::WindowSlideController;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -65,35 +68,43 @@ fn main() -> ExitCode {
         let font_scale = (theme.metrics().plain_font / 12.0).clamp(1.0, 2.0);
         let drawer_w = (BASE_DRAWER_WIDTH * font_scale).round();
         let drawer_max_h = (BASE_DRAWER_MAX_HEIGHT * font_scale).round();
-        let SurfaceRect {
-            x,
-            y,
-            width,
-            height,
-        } = compute_drawer_rect_sized(layout, drawer_w, drawer_max_h);
+        let target = compute_drawer_rect_sized(layout, drawer_w, drawer_max_h);
+        let edge = closest_screen_edge(layout, target);
+        let start = slide_start_origin(layout, target, edge);
 
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                point(px(x), px(y)),
-                size(px(width), px(height)),
+                point(px(start.0), px(start.1)),
+                size(px(target.width), px(target.height)),
             ))),
             titlebar: None,
             kind: WindowKind::PopUp,
             ..Default::default()
         };
 
+        let platform_for_slide = platform_for_run.clone();
         platform_for_run
             .open_window_with_flags(shell_popover_window_flags(), options, cx, move |window, cx| {
+                let slide = WindowSlideController::new(
+                    platform_for_slide,
+                    window.window_handle(),
+                    start,
+                    target,
+                );
+                slide.start_slide_in(cx);
+                let dismiss_cb = slide.dismiss_callback();
                 cx.new(|cx| {
-                    NotificationCenterView::new(
+                    let mut view = NotificationCenterView::new(
                         theme,
                         catalog,
-                        height,
+                        target.height,
                         !keep_open,
                         preview_sample,
                         window,
                         cx,
-                    )
+                    );
+                    view.set_dismiss_slide(dismiss_cb);
+                    view
                 })
             })
             .detach();

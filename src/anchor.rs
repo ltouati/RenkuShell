@@ -216,14 +216,97 @@ fn clamp_to_screen(layout: DesktopLayout, x: f32, y: f32, width: f32, height: f3
     }
 }
 
+/// Screen boundary closest to an anchored shell surface, used to choose the
+/// slide-in / slide-out travel direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Returns the screen boundary closest to `rect` on `layout`.
+///
+/// Exact ties (`< 0.5px`) break in favor of horizontal edges (`Right`/`Left`)
+/// before vertical edges (`Top`/`Bottom`) so corner-anchored drawers slide
+/// horizontally when equidistant.
+pub fn closest_screen_edge(layout: DesktopLayout, rect: SurfaceRect) -> ScreenEdge {
+    let dist_left = rect.x.max(0.0);
+    let dist_right = (layout.screen_width - (rect.x + rect.width)).max(0.0);
+    let dist_top = rect.y.max(0.0);
+    let dist_bottom = (layout.screen_height - (rect.y + rect.height)).max(0.0);
+
+    let (h_edge, h_dist) = if dist_right <= dist_left {
+        (ScreenEdge::Right, dist_right)
+    } else {
+        (ScreenEdge::Left, dist_left)
+    };
+    let (v_edge, v_dist) = if dist_top <= dist_bottom {
+        (ScreenEdge::Top, dist_top)
+    } else {
+        (ScreenEdge::Bottom, dist_bottom)
+    };
+
+    if h_dist <= v_dist + 0.5 {
+        h_edge
+    } else {
+        v_edge
+    }
+}
+
+/// Computes the off-screen starting origin `(x, y)` flush outside `edge` from
+/// which a window slides cleanly into `target`.
+pub fn slide_start_origin(layout: DesktopLayout, target: SurfaceRect, edge: ScreenEdge) -> (f32, f32) {
+    match edge {
+        ScreenEdge::Right => (layout.screen_width.round(), target.y),
+        ScreenEdge::Left => ((-target.width).round(), target.y),
+        ScreenEdge::Top => (target.x, (-target.height).round()),
+        ScreenEdge::Bottom => (target.x, layout.screen_height.round()),
+    }
+}
+
+/// Cubic ease-out slide-in interpolation from `start` to `target` (`progress` in `0.0..=1.0`).
+pub fn interpolate_slide_origin(start: (f32, f32), target: SurfaceRect, progress: f32) -> (f32, f32) {
+    let t = progress.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return start;
+    }
+    if t >= 1.0 {
+        return (target.x, target.y);
+    }
+    let inv = 1.0 - t;
+    let eased = 1.0 - inv * inv * inv;
+    let x = (start.0 + (target.x - start.0) * eased).round();
+    let y = (start.1 + (target.y - start.1) * eased).round();
+    (x, y)
+}
+
+/// Cubic ease-in slide-out interpolation from `target` back to `end` (`progress` in `0.0..=1.0`).
+pub fn interpolate_slide_out_origin(target: SurfaceRect, end: (f32, f32), progress: f32) -> (f32, f32) {
+    let t = progress.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return (target.x, target.y);
+    }
+    if t >= 1.0 {
+        return end;
+    }
+    let eased = t * t * t;
+    let x = (target.x + (end.0 - target.x) * eased).round();
+    let y = (target.y + (end.1 - target.y) * eased).round();
+    (x, y)
+}
+
 /// Native window flags for floating RenkuOS shell popovers and drawers
 /// (Control Center and Notification Center), opting into `app_server`'s
-/// soft Gaussian compositor drop shadow (`B_BORDERED_WINDOW_LOOK`).
+/// soft Gaussian compositor drop shadow (`B_BORDERED_WINDOW_LOOK`) and
+/// off-screen start placement for smooth screen-edge slide animations.
 pub const fn shell_popover_window_flags() -> renku_window::WindowFlags {
     renku_window::WindowFlags(
         renku_window::WindowFlags::BORDERLESS.0
             | renku_window::WindowFlags::FLOATING.0
-            | renku_window::WindowFlags::SHADOW.0,
+            | renku_window::WindowFlags::SHADOW.0
+            | renku_window::WindowFlags::ALLOW_OFFSCREEN.0,
     )
 }
 
@@ -337,6 +420,7 @@ mod tests {
         assert_ne!(flags.0 & renku_window::WindowFlags::BORDERLESS.0, 0);
         assert_ne!(flags.0 & renku_window::WindowFlags::FLOATING.0, 0);
         assert_ne!(flags.0 & renku_window::WindowFlags::SHADOW.0, 0);
+        assert_ne!(flags.0 & renku_window::WindowFlags::ALLOW_OFFSCREEN.0, 0);
         assert_eq!(flags.0 & renku_window::WindowFlags::DESKBAR.0, 0);
         assert_eq!(flags.0 & renku_window::WindowFlags::MATCH_SCREEN.0, 0);
     }
@@ -362,5 +446,107 @@ mod tests {
             ..vertical
         };
         assert_eq!(popover_max_height(bottom), 721.0);
+    }
+
+    #[test]
+    fn closest_screen_edge_picks_nearest_boundary_across_all_deskbar_layouts() {
+        // Bottom Deskbar (h=40): rect sits 8px from Right edge vs 48px from Bottom -> Right
+        let bottom = DesktopLayout {
+            screen_width: 1440.0,
+            screen_height: 900.0,
+            deskbar_location: DeskbarLocation::Bottom,
+            deskbar_left: 0.0,
+            deskbar_top: 860.0,
+            deskbar_right: 1439.0,
+            deskbar_bottom: 899.0,
+            deskbar_expanded: true,
+        };
+        let pop_b = compute_popover_rect(bottom, 360.0, 440.0);
+        assert_eq!(closest_screen_edge(bottom, pop_b), ScreenEdge::Right);
+        assert_eq!(
+            slide_start_origin(bottom, pop_b, ScreenEdge::Right),
+            (1440.0, pop_b.y)
+        );
+        let draw_b = compute_drawer_rect(bottom, 360.0);
+        assert_eq!(closest_screen_edge(bottom, draw_b), ScreenEdge::Right);
+
+        // Top Deskbar (h=36): rect sits 8px from Right edge vs 44px from Top -> Right
+        let top = DesktopLayout {
+            deskbar_location: DeskbarLocation::Top,
+            deskbar_top: 0.0,
+            deskbar_bottom: 35.0,
+            ..bottom
+        };
+        let pop_t = compute_popover_rect(top, 360.0, 440.0);
+        assert_eq!(closest_screen_edge(top, pop_t), ScreenEdge::Right);
+
+        // RightTop vertical Deskbar (w=154): rect sits 8px from Top vs 162px from Right -> Top
+        let right_top = DesktopLayout::default();
+        let pop_rt = compute_popover_rect(right_top, 360.0, 440.0);
+        assert_eq!(closest_screen_edge(right_top, pop_rt), ScreenEdge::Top);
+        assert_eq!(
+            slide_start_origin(right_top, pop_rt, ScreenEdge::Top),
+            (pop_rt.x, -pop_rt.height)
+        );
+
+        // RightBottom vertical Deskbar: rect sits 8px from Bottom vs 162px from Right -> Bottom
+        let right_bottom = DesktopLayout {
+            deskbar_location: DeskbarLocation::RightBottom,
+            deskbar_top: 620.0,
+            deskbar_bottom: 799.0,
+            ..right_top
+        };
+        let pop_rb = compute_popover_rect(right_bottom, 360.0, 440.0);
+        assert_eq!(
+            closest_screen_edge(right_bottom, pop_rb),
+            ScreenEdge::Bottom
+        );
+        assert_eq!(
+            slide_start_origin(right_bottom, pop_rb, ScreenEdge::Bottom),
+            (pop_rb.x, right_bottom.screen_height)
+        );
+
+        // Left-edge anchored rect (x=8, y=200): closest boundary is Left
+        let left_rect = SurfaceRect {
+            x: 8.0,
+            y: 200.0,
+            width: 360.0,
+            height: 440.0,
+        };
+        assert_eq!(closest_screen_edge(bottom, left_rect), ScreenEdge::Left);
+        assert_eq!(
+            slide_start_origin(bottom, left_rect, ScreenEdge::Left),
+            (-360.0, 200.0)
+        );
+    }
+
+    #[test]
+    fn slide_interpolation_starts_at_boundary_eases_monotonically_and_snaps_to_target() {
+        let target = SurfaceRect {
+            x: 1072.0,
+            y: 412.0,
+            width: 360.0,
+            height: 440.0,
+        };
+        let start = (1440.0, 412.0);
+        assert_eq!(interpolate_slide_origin(start, target, 0.0), start);
+        let mid = interpolate_slide_origin(start, target, 0.5);
+        assert!(mid.0 < start.0 && mid.0 > target.x);
+        assert_eq!(mid.1, target.y);
+        // Ease-out cubic is faster than linear at t=0.5 (87.5% of travel done)
+        assert!(mid.0 < (start.0 + target.x) * 0.5);
+        assert_eq!(
+            interpolate_slide_origin(start, target, 1.0),
+            (target.x, target.y)
+        );
+
+        // Slide-out glides monotonically back from target to offscreen boundary
+        assert_eq!(
+            interpolate_slide_out_origin(target, start, 0.0),
+            (target.x, target.y)
+        );
+        let mid_out = interpolate_slide_out_origin(target, start, 0.5);
+        assert!(mid_out.0 > target.x && mid_out.0 < start.0);
+        assert_eq!(interpolate_slide_out_origin(target, start, 1.0), start);
     }
 }

@@ -64,6 +64,7 @@ pub(crate) struct NotificationCenterView {
     pub(crate) opened_at: Instant,
     pub(crate) drawer_height: f32,
     pub(crate) dismiss_on_blur: bool,
+    pub(crate) dismiss_slide: Option<renku_shell::shell_anim::DismissSlideCallback>,
     #[cfg(test)]
     pub(crate) test_rects: std::rc::Rc<std::cell::RefCell<HashMap<String, Bounds<Pixels>>>>,
 }
@@ -161,7 +162,7 @@ impl NotificationCenterView {
                 && !this.scrollbar.is_dragging()
                 && this.opened_at.elapsed() > Duration::from_millis(350)
             {
-                cx.quit();
+                this.dismiss_window(cx);
             }
         })
         .detach();
@@ -201,6 +202,7 @@ impl NotificationCenterView {
             opened_at: Instant::now(),
             drawer_height,
             dismiss_on_blur,
+            dismiss_slide: None,
             #[cfg(test)]
             test_rects: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
         };
@@ -760,7 +762,7 @@ impl NotificationCenterView {
         match event.keystroke.key.as_str() {
             "escape" => {
                 dismiss_if_running(&pid_file_for("control-center"));
-                cx.quit();
+                self.dismiss_window(cx);
             }
             "up" => {
                 self.scrollbar.scroll_by(-1);
@@ -774,6 +776,21 @@ impl NotificationCenterView {
                 self.reload(cx);
             }
             _ => {}
+        }
+    }
+
+    pub(crate) fn set_dismiss_slide(
+        &mut self,
+        cb: renku_shell::shell_anim::DismissSlideCallback,
+    ) {
+        self.dismiss_slide = Some(cb);
+    }
+
+    pub(crate) fn dismiss_window(&self, cx: &mut Context<Self>) {
+        if let Some(ref cb) = self.dismiss_slide {
+            cb(cx);
+        } else {
+            cx.quit();
         }
     }
 

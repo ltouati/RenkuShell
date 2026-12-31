@@ -23,7 +23,8 @@ use renku_shell::layout::format_dnd_remaining;
 use renku_shell::media_thumb::{is_video_path, parse_file_uri};
 use renku_shell::plugins::{ControlWidget, ControlWidgetKind};
 use renku_shell::shell_anim::{
-    meter_fill_motion, pane_motion, pane_transition, toggle_bg_motion,
+    PaneNavDirection, meter_fill_motion, pane_motion, pane_transition, toggle_bg_motion,
+    window_slide_content_transition,
 };
 use renku_shell::status::{
     NetworkKind, animated_tile_fg, blend_rgb, contrast_on, current_unix_secs,
@@ -1866,7 +1867,11 @@ impl ControlCenterView {
                     .p(px(outer_pad))
                     .child(div().size_full().child(content).with_appear_transition(
                         ("cc-pane-anim", pane_gen),
-                        pane_transition(pane_dir),
+                        if pane_dir == PaneNavDirection::Initial && self.dismiss_slide.is_some() {
+                            window_slide_content_transition()
+                        } else {
+                            pane_transition(pane_dir)
+                        },
                         pane_motion(pane_dir),
                     )),
             )

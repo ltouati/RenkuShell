@@ -7,7 +7,158 @@
 
 #![forbid(unsafe_code)]
 
+use crate::anchor::{
+    SurfaceRect, interpolate_slide_origin, interpolate_slide_out_origin,
+};
 use renku_kit::animation::{Edge, Motion, Transition, ms};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// Duration of native window slide-in from the closest screen boundary.
+pub const WINDOW_SLIDE_IN_MS: u64 = 200;
+/// Duration of native window slide-out back to the closest screen boundary.
+pub const WINDOW_SLIDE_OUT_MS: u64 = 150;
+/// Frame pacing interval for smooth 60 Hz compositor window moves.
+pub const WINDOW_SLIDE_STEP_MS: u64 = 16;
+
+/// Callback invoked by a floating shell surface when dismissing via Escape or
+/// blur so the window slides smoothly back out to its screen boundary before
+/// exiting.
+pub type DismissSlideCallback = Rc<dyn Fn(&mut gpui::App)>;
+
+/// Coordinates smooth native-window slide-in and slide-out transitions for
+/// borderless shell popovers/drawers (Control Center & Notification Center).
+///
+/// Shares an idempotent `closing` guard so dismissing mid-slide cleanly cancels
+/// any remaining slide-in steps instead of fighting the slide-out animation.
+#[derive(Clone)]
+pub struct WindowSlideController {
+    platform: Rc<gpui_renku::RenkuPlatform>,
+    handle: gpui::AnyWindowHandle,
+    offscreen: (f32, f32),
+    target: SurfaceRect,
+    slide_in_ms: u64,
+    slide_out_ms: u64,
+    closing: Rc<Cell<bool>>,
+}
+
+impl WindowSlideController {
+    pub fn new(
+        platform: Rc<gpui_renku::RenkuPlatform>,
+        handle: gpui::AnyWindowHandle,
+        offscreen: (f32, f32),
+        target: SurfaceRect,
+    ) -> Self {
+        Self::new_with_durations(
+            platform,
+            handle,
+            offscreen,
+            target,
+            WINDOW_SLIDE_IN_MS,
+            WINDOW_SLIDE_OUT_MS,
+        )
+    }
+
+    pub fn new_with_durations(
+        platform: Rc<gpui_renku::RenkuPlatform>,
+        handle: gpui::AnyWindowHandle,
+        offscreen: (f32, f32),
+        target: SurfaceRect,
+        slide_in_ms: u64,
+        slide_out_ms: u64,
+    ) -> Self {
+        Self {
+            platform,
+            handle,
+            offscreen,
+            target,
+            slide_in_ms: slide_in_ms.max(1),
+            slide_out_ms: slide_out_ms.max(1),
+            closing: Rc::new(Cell::new(false)),
+        }
+    }
+
+    /// Drives the native window smoothly from `offscreen` to `target` over
+    /// `slide_in_ms` using pure compositor `MoveTo` calls.
+    pub fn start_slide_in(&self, cx: &mut gpui::App) {
+        let platform = self.platform.clone();
+        let handle = self.handle;
+        let start = self.offscreen;
+        let target = self.target;
+        let duration_ms = self.slide_in_ms;
+        let closing = self.closing.clone();
+
+        cx.spawn(async move |cx| {
+            // Let Frame 1 finish presenting & revealing cleanly at the boundary.
+            cx.background_executor()
+                .timer(Duration::from_millis(8))
+                .await;
+            let started = Instant::now();
+            let total_secs = (duration_ms as f32) / 1000.0;
+            loop {
+                if closing.get() {
+                    return;
+                }
+                let t = (started.elapsed().as_secs_f32() / total_secs).clamp(0.0, 1.0);
+                let (x, y) = interpolate_slide_origin(start, target, t);
+                platform.set_window_slide_position(handle, x, y);
+                if t >= 1.0 {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(WINDOW_SLIDE_STEP_MS.min(duration_ms)))
+                    .await;
+            }
+            if !closing.get() {
+                platform.set_window_slide_position(handle, target.x, target.y);
+            }
+        })
+        .detach();
+    }
+
+    /// Returns an idempotent dismiss callback that smoothly glides the window
+    /// back to `offscreen` over `slide_out_ms` before calling `cx.quit()`.
+    pub fn dismiss_callback(&self) -> DismissSlideCallback {
+        let platform = self.platform.clone();
+        let handle = self.handle;
+        let target = self.target;
+        let end = self.offscreen;
+        let duration_ms = self.slide_out_ms;
+        let closing = self.closing.clone();
+
+        Rc::new(move |cx: &mut gpui::App| {
+            if closing.replace(true) {
+                return;
+            }
+            let platform = platform.clone();
+            cx.spawn(async move |cx| {
+                let started = Instant::now();
+                let total_secs = (duration_ms as f32) / 1000.0;
+                loop {
+                    let t = (started.elapsed().as_secs_f32() / total_secs).clamp(0.0, 1.0);
+                    let (x, y) = interpolate_slide_out_origin(target, end, t);
+                    platform.set_window_slide_position(handle, x, y);
+                    if t >= 1.0 {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(WINDOW_SLIDE_STEP_MS.min(duration_ms)))
+                        .await;
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        })
+    }
+}
+
+/// Subtle opacity settle for inner content while the native window itself
+/// physically slides in from the closest screen boundary (avoids conflicting
+/// double-displacement inside the sliding frame).
+pub fn window_slide_content_transition() -> Transition {
+    Transition::opacity_from(0.85)
+}
 
 /// Direction of the most recent pane transition inside a multi-pane popover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

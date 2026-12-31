@@ -84,7 +84,7 @@ impl ControlCenterView {
                 && !any_widget_drag
                 && this.opened_at.elapsed() > Duration::from_millis(350)
             {
-                cx.quit();
+                this.dismiss_window(cx);
             }
         })
         .detach();
@@ -150,6 +150,7 @@ impl ControlCenterView {
             focus_handle,
             opened_at: Instant::now(),
             dismiss_on_blur,
+            dismiss_slide: None,
             popover_width,
             #[cfg(test)]
             test_rects: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
@@ -1582,8 +1583,23 @@ impl ControlCenterView {
                 self.go_back_main(cx);
             } else {
                 dismiss_if_running(&pid_file_for("notification-center"));
-                cx.quit();
+                self.dismiss_window(cx);
             }
+        }
+    }
+
+    pub(crate) fn set_dismiss_slide(
+        &mut self,
+        cb: renku_shell::shell_anim::DismissSlideCallback,
+    ) {
+        self.dismiss_slide = Some(cb);
+    }
+
+    pub(crate) fn dismiss_window(&self, cx: &mut Context<Self>) {
+        if let Some(ref cb) = self.dismiss_slide {
+            cb(cx);
+        } else {
+            cx.quit();
         }
     }
 
