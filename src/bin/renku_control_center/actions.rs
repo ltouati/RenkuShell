@@ -1612,14 +1612,14 @@ impl ControlCenterView {
             return;
         };
         let font_scale = (self.theme.metrics().plain_font / 12.0).clamp(1.0, 2.0);
-        let gap = (10.0 * font_scale).round();
+        let gap = (12.0 * font_scale).round();
         let outer_pad = (12.0 * font_scale).round();
 
-        let mut content_h = outer_pad * 2.0 + (34.0 * font_scale).round() + gap; // footer + padding
+        let mut content_h = outer_pad * 2.0 + (30.0 * font_scale).round(); // footer + outer padding
         let mut compact_pending = 0usize;
         let flush_compact_h = |pending: &mut usize, h: &mut f32| {
             if *pending > 0 {
-                *h += (52.0 * font_scale).round() + gap;
+                *h += (45.0 * font_scale).round() + gap;
                 *pending = 0;
             }
         };
@@ -1631,15 +1631,11 @@ impl ControlCenterView {
             match mod_id.as_str() {
                 "connectivity" => {
                     flush_compact_h(&mut compact_pending, &mut content_h);
-                    content_h += (118.0 * font_scale).round() + gap;
+                    content_h += (113.0 * font_scale).round() + gap;
                 }
-                "display" | "sound" => {
+                "display" | "sound" | "media" => {
                     flush_compact_h(&mut compact_pending, &mut content_h);
-                    content_h += (68.0 * font_scale).round() + gap;
-                }
-                "media" => {
-                    flush_compact_h(&mut compact_pending, &mut content_h);
-                    content_h += (66.0 * font_scale).round() + gap;
+                    content_h += (55.0 * font_scale).round() + gap;
                 }
                 other => {
                     if let Some(w) = self.custom_widgets.iter().find(|w| w.id == other) {
@@ -1650,7 +1646,7 @@ impl ControlCenterView {
                             }
                         } else {
                             flush_compact_h(&mut compact_pending, &mut content_h);
-                            content_h += (58.0 * font_scale).round() + gap;
+                            content_h += (54.0 * font_scale).round() + gap;
                         }
                     }
                 }
@@ -1659,7 +1655,7 @@ impl ControlCenterView {
         flush_compact_h(&mut compact_pending, &mut content_h);
 
         let desired = content_h.round();
-        if (desired - self.popover_height).abs() >= 8.0 {
+        if (desired - self.popover_height).abs() >= 6.0 {
             self.popover_height = desired;
             resize_cb(desired);
         }

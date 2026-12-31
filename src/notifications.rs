@@ -108,18 +108,30 @@ pub struct NotificationGroup {
     pub items: Vec<NotificationItem>,
 }
 
-/// Groups newest-first notification entries by `group`, preserving the order of
-/// the most recent notification per group.
+/// Normalizes equivalent external notification group keys (e.g. `Desktop Sharing`
+/// and `Remote Desktop`) so notifications from the same subsystem merge cleanly
+/// into one group instead of appearing twice.
+pub fn canonical_group_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "System".to_string()
+    } else if trimmed.eq_ignore_ascii_case("Desktop Sharing")
+        || trimmed.eq_ignore_ascii_case("Remote Desktop")
+    {
+        "Remote Desktop".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Groups newest-first notification entries by canonical group name, preserving
+/// the order of the most recent notification per group.
 pub fn group_notifications(entries: &[NotificationItem]) -> Vec<NotificationGroup> {
     let mut groups: Vec<NotificationGroup> = Vec::new();
     let mut index_by_name: HashMap<String, usize> = HashMap::new();
 
     for item in entries {
-        let key = if item.group.trim().is_empty() {
-            "System".to_string()
-        } else {
-            item.group.clone()
-        };
+        let key = canonical_group_name(&item.group);
         if let Some(&idx) = index_by_name.get(&key) {
             groups[idx].items.push(item.clone());
         } else {
@@ -235,6 +247,16 @@ mod tests {
         assert_eq!(groups[0].items.len(), 3);
         assert_eq!(groups[1].name, "Tracker");
         assert_eq!(groups[1].items.len(), 1);
+
+        // Equivalent Remote Desktop / Desktop Sharing groups merge into one card.
+        let rd_entries = vec![
+            sample(10, "Remote Desktop", "Session 2", 500),
+            sample(9, "Desktop Sharing", "Session 1", 400),
+        ];
+        let rd_groups = group_notifications(&rd_entries);
+        assert_eq!(rd_groups.len(), 1);
+        assert_eq!(rd_groups[0].name, "Remote Desktop");
+        assert_eq!(rd_groups[0].items.len(), 2);
 
         // Collapsed by default: Mail shows 1 head card with +2 more
         let collapsed = build_visible_cards(&entries, &HashSet::new());

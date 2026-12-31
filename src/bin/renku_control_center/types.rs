@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) const BASE_POPOVER_WIDTH: f32 = 396.0;
-pub(crate) const BASE_POPOVER_HEIGHT: f32 = 446.0;
+pub(crate) const BASE_POPOVER_HEIGHT: f32 = 382.0;
 pub(crate) const SLIDER_THUMB_DIAMETER: f32 = 18.0;
 pub(crate) const MAX_WIFI_PASSWORD_BYTES: usize = 128;
 
@@ -67,9 +67,9 @@ pub(crate) fn estimated_widgets_height(widget_count: usize, font_scale: f32) -> 
     if widget_count == 0 {
         return 0.0;
     }
-    let gap = (10.0 * font_scale).round();
-    let compact_row_h = (56.0 * font_scale).round();
-    let full_row_h = (64.0 * font_scale).round();
+    let gap = (12.0 * font_scale).round();
+    let compact_row_h = (45.0 * font_scale).round();
+    let full_row_h = (54.0 * font_scale).round();
     let pairs = widget_count / 2;
     let odd = widget_count % 2;
     (pairs as f32) * (compact_row_h + gap) + (odd as f32) * (full_row_h + gap)
@@ -216,10 +216,10 @@ mod tests {
     #[test]
     fn estimated_widgets_height_scales_cleanly_for_zero_even_and_odd_counts() {
         assert_eq!(estimated_widgets_height(0, 1.0), 0.0);
-        assert_eq!(estimated_widgets_height(1, 1.0), 74.0);
-        assert_eq!(estimated_widgets_height(2, 1.0), 66.0);
-        assert_eq!(estimated_widgets_height(5, 1.0), 206.0);
-        assert!(estimated_widgets_height(5, 1.5) > 280.0);
+        assert_eq!(estimated_widgets_height(1, 1.0), 66.0);
+        assert_eq!(estimated_widgets_height(2, 1.0), 57.0);
+        assert_eq!(estimated_widgets_height(5, 1.0), 180.0);
+        assert!(estimated_widgets_height(5, 1.5) > 250.0);
     }
 
     #[test]

@@ -155,3 +155,6 @@ Preferences	Shell		設定
 Remote session started	Shell		リモートセッション開始
 Connected from	Shell		接続元
 Quick Save	Shell		クイック保存
+LIVE	Shell		ライブ
+1 active	Shell		1件アクティブ
+active	Shell		アクティブ

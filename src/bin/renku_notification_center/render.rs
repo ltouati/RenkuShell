@@ -85,27 +85,46 @@ impl Render for NotificationCenterView {
         let cards_len = self.visible_cards.len();
         let unread_total = self.unread_total;
         let important_total = self.important_total;
+        let font_scale = (m.plain_font / 12.0).clamp(1.0, 2.0);
         let est_card_h = self.estimated_card_height();
-        let today_overhead = if self.today_expanded {
-            92.0 + (self.today_widgets.len() as f32) * 58.0
+        let header_and_pad = (128.0 * font_scale).round();
+        let today_extra = if self.today_expanded {
+            ((66.0 + (self.today_widgets.len() as f32) * 52.0) * font_scale).round()
         } else {
-            34.0
+            0.0
         };
-        let list_h = (self.drawer_height - 154.0 - today_overhead).max(140.0);
+        let list_h = (self.drawer_height - header_and_pad - today_extra).max(120.0);
         // Size the visible window strictly to whole cards so the bottom card is
-        // never sliced horizontally across its action buttons.
+        // never sliced horizontally across its text or action buttons.
         let approx_vis = ((list_h / est_card_h).floor() as usize).max(1);
         self.scrollbar.update_bounds(cards_len, approx_vis);
         let start = self.scrollbar.offset.min(cards_len);
         let mut used_h = 0.0f32;
         let mut base_end = start;
         for card in &self.visible_cards[start..] {
+            let has_actions = self
+                .customized
+                .styles
+                .get(&card.item.id)
+                .map(|s| !s.actions.is_empty())
+                .unwrap_or(false);
+            let body_lines = ((card.item.content.chars().count() as f32) / 38.0)
+                .ceil()
+                .clamp(1.0, 3.0);
+            let fallback_h = (60.0 * font_scale)
+                + body_lines * (15.0 * font_scale)
+                + if has_actions { 30.0 * font_scale } else { 0.0 }
+                + if card.collapsed_extra > 0 || card.group_expanded {
+                    26.0 * font_scale
+                } else {
+                    0.0
+                };
             let h = self
                 .measured_card_heights
                 .get(&card.item.id)
                 .copied()
                 .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(est_card_h);
+                .unwrap_or(fallback_h.max(est_card_h));
             let gap = if base_end > start { 8.0 } else { 0.0 };
             if base_end > start && used_h + gap + h > list_h {
                 break;

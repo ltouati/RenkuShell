@@ -144,7 +144,16 @@ pub fn localize_sdk_text(raw: &str, catalog: &Catalog) -> String {
                 return format!("{num} {}", catalog.tr("client"));
             }
             if let Some(rest) = seg.strip_prefix("Browser connected from ") {
-                return format!("{} {rest}", catalog.tr("Connected from"));
+                let localized_rest = rest
+                    .replace("(1 active)", &format!("({})", catalog.tr("1 active")))
+                    .replace(" active)", &format!(" {})", catalog.tr("active")));
+                return format!("{} {localized_rest}", catalog.tr("Connected from"));
+            }
+            if let Some(rest) = seg.strip_prefix("Connected from ") {
+                let localized_rest = rest
+                    .replace("(1 active)", &format!("({})", catalog.tr("1 active")))
+                    .replace(" active)", &format!(" {})", catalog.tr("active")));
+                return format!("{} {localized_rest}", catalog.tr("Connected from"));
             }
             seg.to_string()
         })
@@ -194,6 +203,11 @@ mod tests {
         );
         assert_eq!(localize_sdk_text("1 client · H264", &fr), "1 client");
         assert_eq!(localize_sdk_text("Capturing · 6 items", &fr), "Actif · 6 éléments");
+        assert_eq!(localize_sdk_text("LIVE", &fr), "EN DIRECT");
+        assert_eq!(
+            localize_sdk_text("Browser connected from 192.168.86.50 (1 active).", &fr),
+            "Connecté depuis 192.168.86.50 (1 actif)."
+        );
         assert_eq!(
             normalize_notification_group_label("Desktop Sharing", &fr),
             "Bureau à distance"

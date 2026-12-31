@@ -528,7 +528,7 @@ impl Render for ControlCenterView {
         let ns_tile_bg = if ns_on { night_amber } else { card_bg };
         let ns_label_str = self.catalog.tr("Night Shift").to_string();
 
-        let tile_label_sz = (m.sub_font - 1.5).max(10.0);
+        let tile_label_sz = (m.sub_font - 2.0).max(9.5);
         let quick_tiles = div()
             .w_full()
             .flex_1()
@@ -541,15 +541,15 @@ impl Render for ControlCenterView {
                     .cursor_pointer()
                     .flex_1()
                     .min_w(px(0.0))
-                    .px(px(4.0))
-                    .py(px(7.0))
+                    .px(px(2.0))
+                    .py(px(5.0))
                     .rounded(px(4.0))
                     .border_1()
                     .flex()
                     .flex_col()
                     .justify_center()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(3.0))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _ev, _win, cx| {
@@ -576,9 +576,10 @@ impl Render for ControlCenterView {
                             )
                             .child(
                                 div()
-                                    .max_w_full()
+                                    .w_full()
                                     .overflow_hidden()
-                                    .whitespace_nowrap()
+                                    .text_center()
+                                    .line_height(gpui::relative(1.12))
                                     .text_size(px(tile_label_sz))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(fg))
@@ -592,15 +593,15 @@ impl Render for ControlCenterView {
                     .cursor_pointer()
                     .flex_1()
                     .min_w(px(0.0))
-                    .px(px(4.0))
-                    .py(px(7.0))
+                    .px(px(2.0))
+                    .py(px(5.0))
                     .rounded(px(4.0))
                     .border_1()
                     .flex()
                     .flex_col()
                     .justify_center()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(3.0))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _ev, _win, cx| {
@@ -627,9 +628,10 @@ impl Render for ControlCenterView {
                             )
                             .child(
                                 div()
-                                    .max_w_full()
+                                    .w_full()
                                     .overflow_hidden()
-                                    .whitespace_nowrap()
+                                    .text_center()
+                                    .line_height(gpui::relative(1.12))
                                     .text_size(px(tile_label_sz))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(fg))
@@ -645,8 +647,8 @@ impl Render for ControlCenterView {
                 .cursor_pointer()
                 .flex_1()
                 .min_w(px(0.0))
-                .px(px(4.0))
-                .py(px(7.0))
+                .px(px(2.0))
+                .py(px(5.0))
                 .rounded(px(4.0))
                 .bg(rgb(card_bg))
                 .hover(|s| s.bg(rgb(btn_hover)))
@@ -656,7 +658,7 @@ impl Render for ControlCenterView {
                 .flex_col()
                 .justify_center()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(3.0))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _win, cx| {
@@ -676,9 +678,10 @@ impl Render for ControlCenterView {
                 )
                 .child(
                     div()
-                        .max_w_full()
+                        .w_full()
                         .overflow_hidden()
-                        .whitespace_nowrap()
+                        .text_center()
+                        .line_height(gpui::relative(1.12))
                         .text_size(px(tile_label_sz))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(panel_text))
