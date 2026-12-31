@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use crate::anchor::{
-    SurfaceRect, interpolate_slide_origin, interpolate_slide_out_origin,
+    SurfaceRect, interpolate_slide_origin, interpolate_slide_out_between,
 };
 use renku_kit::animation::{Edge, Motion, Transition, ms};
 use std::cell::Cell;
@@ -16,9 +16,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Duration of native window slide-in from the closest screen boundary.
-pub const WINDOW_SLIDE_IN_MS: u64 = 200;
+pub const WINDOW_SLIDE_IN_MS: u64 = 220;
 /// Duration of native window slide-out back to the closest screen boundary.
-pub const WINDOW_SLIDE_OUT_MS: u64 = 150;
+pub const WINDOW_SLIDE_OUT_MS: u64 = 200;
 /// Frame pacing interval for smooth 60 Hz compositor window moves.
 pub const WINDOW_SLIDE_STEP_MS: u64 = 16;
 
@@ -118,7 +118,8 @@ impl WindowSlideController {
     }
 
     /// Returns an idempotent dismiss callback that smoothly glides the window
-    /// back to `offscreen` over `slide_out_ms` before calling `cx.quit()`.
+    /// from its current position back to `offscreen` over `slide_out_ms` before
+    /// calling `cx.quit()`.
     pub fn dismiss_callback(&self) -> DismissSlideCallback {
         let platform = self.platform.clone();
         let handle = self.handle;
@@ -132,12 +133,15 @@ impl WindowSlideController {
                 return;
             }
             let platform = platform.clone();
+            let start_pos = platform
+                .window_origin(handle)
+                .unwrap_or((target.x, target.y));
             cx.spawn(async move |cx| {
                 let started = Instant::now();
                 let total_secs = (duration_ms as f32) / 1000.0;
                 loop {
                     let t = (started.elapsed().as_secs_f32() / total_secs).clamp(0.0, 1.0);
-                    let (x, y) = interpolate_slide_out_origin(target, end, t);
+                    let (x, y) = interpolate_slide_out_between(start_pos, end, t);
                     platform.set_window_slide_position(handle, x, y);
                     if t >= 1.0 {
                         break;
@@ -150,6 +154,27 @@ impl WindowSlideController {
             })
             .detach();
         })
+    }
+
+    /// Intercepts external native quit requests (`B_QUIT_REQUESTED` from Deskbar
+    /// toggle clicks or sibling panel switches) so the window slides smoothly
+    /// off-screen before terminating instead of vanishing abruptly.
+    pub fn register_external_quit_handler(&self, cx: &mut gpui::App) {
+        let dismiss = self.dismiss_callback();
+        let closing = self.closing.clone();
+        let async_cx = cx.to_async();
+        self.platform.on_external_quit_request(Box::new(move || {
+            if !closing.get() {
+                let dismiss = dismiss.clone();
+                let async_cx = async_cx.clone();
+                async_cx
+                    .spawn(async move |cx| {
+                        cx.update(|cx| dismiss(cx));
+                    })
+                    .detach();
+            }
+            false
+        }));
     }
 }
 

@@ -282,19 +282,29 @@ pub fn interpolate_slide_origin(start: (f32, f32), target: SurfaceRect, progress
     (x, y)
 }
 
-/// Cubic ease-in slide-out interpolation from `target` back to `end` (`progress` in `0.0..=1.0`).
-pub fn interpolate_slide_out_origin(target: SurfaceRect, end: (f32, f32), progress: f32) -> (f32, f32) {
+/// Smoothstep slide-out interpolation between `from` and `end` (`progress` in `0.0..=1.0`).
+/// Uses `t * t * (3 - 2t)` so motion starts immediately and glides visibly off-screen.
+pub fn interpolate_slide_out_between(
+    from: (f32, f32),
+    end: (f32, f32),
+    progress: f32,
+) -> (f32, f32) {
     let t = progress.clamp(0.0, 1.0);
     if t <= 0.0 {
-        return (target.x, target.y);
+        return from;
     }
     if t >= 1.0 {
         return end;
     }
-    let eased = t * t * t;
-    let x = (target.x + (end.0 - target.x) * eased).round();
-    let y = (target.y + (end.1 - target.y) * eased).round();
+    let eased = t * t * (3.0 - 2.0 * t);
+    let x = (from.0 + (end.0 - from.0) * eased).round();
+    let y = (from.1 + (end.1 - from.1) * eased).round();
     (x, y)
+}
+
+/// Smoothstep slide-out interpolation from `target` back to `end` (`progress` in `0.0..=1.0`).
+pub fn interpolate_slide_out_origin(target: SurfaceRect, end: (f32, f32), progress: f32) -> (f32, f32) {
+    interpolate_slide_out_between((target.x, target.y), end, progress)
 }
 
 /// Native window flags for floating RenkuOS shell popovers and drawers

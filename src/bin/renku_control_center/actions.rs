@@ -1235,7 +1235,7 @@ impl ControlCenterView {
 
     pub(crate) fn open_app(&self, path: &str, cx: &mut Context<Self>) {
         let _ = bridge::launch_path(path);
-        cx.quit();
+        self.dismiss_window(cx);
     }
 
     pub(crate) fn sync_media_fields(&mut self, refreshed: &SystemStatus) {
@@ -1287,7 +1287,7 @@ impl ControlCenterView {
             if !bridge::activate_media_player() {
                 let _ = bridge::launch_path("/boot/system/apps/MediaPlayer");
             }
-            cx.quit();
+            self.dismiss_window(cx);
         } else {
             self.open_app("/boot/system/apps/MediaPlayer", cx);
         }

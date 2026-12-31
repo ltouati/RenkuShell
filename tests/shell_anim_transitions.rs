@@ -190,8 +190,10 @@ fn window_slide_controller_slides_in_from_closest_edge_and_dismisses_cleanly() {
                     24,
                 );
                 ctrl.start_slide_in(cx);
+                ctrl.register_external_quit_handler(cx);
                 let dismiss = ctrl.dismiss_callback();
                 let landed_inner = landed_cb.clone();
+                let plat_after = plat_check.clone();
                 cx.spawn(async move |cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(80))
@@ -208,6 +210,15 @@ fn window_slide_controller_slides_in_from_closest_edge_and_dismisses_cleanly() {
                         dismiss(cx);
                         dismiss(cx);
                     });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(60))
+                        .await;
+                    let end_origin = plat_after
+                        .primary_window_state()
+                        .map(|s| s.lock().bounds.origin);
+                    if let Some(eo) = end_origin {
+                        assert_eq!(f32::from(eo.x), start.0);
+                    }
                 })
                 .detach();
                 cx.new(|_| DummySlideView)

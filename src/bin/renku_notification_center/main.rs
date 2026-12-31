@@ -92,6 +92,7 @@ fn main() -> ExitCode {
                     target,
                 );
                 slide.start_slide_in(cx);
+                slide.register_external_quit_handler(cx);
                 let dismiss_cb = slide.dismiss_callback();
                 cx.new(|cx| {
                     let mut view = NotificationCenterView::new(

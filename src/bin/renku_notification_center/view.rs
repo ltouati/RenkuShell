@@ -649,7 +649,7 @@ impl NotificationCenterView {
                     this.customized.entries.retain(|e| e.id != id);
                     this.customized.styles.remove(&id);
                     this.rebuild_visible_cards();
-                    cx.quit();
+                    this.dismiss_window(cx);
                 });
             }
         })
