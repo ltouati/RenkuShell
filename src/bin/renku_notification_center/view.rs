@@ -227,6 +227,12 @@ impl NotificationCenterView {
             .count();
         let filtered = filter_notifications(&self.customized.entries, self.filter);
         self.visible_cards = build_visible_cards(&filtered, &self.expanded_groups);
+        // Progressive disclosure: when several notifications are waiting and the
+        // user hasn't manually toggled Today, collapse Today to its crisp 1-line
+        // summary bar so notifications get generous immediate vertical room.
+        if !self.today_user_toggled && self.visible_cards.len() >= 3 {
+            self.today_expanded = false;
+        }
         let active_ids: HashSet<i64> = self.visible_cards.iter().map(|c| c.item.id).collect();
         self.measured_card_heights
             .retain(|&id, _| active_ids.contains(&id) || self.exit_queue.is_card_exiting(id));

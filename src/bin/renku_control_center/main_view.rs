@@ -638,54 +638,53 @@ impl Render for ControlCenterView {
                     }),
             );
 
-        let cast_tile = div()
-            .id("cc-cast-tile")
-            .cursor_pointer()
-            .w(px(36.0))
-            .flex_shrink_0()
-            .rounded(px(10.0))
-            .bg(rgb(card_bg))
-            .hover(|s| s.bg(rgb(btn_hover)))
-            .border_1()
-            .border_color(rgb(card_border))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _ev, _win, cx| {
-                    cx.stop_propagation();
-                    this.open_app("/boot/system/apps/Cast", cx);
-                }),
-            )
-            .child(
-                div()
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .rounded_full()
-                    .bg(rgb(if is_dark { 0x353944 } else { 0xe4e8f0 }))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        img(icon_image(
-                            ShellIcon::ScreenMirroring,
-                            icon_sm,
-                            panel_text,
-                            if is_dark { 0x353944 } else { 0xe4e8f0 },
-                        ))
-                        .w(px(icon_sm as f32))
-                        .h(px(icon_sm as f32)),
-                    ),
-            );
-
-        let dnd_and_cast_row = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .gap(px(gap_sm))
-            .child(div().flex_1().min_w(px(0.0)).child(dnd_tile))
-            .child(cast_tile);
+        let cast_label_str = self.catalog.tr("Cast").to_string();
+        let quick_tiles = quick_tiles.child(
+            div()
+                .id("cc-cast-tile")
+                .cursor_pointer()
+                .flex_1()
+                .min_w(px(0.0))
+                .px(px(4.0))
+                .py(px(7.0))
+                .rounded(px(4.0))
+                .bg(rgb(card_bg))
+                .hover(|s| s.bg(rgb(btn_hover)))
+                .border_1()
+                .border_color(rgb(card_border))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .items_center()
+                .gap(px(4.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _win, cx| {
+                        cx.stop_propagation();
+                        this.open_app("/boot/system/apps/Cast", cx);
+                    }),
+                )
+                .child(
+                    img(icon_image(
+                        ShellIcon::ScreenMirroring,
+                        icon_md,
+                        panel_text,
+                        card_bg,
+                    ))
+                    .w(px(icon_md as f32))
+                    .h(px(icon_md as f32)),
+                )
+                .child(
+                    div()
+                        .max_w_full()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(tile_label_sz))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(panel_text))
+                        .child(SharedString::from(cast_label_str)),
+                ),
+        );
 
         let top_grid = div()
             .w_full()
@@ -700,7 +699,7 @@ impl Render for ControlCenterView {
                     .flex()
                     .flex_col()
                     .gap(px(gap_sm))
-                    .child(dnd_and_cast_row)
+                    .child(dnd_tile)
                     .child(quick_tiles),
             );
 
@@ -811,7 +810,12 @@ impl Render for ControlCenterView {
             .child(brightness_slider);
 
         // Row 3: Sound Volume card
-        let audio_subtitle = self.status.audio_subtitle(&self.catalog);
+        let audio_subtitle_raw = self.status.audio_subtitle(&self.catalog);
+        let audio_subtitle = if audio_subtitle_raw == self.catalog.tr("System Audio") {
+            String::new()
+        } else {
+            audio_subtitle_raw
+        };
         let volume_slider = self.track_rect(
             "cc-volume-slider",
             renku_smooth_slider(
@@ -1491,22 +1495,34 @@ impl Render for ControlCenterView {
                     ControlWidgetKind::Toggle => "toggle",
                     _ => "trigger",
                 };
-                let w_accent = ensure_white_text_accent(w.accent_rgb.unwrap_or(accent));
+                // Harmonize SDK tile accents to RenkuOS's calm steel-blue / forest-green
+                // palette and render active tiles on crisp native card surfaces with a
+                // colored circular icon badge (matching Wi-Fi) instead of neon blocks.
+                let raw_accent = w.accent_rgb.unwrap_or(accent);
+                let harmonized_accent = match raw_accent {
+                    0x2563eb | 0x2b73e6 | 0x1e6bf1 | 0x3b82f6 => accent,
+                    0x22a055 | 0x2ea056 | 0x16a34a | 0x1e8e3e => 0x2d6e42,
+                    other => ensure_white_text_accent(other),
+                };
                 let w_on = w.active;
-                let w_bg = if w_on { w_accent } else { card_bg };
-                let w_border = if w_on { w_accent } else { card_border };
-                let w_title_col = if w_on { 0xffffff } else { panel_text };
-                let w_sub_col = if w_on {
-                    blend_rgb(0xffffff, w_accent, 0.22)
+                let w_bg = card_bg;
+                let w_border = if w_on {
+                    blend_rgb(harmonized_accent, card_border, 0.55)
                 } else {
-                    muted
+                    card_border
                 };
-                let w_circle_bg = if w_on {
-                    blend_rgb(0xffffff, w_accent, 0.78)
-                } else {
-                    circle_off
-                };
+                let w_title_col = panel_text;
+                let w_sub_col = muted;
+                let w_circle_bg = if w_on { harmonized_accent } else { circle_off };
                 let w_icon_fg = if w_on { 0xffffff } else { panel_text };
+                let w_title = renku_shell::plugins::truncate_with_ellipsis(
+                    &renku_shell::i18n::localize_sdk_text(&w.title, &self.catalog),
+                    24,
+                );
+                let w_sub = renku_shell::plugins::truncate_with_ellipsis(
+                    &renku_shell::i18n::localize_sdk_text(&w.subtitle, &self.catalog),
+                    28,
+                );
 
                 let mut text_col = div()
                     .flex_1()
@@ -1521,16 +1537,16 @@ impl Render for ControlCenterView {
                             .text_size(px(m.sub_font))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(rgb(w_title_col))
-                            .child(SharedString::from(w.title.clone())),
+                            .child(SharedString::from(w_title)),
                     );
-                if !w.subtitle.is_empty() {
+                if !w_sub.is_empty() {
                     text_col = text_col.child(
                         div()
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_size(px((m.sub_font - 1.0).max(10.0)))
                             .text_color(rgb(w_sub_col))
-                            .child(SharedString::from(w.subtitle.clone())),
+                            .child(SharedString::from(w_sub)),
                     );
                 }
 
@@ -1694,14 +1710,56 @@ impl Render for ControlCenterView {
                     let pct = w.value.unwrap_or(0.0).clamp(0.0, 1.0);
                     let val_txt = w
                         .value_label
-                        .clone()
+                        .as_deref()
+                        .map(|s| renku_shell::i18n::localize_sdk_text(s, &self.catalog))
                         .unwrap_or_else(|| format!("{}%", (pct * 100.0).round() as u8));
+                    let m_title = renku_shell::plugins::truncate_with_ellipsis(
+                        &renku_shell::i18n::localize_sdk_text(&w.title, &self.catalog),
+                        28,
+                    );
+                    let m_sub_raw = renku_shell::i18n::localize_sdk_text(&w.subtitle, &self.catalog);
+                    let m_sub = if m_sub_raw.eq_ignore_ascii_case(&val_txt) {
+                        String::new()
+                    } else {
+                        renku_shell::plugins::truncate_with_ellipsis(&m_sub_raw, 40)
+                    };
                     let track_bg = if is_dark { 0x484848 } else { 0xd8d8d8 };
                     let fill_w = (track_width * pct)
                         .round()
                         .max(if pct > 0.01 { 4.0 } else { 0.0 });
                     let meter_card_id = SharedString::from(format!("cc-sdk-meter:{}", w.id));
                     let meter_fill_id = SharedString::from(format!("cc-sdk-meter-fill:{}", w.id));
+                    let mut left_info = div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            img(icon_image(w.icon, icon_md, w_accent, card_bg))
+                                .w(px(icon_md as f32))
+                                .h(px(icon_md as f32)),
+                        )
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(m.sub_font))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(panel_text))
+                                .child(SharedString::from(m_title)),
+                        );
+                    if !m_sub.is_empty() {
+                        left_info = left_info.child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px((m.sub_font - 1.0).max(10.0)))
+                                .text_color(rgb(muted))
+                                .child(SharedString::from(m_sub)),
+                        );
+                    }
                     let mut meter_card = div()
                         .id(meter_card_id)
                         .cursor_pointer()
@@ -1729,37 +1787,7 @@ impl Render for ControlCenterView {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            img(icon_image(w.icon, icon_md, w_accent, card_bg))
-                                                .w(px(icon_md as f32))
-                                                .h(px(icon_md as f32)),
-                                        )
-                                        .child(
-                                            div()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_size(px(m.sub_font))
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(rgb(panel_text))
-                                                .child(SharedString::from(w.title.clone())),
-                                        )
-                                        .child(
-                                            div()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_size(px((m.sub_font - 1.0).max(10.0)))
-                                                .text_color(rgb(muted))
-                                                .child(SharedString::from(w.subtitle.clone())),
-                                        ),
-                                )
+                                .child(left_info)
                                 .child(
                                     div()
                                         .flex_shrink_0()
@@ -1769,7 +1797,7 @@ impl Render for ControlCenterView {
                                         .child(SharedString::from(val_txt)),
                                 ),
                         );
-                    if w.value.is_some() {
+                    if w.value.is_some() && (w.active || pct > 0.005) {
                         meter_card = meter_card.child(
                             div()
                                 .w_full()

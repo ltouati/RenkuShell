@@ -44,6 +44,8 @@ pub enum ShellIcon {
     Terminal,
     Mail,
     ScreenMirroring,
+    Calendar,
+    Clipboard,
 }
 
 impl ShellIcon {
@@ -71,6 +73,8 @@ impl ShellIcon {
             "terminal" | "code" | "build" | "cli" => Self::Terminal,
             "mail" | "message" | "chat" => Self::Mail,
             "cast" | "airplay" | "mirror" | "screen_mirroring" => Self::ScreenMirroring,
+            "calendar" | "event" | "schedule" => Self::Calendar,
+            "clipboard" | "paste" | "copy" => Self::Clipboard,
             _ => Self::Bolt,
         }
     }
@@ -316,6 +320,8 @@ pub fn draw_icon_canvas(icon: ShellIcon, size_px: u32, fg: u32, bg: u32) -> AaCa
         ShellIcon::Terminal => draw_terminal(&mut c, s, fg),
         ShellIcon::Mail => draw_mail(&mut c, s, fg),
         ShellIcon::ScreenMirroring => draw_screen_mirroring(&mut c, s, fg, bg),
+        ShellIcon::Calendar => draw_calendar(&mut c, s, fg),
+        ShellIcon::Clipboard => draw_clipboard(&mut c, s, fg, bg),
     }
 
     c
@@ -805,6 +811,76 @@ fn draw_screen_mirroring(c: &mut AaCanvas, s: f32, fg: u32, bg: u32) {
     );
 }
 
+fn draw_calendar(c: &mut AaCanvas, s: f32, fg: u32) {
+    let stroke = (s * 0.095).clamp(1.1, 2.2);
+    let r = (s * 0.12).clamp(1.5, 3.0);
+    // Outer calendar frame
+    stroke_rounded_rect(
+        c,
+        RoundedRectSpec {
+            x0: s * 0.14,
+            y0: s * 0.22,
+            x1: s * 0.86,
+            y1: s * 0.86,
+            radius: r,
+            width: stroke,
+            color: fg,
+        },
+    );
+    // Top binding rings
+    c.stroke_line(s * 0.34, s * 0.12, s * 0.34, s * 0.28, stroke * 1.1, fg);
+    c.stroke_line(s * 0.66, s * 0.12, s * 0.66, s * 0.28, stroke * 1.1, fg);
+    // Header divider line
+    c.stroke_line(s * 0.16, s * 0.40, s * 0.84, s * 0.40, stroke, fg);
+    // Crisp 2x2 date dots inside body
+    let dot_r = (s * 0.055).clamp(0.9, 1.8);
+    for &(dx, dy) in &[
+        (0.35, 0.56),
+        (0.50, 0.56),
+        (0.65, 0.56),
+        (0.35, 0.72),
+        (0.50, 0.72),
+    ] {
+        c.fill_circle(s * dx, s * dy, dot_r, fg);
+    }
+}
+
+fn draw_clipboard(c: &mut AaCanvas, s: f32, fg: u32, bg: u32) {
+    let stroke = (s * 0.095).clamp(1.1, 2.2);
+    let r = (s * 0.11).clamp(1.4, 2.8);
+    // Clipboard board outline
+    stroke_rounded_rect(
+        c,
+        RoundedRectSpec {
+            x0: s * 0.20,
+            y0: s * 0.20,
+            x1: s * 0.80,
+            y1: s * 0.88,
+            radius: r,
+            width: stroke,
+            color: fg,
+        },
+    );
+    // Top clip knockout + rounded clip handle
+    fill_rect(c, s * 0.35, s * 0.11, s * 0.65, s * 0.28, bg);
+    stroke_rounded_rect(
+        c,
+        RoundedRectSpec {
+            x0: s * 0.36,
+            y0: s * 0.12,
+            x1: s * 0.64,
+            y1: s * 0.28,
+            radius: (s * 0.06).clamp(1.0, 2.0),
+            width: stroke,
+            color: fg,
+        },
+    );
+    // Document lines inside board
+    c.stroke_line(s * 0.33, s * 0.46, s * 0.67, s * 0.46, stroke, fg);
+    c.stroke_line(s * 0.33, s * 0.61, s * 0.67, s * 0.61, stroke, fg);
+    c.stroke_line(s * 0.33, s * 0.75, s * 0.55, s * 0.75, stroke, fg);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,6 +932,8 @@ mod tests {
             ShellIcon::Terminal,
             ShellIcon::Mail,
             ShellIcon::ScreenMirroring,
+            ShellIcon::Calendar,
+            ShellIcon::Clipboard,
         ];
         for icon in icons {
             let canvas = draw_icon_canvas(icon, 20, 0xffffff, 0x336698);

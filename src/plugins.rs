@@ -54,7 +54,7 @@ pub const NOTIFICATION_RULES_DIRS: &[&str] = &[
     "/boot/system/settings/RenkuShell/notifications.d",
 ];
 
-pub const PLUGIN_RENDER_TIMEOUT: Duration = Duration::from_millis(500);
+pub const PLUGIN_RENDER_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const PLUGIN_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PLUGINS_PER_SURFACE: usize = 16;
 const MAX_STDOUT_BYTES: u64 = 64 * 1024;
@@ -361,8 +361,28 @@ pub fn parse_hex_rgb(raw: &str) -> Option<u32> {
     u32::from_str_radix(s, 16).ok()
 }
 
+/// Truncates `raw` cleanly to at most `max_chars` characters, appending `'…'`
+/// when shortened so strings never clip mid-word without an ellipsis.
+pub fn truncate_with_ellipsis(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars - 1).collect();
+    let clean = prefix.trim_end_matches([' ', '-', '·', ',', ':', '(']);
+    format!("{clean}…")
+}
+
 fn sanitize_text(raw: &str, max_chars: usize) -> String {
-    raw.chars()
+    let cleaned: String = raw
+        .chars()
         .filter(|&c| {
             (c == ' ' || !c.is_control())
                 && !matches!(
@@ -370,10 +390,8 @@ fn sanitize_text(raw: &str, max_chars: usize) -> String {
                     '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
                 )
         })
-        .take(max_chars)
-        .collect::<String>()
-        .trim()
-        .to_string()
+        .collect();
+    truncate_with_ellipsis(&cleaned, max_chars)
 }
 
 /// Parses a single widget JSON payload returned by `--render` or `--action`.
@@ -1604,6 +1622,11 @@ echo '{"id":"desk","kind":"action","title":"Desk Lamp","subtitle":"Off","icon":"
         let raw = "Hello\u{202E}World\u{061C}\u{2066}!\u{2069}\x07";
         let clean = sanitize_text(raw, 64);
         assert_eq!(clean, "HelloWorld!");
+
+        let long = "15:18 · Aix-en-Provence TGV - Paris Gare de Lyon";
+        let trunc = truncate_with_ellipsis(long, 20);
+        assert!(trunc.ends_with('…'));
+        assert!(trunc.chars().count() <= 20);
     }
 
     #[test]

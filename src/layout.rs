@@ -109,10 +109,19 @@ pub fn format_dnd_remaining(
     )
 }
 
+/// Secondary helper SDK widgets hidden by default on fresh installs to keep
+/// Control Center scannable (users can re-enable any of them in Customize).
+pub const DEFAULT_HIDDEN_WIDGETS: &[&str] = &[
+    "rsl-shell",
+    "rsl-resources",
+    "desktop-sharing-url",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlCenterLayout {
     pub order: Vec<String>,
     pub hidden: Vec<String>,
+    pub has_saved_prefs: bool,
 }
 
 impl Default for ControlCenterLayout {
@@ -120,6 +129,7 @@ impl Default for ControlCenterLayout {
         Self {
             order: BUILTIN_MODULES.iter().map(|s| (*s).to_string()).collect(),
             hidden: Vec::new(),
+            has_saved_prefs: false,
         }
     }
 }
@@ -145,6 +155,15 @@ impl ControlCenterLayout {
         }
         self.order = deduped;
         self.hidden.retain(|h| known.iter().any(|k| k == h));
+        if !self.has_saved_prefs {
+            for &def_hidden in DEFAULT_HIDDEN_WIDGETS {
+                if known.iter().any(|k| k == def_hidden)
+                    && !self.hidden.iter().any(|h| h == def_hidden)
+                {
+                    self.hidden.push(def_hidden.to_string());
+                }
+            }
+        }
         // Guarantee at least one visible module.
         if self.order.iter().all(|id| !self.is_visible(id)) {
             self.hidden.clear();
@@ -156,6 +175,7 @@ impl ControlCenterLayout {
     }
 
     pub fn toggle_visible(&mut self, id: &str) -> bool {
+        self.has_saved_prefs = true;
         if let Some(pos) = self.hidden.iter().position(|h| h == id) {
             self.hidden.remove(pos);
             return true;
@@ -175,6 +195,7 @@ impl ControlCenterLayout {
         if idx == 0 {
             return false;
         }
+        self.has_saved_prefs = true;
         self.order.swap(idx - 1, idx);
         true
     }
@@ -186,6 +207,7 @@ impl ControlCenterLayout {
         if idx + 1 >= self.order.len() {
             return false;
         }
+        self.has_saved_prefs = true;
         self.order.swap(idx, idx + 1);
         true
     }
@@ -193,6 +215,7 @@ impl ControlCenterLayout {
     pub fn reset_defaults(&mut self, widget_ids: &[String]) {
         self.order = BUILTIN_MODULES.iter().map(|s| (*s).to_string()).collect();
         self.hidden.clear();
+        self.has_saved_prefs = false;
         self.reconcile_with(widget_ids);
     }
 
@@ -231,7 +254,11 @@ impl ControlCenterLayout {
         if order.is_empty() && hidden.is_empty() {
             return Self::default();
         }
-        Self { order, hidden }
+        Self {
+            order,
+            hidden,
+            has_saved_prefs: true,
+        }
     }
 
     pub fn default_path() -> PathBuf {

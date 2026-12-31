@@ -368,6 +368,9 @@ pub fn human_audio_label(raw_device: &str, catalog: &Catalog) -> String {
         || trimmed.starts_with('/')
         || lower == "null audio"
         || lower == "audio output"
+        || lower == "hd audio"
+        || lower == "hda"
+        || lower.starts_with("intel hd")
         || lower.contains("multi_audio")
     {
         return catalog.tr("System Audio").to_string();
@@ -582,7 +585,8 @@ mod tests {
         assert_eq!(human_network_label("Office-5G", "10.0.0.2", &en), "Office-5G");
         assert_eq!(human_audio_label("/dev/audio/hmulti/hda/0", &en), "System Audio");
         assert_eq!(human_audio_label("Null Audio", &en), "System Audio");
-        assert_eq!(human_audio_label("HD Audio", &en), "HD Audio");
+        assert_eq!(human_audio_label("HD Audio", &en), "System Audio");
+        assert_eq!(human_audio_label("USB Headphones", &en), "USB Headphones");
     }
 
     #[test]

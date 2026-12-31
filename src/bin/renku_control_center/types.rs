@@ -145,6 +145,7 @@ pub(crate) struct ControlCenterView {
     pub(crate) status: SystemStatus,
     pub(crate) pane_nav: PaneNavState<ActivePane>,
     pub(crate) wifi_networks: Vec<WifiNetwork>,
+    pub(crate) wifi_scroll_offset: usize,
     pub(crate) wifi_scanning: bool,
     pub(crate) wifi_scan_started: Option<Instant>,
     pub(crate) wifi_connecting_ssid: Option<String>,
@@ -194,7 +195,9 @@ pub(crate) struct ControlCenterView {
     pub(crate) opened_at: Instant,
     pub(crate) dismiss_on_blur: bool,
     pub(crate) dismiss_slide: Option<renku_shell::shell_anim::DismissSlideCallback>,
+    pub(crate) resize_popover: Option<std::rc::Rc<dyn Fn(f32)>>,
     pub(crate) popover_width: f32,
+    pub(crate) popover_height: f32,
     #[cfg(test)]
     pub(crate) test_rects: std::rc::Rc<std::cell::RefCell<HashMap<String, gpui::Bounds<gpui::Pixels>>>>,
 }

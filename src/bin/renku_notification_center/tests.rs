@@ -460,23 +460,21 @@ fn filter_tabs_group_expand_dismiss_mute_unmute_clear_dnd_and_today_toggle() {
             });
             settle_draw(cx, any_win).await;
 
-            // 1. Today toggle collapses and re-expands cleanly.
+            // 1. Today auto-collapses when >= 3 cards are waiting; toggle expands and re-collapses cleanly.
             let (tx, ty) = handle
                 .update(cx, |v, _, _| {
-                    assert!(v.today_expanded);
+                    assert!(!v.today_expanded);
                     rect_center(*v.test_rects.borrow().get("nc-today-toggle").unwrap())
                 })
                 .unwrap();
             click_at(cx, any_win, tx, ty);
             let _ = handle.update(cx, |v, _, _| {
-                assert!(!v.today_expanded);
+                assert!(v.today_expanded);
                 assert!(v.today_user_toggled);
             });
             draw(cx, any_win);
             click_at(cx, any_win, tx, ty);
-            let _ = handle.update(cx, |v, _, _| assert!(v.today_expanded));
-            // Collapse again so all notification cards fit comfortably without scrolling.
-            click_at(cx, any_win, tx, ty);
+            let _ = handle.update(cx, |v, _, _| assert!(!v.today_expanded));
             settle_draw(cx, any_win).await;
 
             // 2. DND inline preset bar: open -> select 1h -> open -> select Off.

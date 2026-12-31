@@ -27,6 +27,7 @@ use renku_shell::anchor::{
 use renku_shell::bridge;
 use renku_shell::i18n::Catalog;
 use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, toggle_acquire};
+use renku_shell::layout::{ControlCenterLayout, DEFAULT_HIDDEN_WIDGETS};
 use renku_shell::plugins;
 use renku_shell::shell_anim::WindowSlideController;
 use std::process::ExitCode;
@@ -92,9 +93,19 @@ fn main() -> ExitCode {
         // subprocess spawns on the UI thread); SDK widgets render asynchronously
         // inside `ControlCenterView::new`.
         let plugin_dirs = plugins::resolved_cc_widget_dirs();
-        let discovered_widget_count = plugins::discover_executables(&plugin_dirs).len();
+        let discovered_paths = plugins::discover_executables(&plugin_dirs);
+        let saved_layout = ControlCenterLayout::load_raw(&ControlCenterLayout::default_path());
+        let estimated_visible_widgets = if saved_layout.has_saved_prefs {
+            discovered_paths
+                .len()
+                .saturating_sub(saved_layout.hidden.len())
+        } else {
+            discovered_paths
+                .len()
+                .saturating_sub(DEFAULT_HIDDEN_WIDGETS.len())
+        };
         let (pop_w, pop_h, _) =
-            popover_dimensions_for_count(&theme, discovered_widget_count, max_h);
+            popover_dimensions_for_count(&theme, estimated_visible_widgets, max_h);
         let target = compute_popover_rect(layout, pop_w, pop_h);
         let edge = closest_screen_edge(layout, target);
         let start = slide_start_origin(layout, target, edge);
@@ -121,6 +132,14 @@ fn main() -> ExitCode {
                 slide.start_slide_in(cx);
                 slide.register_external_quit_handler(cx);
                 let dismiss_cb = slide.dismiss_callback();
+                let slide_for_resize = slide.clone();
+                let resize_cb: std::rc::Rc<dyn Fn(f32)> = std::rc::Rc::new(move |desired_h: f32| {
+                    let clamped_h = desired_h.clamp(380.0, max_h);
+                    let next_target = compute_popover_rect(layout, pop_w, clamped_h);
+                    let next_edge = closest_screen_edge(layout, next_target);
+                    let next_off = slide_start_origin(layout, next_target, next_edge);
+                    slide_for_resize.update_frame(next_target, next_off);
+                });
                 cx.new(|cx| {
                     let mut view = ControlCenterView::new(
                         theme,
@@ -134,7 +153,9 @@ fn main() -> ExitCode {
                         window,
                         cx,
                     );
+                    view.popover_height = target.height;
                     view.set_dismiss_slide(dismiss_cb);
+                    view.set_resize_popover(resize_cb);
                     view
                 })
             })

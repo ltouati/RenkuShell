@@ -30,10 +30,16 @@ impl Catalog {
         }
     }
     pub fn from_system_locale() -> Self {
-        let locale = std::env::var("LC_MESSAGES")
-            .or_else(|_| std::env::var("LC_ALL"))
-            .or_else(|_| std::env::var("LANG"))
-            .unwrap_or_else(|_| "en_US.UTF-8".to_string());
+        let locale = std::env::var("LC_ALL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("LC_MESSAGES")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .or_else(|| std::env::var("LANG").ok().filter(|v| !v.trim().is_empty()))
+            .unwrap_or_else(|| "en_US.UTF-8".to_string());
         Self::for_locale(&locale)
     }
 
@@ -88,6 +94,83 @@ impl Catalog {
     }
 }
 
+/// Cleans raw jargon (`RSL`, `H264`, redundant instructional filler) and
+/// translates common external SDK widget & notification strings cleanly
+/// through the active RenkuShell `Catalog`.
+pub fn localize_sdk_text(raw: &str, catalog: &Catalog) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Exact catalog match first (covers Remote Desktop, Linux VM, Up Next, Stopped, etc.)
+    let direct = catalog.tr(trimmed);
+    if direct != trimmed {
+        return direct.to_string();
+    }
+
+    // Strip internal acronym/codec/filler jargon and translate segments separated by ` · `
+    let cleaned = trimmed
+        .replace("RSL · ", "Linux · ")
+        .replace(" · Click to open shell", "")
+        .replace("Click to open shell", "")
+        .replace(" · H264", "")
+        .replace("H264 · ", "")
+        .replace(" · H.264", "")
+        .replace("H.264 · ", "");
+
+    let parts: Vec<String> = cleaned
+        .split(" · ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|seg| {
+            let tr = catalog.tr(seg);
+            if tr != seg {
+                return tr.to_string();
+            }
+            // Handle "<N> live" / "<N> items" / "<N> item" / "<N> client(s)" patterns
+            if let Some(num) = seg.strip_suffix(" live") {
+                return format!("{num} {}", catalog.tr("live"));
+            }
+            if let Some(num) = seg.strip_suffix(" items") {
+                return format!("{num} {}", catalog.tr("items"));
+            }
+            if let Some(num) = seg.strip_suffix(" item") {
+                return format!("{num} {}", catalog.tr("item"));
+            }
+            if let Some(num) = seg.strip_suffix(" clients") {
+                return format!("{num} {}", catalog.tr("clients"));
+            }
+            if let Some(num) = seg.strip_suffix(" client") {
+                return format!("{num} {}", catalog.tr("client"));
+            }
+            if let Some(rest) = seg.strip_prefix("Browser connected from ") {
+                return format!("{} {rest}", catalog.tr("Connected from"));
+            }
+            seg.to_string()
+        })
+        .collect();
+
+    let joined = parts.join(" · ");
+    let direct_after = catalog.tr(&joined);
+    if direct_after != joined {
+        direct_after.to_string()
+    } else {
+        joined
+    }
+}
+
+/// Normalizes duplicate external notification group names (e.g. `Desktop Sharing`
+/// and `Remote Desktop`) into a single consistent localized group display name.
+pub fn normalize_notification_group_label(group: &str, catalog: &Catalog) -> String {
+    let trimmed = group.trim();
+    if trimmed.eq_ignore_ascii_case("Desktop Sharing")
+        || trimmed.eq_ignore_ascii_case("Remote Desktop")
+    {
+        return catalog.tr("Remote Desktop").to_string();
+    }
+    localize_sdk_text(trimmed, catalog)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,7 +182,26 @@ mod tests {
         let fr = Catalog::for_locale("fr_FR.UTF-8");
         assert_eq!(fr.tr("Do Not Disturb"), "Ne pas déranger");
         assert_eq!(fr.tr("Clear All"), "Tout effacer");
+        assert_eq!(fr.tr("Mute"), "Couper");
+        assert_eq!(fr.tr("Cast"), "Diffuser");
         assert_eq!(fr.tr("Unknown Key"), "Unknown Key");
+
+        // SDK widget jargon cleanup + French localization
+        assert_eq!(localize_sdk_text("RSL · ubuntu", &fr), "Linux · ubuntu");
+        assert_eq!(
+            localize_sdk_text("Stopped · Click to open shell", &fr),
+            "Arrêté"
+        );
+        assert_eq!(localize_sdk_text("1 client · H264", &fr), "1 client");
+        assert_eq!(localize_sdk_text("Capturing · 6 items", &fr), "Actif · 6 éléments");
+        assert_eq!(
+            normalize_notification_group_label("Desktop Sharing", &fr),
+            "Bureau à distance"
+        );
+        assert_eq!(
+            normalize_notification_group_label("Remote Desktop", &en),
+            "Remote Desktop"
+        );
     }
 
     #[test]

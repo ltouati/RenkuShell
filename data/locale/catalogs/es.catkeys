@@ -133,3 +133,25 @@ Dismiss Group	Shell		Borrar grupo
 Today	Shell		Hoy
 Notification History Unavailable	Shell		Historial de notificaciones no disponible
 Update notification_server or reboot to enable persistent history.	Shell		Actualice notification_server o reinicie para activar el historial.
+Cast	Shell		Transmitir
+Remote Desktop	Shell		Escritorio remoto
+Linux VM	Shell		Linux
+Linux Shell	Shell		Terminal Linux
+Copy Sharing URL	Shell		Copiar enlace
+Up Next	Shell		A continuación
+Clipboard	Shell		Portapapeles
+Stopped	Shell		Detenido
+Running	Shell		Activo
+Live	Shell		En directo
+live	Shell		en directo
+client	Shell		cliente
+clients	Shell		clientes
+Capturing	Shell		Activo
+Paused	Shell		En pausa
+item	Shell		elemento
+items	Shell		elementos
+Stop Sharing	Shell		Detener uso compartido
+Preferences	Shell		Preferencias
+Remote session started	Shell		Sesión remota iniciada
+Connected from	Shell		Conectado desde
+Quick Save	Shell		Guardado rápido

@@ -127,9 +127,31 @@ Reset	Shell		Réinitialiser
 All	Shell		Tout
 Unread	Shell		Non lues
 Important	Shell		Importantes
-Mute	Shell		Silencieux
+Mute	Shell		Couper
 Unmute	Shell		Réactiver
 Dismiss Group	Shell		Effacer le groupe
 Today	Shell		Aujourd'hui
 Notification History Unavailable	Shell		Historique des notifications indisponible
 Update notification_server or reboot to enable persistent history.	Shell		Mettez à jour notification_server ou redémarrez pour activer l'historique.
+Cast	Shell		Diffuser
+Remote Desktop	Shell		Bureau à distance
+Linux VM	Shell		Linux
+Linux Shell	Shell		Terminal Linux
+Copy Sharing URL	Shell		Copier le lien
+Up Next	Shell		À suivre
+Clipboard	Shell		Presse-papiers
+Stopped	Shell		Arrêté
+Running	Shell		Actif
+Live	Shell		En direct
+live	Shell		en direct
+client	Shell		client
+clients	Shell		clients
+Capturing	Shell		Actif
+Paused	Shell		En pause
+item	Shell		élément
+items	Shell		éléments
+Stop Sharing	Shell		Arrêter le partage
+Preferences	Shell		Réglages
+Remote session started	Shell		Session à distance démarrée
+Connected from	Shell		Connecté depuis
+Quick Save	Shell		Réception auto

@@ -494,9 +494,6 @@ impl ControlCenterView {
                             if !net.auth_label.is_empty() {
                                 meta_parts.push(net.auth_label.clone());
                             }
-                            if !self.status.wifi_mac.trim().is_empty() {
-                                meta_parts.push(self.status.wifi_mac.trim().to_string());
-                            }
                             let mut info_col = div()
                                 .flex_1()
                                 .min_w(px(0.0))
@@ -541,7 +538,20 @@ impl ControlCenterView {
                         )),
                 );
 
+                // Render strictly whole Wi-Fi rows so the bottom network is never
+                // sliced horizontally in half above the footer; wheel-scroll smoothly
+                // when more networks are available than fit in the popover.
+                let approx_row_h = (st.circle_sm + row_pad_y * 2.0 + 1.0).max(32.0);
+                let overhead_h = (if connected_net.is_some() { 195.0 } else { 125.0 }) * st.font_scale;
+                let max_vis = (((self.popover_height - overhead_h) / approx_row_h).floor() as usize)
+                    .clamp(4, 14);
+                let total_others = other_nets.len();
+                let max_off = total_others.saturating_sub(max_vis);
+                let start = self.wifi_scroll_offset.min(max_off);
+                let end = (start + max_vis).min(total_others);
+
                 let mut others_card = div()
+                    .id("cc-wifi-others")
                     .w_full()
                     .rounded(px(4.0))
                     .bg(rgb(st.card_bg))
@@ -549,9 +559,22 @@ impl ControlCenterView {
                     .border_color(rgb(st.card_border))
                     .overflow_hidden()
                     .flex()
-                    .flex_col();
+                    .flex_col()
+                    .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _w, cx| {
+                        let dy = match ev.delta {
+                            gpui::ScrollDelta::Lines(pt) => -pt.y,
+                            gpui::ScrollDelta::Pixels(pt) => -f32::from(pt.y) / 28.0,
+                        };
+                        if dy.is_finite() && dy.abs() > 0.05 {
+                            let step = if dy > 0.0 { 1isize } else { -1isize };
+                            this.wifi_scroll_offset = (this.wifi_scroll_offset as isize + step)
+                                .clamp(0, max_off as isize)
+                                as usize;
+                            cx.notify();
+                        }
+                    }));
 
-                for (idx, net) in other_nets.iter().enumerate() {
+                for (idx, net) in other_nets[start..end].iter().enumerate() {
                     let ssid_click = net.ssid.clone();
                     let enc_click = net.encrypted;
                     let is_joining = self.wifi_connecting_ssid.as_deref() == Some(net.ssid.as_str());
@@ -2342,6 +2365,7 @@ impl ControlCenterView {
                             let wids: Vec<String> =
                                 this.custom_widgets.iter().map(|w| w.id.clone()).collect();
                             this.layout.reset_defaults(&wids);
+                            this.fit_popover_height();
                             this.save_layout(cx);
                             cx.notify();
                         }),
@@ -2506,6 +2530,7 @@ impl ControlCenterView {
                                     cx.listener(move |this, _ev, _win, cx| {
                                         cx.stop_propagation();
                                         if this.layout.toggle_visible(&id_vis) {
+                                            this.fit_popover_height();
                                             this.save_layout(cx);
                                             cx.notify();
                                         }

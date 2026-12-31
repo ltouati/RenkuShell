@@ -89,13 +89,30 @@ impl Render for NotificationCenterView {
         let today_overhead = if self.today_expanded {
             92.0 + (self.today_widgets.len() as f32) * 58.0
         } else {
-            0.0
+            34.0
         };
-        let list_h = (self.drawer_height - 168.0 - today_overhead).max(140.0);
-        let visible_cards = ((list_h / est_card_h).floor() as usize).max(2);
-        self.scrollbar.update_bounds(cards_len, visible_cards);
+        let list_h = (self.drawer_height - 154.0 - today_overhead).max(140.0);
+        // Size the visible window strictly to whole cards so the bottom card is
+        // never sliced horizontally across its action buttons.
+        let approx_vis = ((list_h / est_card_h).floor() as usize).max(1);
+        self.scrollbar.update_bounds(cards_len, approx_vis);
         let start = self.scrollbar.offset.min(cards_len);
-        let base_end = (start + visible_cards + 1).min(cards_len);
+        let mut used_h = 0.0f32;
+        let mut base_end = start;
+        for card in &self.visible_cards[start..] {
+            let h = self
+                .measured_card_heights
+                .get(&card.item.id)
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(est_card_h);
+            let gap = if base_end > start { 8.0 } else { 0.0 };
+            if base_end > start && used_h + gap + h > list_h {
+                break;
+            }
+            used_h += gap + h;
+            base_end += 1;
+        }
         let exiting_in_view = self.exit_queue.exiting_count_in(
             self.visible_cards[start..base_end]
                 .iter()
@@ -182,20 +199,21 @@ impl Render for NotificationCenterView {
                     cx.notify();
                 }))
                 .child(SharedString::from(self.catalog.tr("Today").to_string()))
-                .child(
+                .child({
+                    let chev_px = (m.sub_font * 0.95).round().clamp(12.0, 20.0) as u32;
                     img(icon_image(
                         if self.today_expanded {
                             ShellIcon::ChevronUp
                         } else {
                             ShellIcon::ChevronDown
                         },
-                        12,
+                        chev_px,
                         panel_text,
                         btn_bg,
                     ))
-                    .w(px(12.0))
-                    .h(px(12.0)),
-                ),
+                    .w(px(chev_px as f32))
+                    .h(px(chev_px as f32))
+                }),
         );
 
         let mut header = div()
@@ -507,6 +525,25 @@ impl Render for NotificationCenterView {
                         this.trigger_today_widget(wid.clone(), cx);
                     }));
 
+                let w_title = renku_shell::plugins::truncate_with_ellipsis(
+                    &renku_shell::i18n::localize_sdk_text(&widget.title, &self.catalog),
+                    32,
+                );
+                let w_val_lbl = widget
+                    .value_label
+                    .as_deref()
+                    .map(|s| renku_shell::i18n::localize_sdk_text(s, &self.catalog));
+                let w_sub_loc =
+                    renku_shell::i18n::localize_sdk_text(&widget.subtitle, &self.catalog);
+                let w_sub = if w_val_lbl
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(&w_sub_loc))
+                {
+                    String::new()
+                } else {
+                    renku_shell::plugins::truncate_with_ellipsis(&w_sub_loc, 44)
+                };
+
                 let mut top = div()
                     .w_full()
                     .flex()
@@ -542,21 +579,21 @@ impl Render for NotificationCenterView {
                                     .text_size(px(m.sub_font))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(rgb(card_text))
-                                    .child(SharedString::from(widget.title.clone())),
+                                    .child(SharedString::from(w_title)),
                             )
-                            .when(!widget.subtitle.is_empty(), |d| {
+                            .when(!w_sub.is_empty(), |d| {
                                 d.child(
                                     div()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_size(px((m.sub_font - 1.0).max(9.5)))
                                         .text_color(rgb(muted_card))
-                                        .child(SharedString::from(widget.subtitle.clone())),
+                                        .child(SharedString::from(w_sub)),
                                 )
                             }),
                     );
 
-                if let Some(ref lbl) = widget.value_label {
+                if let Some(ref lbl) = w_val_lbl {
                     top = top.child(
                         div()
                             .flex_shrink_0()
@@ -572,7 +609,7 @@ impl Render for NotificationCenterView {
                 }
                 widget_card = widget_card.child(top);
 
-                if let Some(val) = widget.value {
+                if let Some(val) = widget.value.filter(|&v| widget.active || v > 0.005) {
                     let track_bg = if is_dark { 0x383838 } else { 0xdadada };
                     widget_card = widget_card.child(
                         div()
@@ -829,6 +866,10 @@ impl Render for NotificationCenterView {
                     );
                 }
 
+                let group_display = renku_shell::i18n::normalize_notification_group_label(
+                    &card.group_name,
+                    &self.catalog,
+                );
                 left_group = left_group.child(
                     div()
                         .overflow_hidden()
@@ -836,21 +877,26 @@ impl Render for NotificationCenterView {
                         .text_size(px(m.sub_font))
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(rgb(card_text))
-                        .child(card.group_name.clone()),
+                        .child(SharedString::from(group_display)),
                 );
 
                 if let Some(badge) = custom_style.and_then(|s| s.badge.as_deref()) {
+                    let badge_loc = renku_shell::i18n::localize_sdk_text(badge, &self.catalog);
                     left_group = left_group.child(
                         div()
                             .flex_shrink_0()
                             .px(px(6.0))
                             .py(px(1.0))
                             .rounded(px(3.0))
-                            .bg(rgb(kind_bar))
+                            .bg(rgb(if badge.eq_ignore_ascii_case("LIVE") {
+                                accent
+                            } else {
+                                kind_bar
+                            }))
                             .text_size(px((m.sub_font - 2.0).max(9.5)))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(0xffffff))
-                            .child(SharedString::from(badge.to_string())),
+                            .child(SharedString::from(badge_loc)),
                     );
                 }
 
@@ -921,10 +967,12 @@ impl Render for NotificationCenterView {
                     );
 
                 let mut card_el = div()
+                    .relative()
                     .w_full()
-                    .px(px(12.0))
+                    .pl(px(if has_custom_accent { 14.0 } else { 12.0 }))
+                    .pr(px(12.0))
                     .py(px(9.0))
-                    .rounded(px(3.0))
+                    .rounded(px(4.0))
                     .bg(rgb(card_bg))
                     .border_1()
                     .border_color(rgb(card_border))
@@ -933,7 +981,17 @@ impl Render for NotificationCenterView {
                     .gap(px(4.0))
                     .child(top_row);
                 if has_custom_accent {
-                    card_el = card_el.border_l(px(3.0)).border_color(rgb(kind_bar));
+                    let stripe_col = if kind_bar == 0x2563eb { accent } else { kind_bar };
+                    card_el = card_el.child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(5.0))
+                            .bottom(px(5.0))
+                            .w(px(3.0))
+                            .rounded(px(1.5))
+                            .bg(rgb(stripe_col)),
+                    );
                 }
 
                 let launch_sig = notification_launch_target(&card.item).map(str::to_string);
@@ -954,6 +1012,8 @@ impl Render for NotificationCenterView {
                 }
 
                 if !card.item.title.is_empty() {
+                    let title_loc =
+                        renku_shell::i18n::localize_sdk_text(&card.item.title, &self.catalog);
                     content_col = content_col.child(
                         div()
                             .w_full()
@@ -962,17 +1022,19 @@ impl Render for NotificationCenterView {
                             .text_size(px(m.plain_font))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(card_text))
-                            .child(card.item.title.clone()),
+                            .child(SharedString::from(title_loc)),
                     );
                 }
 
                 if !card.item.content.is_empty() {
+                    let content_loc =
+                        renku_shell::i18n::localize_sdk_text(&card.item.content, &self.catalog);
                     content_col = content_col.child(
                         div()
                             .w_full()
                             .text_size(px(m.sub_font))
                             .text_color(rgb(muted_card))
-                            .child(card.item.content.clone()),
+                            .child(SharedString::from(content_loc)),
                     );
                 }
                 card_el = card_el.child(content_col);
@@ -1006,7 +1068,10 @@ impl Render for NotificationCenterView {
                                 .text_size(px((m.sub_font - 0.5).max(10.0)))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgb(panel_text))
-                                .child(SharedString::from(act.label.clone())),
+                                .child(SharedString::from(renku_shell::i18n::localize_sdk_text(
+                                    &act.label,
+                                    &self.catalog,
+                                ))),
                         );
                     }
                     card_el = card_el.child(action_row);

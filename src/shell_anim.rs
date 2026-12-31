@@ -36,11 +36,12 @@ pub type DismissSlideCallback = Rc<dyn Fn(&mut gpui::App)>;
 pub struct WindowSlideController {
     platform: Rc<gpui_renku::RenkuPlatform>,
     handle: gpui::AnyWindowHandle,
-    offscreen: (f32, f32),
-    target: SurfaceRect,
+    offscreen: Rc<Cell<(f32, f32)>>,
+    target: Rc<Cell<SurfaceRect>>,
     slide_in_ms: u64,
     slide_out_ms: u64,
     closing: Rc<Cell<bool>>,
+    slide_in_done: Rc<Cell<bool>>,
 }
 
 impl WindowSlideController {
@@ -71,11 +72,28 @@ impl WindowSlideController {
         Self {
             platform,
             handle,
-            offscreen,
-            target,
+            offscreen: Rc::new(Cell::new(offscreen)),
+            target: Rc::new(Cell::new(target)),
             slide_in_ms: slide_in_ms.max(1),
             slide_out_ms: slide_out_ms.max(1),
             closing: Rc::new(Cell::new(false)),
+            slide_in_done: Rc::new(Cell::new(false)),
+        }
+    }
+
+    /// Updates the anchored resting rect and matching offscreen boundary after
+    /// dynamic content height reconciliation (e.g. async SDK widgets settling).
+    pub fn update_frame(&self, new_target: SurfaceRect, new_offscreen: (f32, f32)) {
+        self.target.set(new_target);
+        self.offscreen.set(new_offscreen);
+        if self.slide_in_done.get() && !self.closing.get() {
+            self.platform.set_window_frame(
+                self.handle,
+                new_target.x,
+                new_target.y,
+                new_target.width.round().max(1.0) as u32,
+                new_target.height.round().max(1.0) as u32,
+            );
         }
     }
 
@@ -84,10 +102,11 @@ impl WindowSlideController {
     pub fn start_slide_in(&self, cx: &mut gpui::App) {
         let platform = self.platform.clone();
         let handle = self.handle;
-        let start = self.offscreen;
-        let target = self.target;
+        let offscreen = self.offscreen.clone();
+        let target = self.target.clone();
         let duration_ms = self.slide_in_ms;
         let closing = self.closing.clone();
+        let slide_in_done = self.slide_in_done.clone();
 
         cx.spawn(async move |cx| {
             // Let Frame 1 finish presenting & revealing cleanly at the boundary.
@@ -101,7 +120,7 @@ impl WindowSlideController {
                     return;
                 }
                 let t = (started.elapsed().as_secs_f32() / total_secs).clamp(0.0, 1.0);
-                let (x, y) = interpolate_slide_origin(start, target, t);
+                let (x, y) = interpolate_slide_origin(offscreen.get(), target.get(), t);
                 platform.set_window_slide_position(handle, x, y);
                 if t >= 1.0 {
                     break;
@@ -111,7 +130,15 @@ impl WindowSlideController {
                     .await;
             }
             if !closing.get() {
-                platform.set_window_slide_position(handle, target.x, target.y);
+                slide_in_done.set(true);
+                let final_t = target.get();
+                platform.set_window_frame(
+                    handle,
+                    final_t.x,
+                    final_t.y,
+                    final_t.width.round().max(1.0) as u32,
+                    final_t.height.round().max(1.0) as u32,
+                );
             }
         })
         .detach();
@@ -123,8 +150,8 @@ impl WindowSlideController {
     pub fn dismiss_callback(&self) -> DismissSlideCallback {
         let platform = self.platform.clone();
         let handle = self.handle;
-        let target = self.target;
-        let end = self.offscreen;
+        let target = self.target.clone();
+        let offscreen = self.offscreen.clone();
         let duration_ms = self.slide_out_ms;
         let closing = self.closing.clone();
 
@@ -133,9 +160,11 @@ impl WindowSlideController {
                 return;
             }
             let platform = platform.clone();
+            let cur_target = target.get();
+            let end = offscreen.get();
             let start_pos = platform
                 .window_origin(handle)
-                .unwrap_or((target.x, target.y));
+                .unwrap_or((cur_target.x, cur_target.y));
             cx.spawn(async move |cx| {
                 let started = Instant::now();
                 let total_secs = (duration_ms as f32) / 1000.0;

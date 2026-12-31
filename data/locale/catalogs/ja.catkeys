@@ -133,3 +133,25 @@ Dismiss Group	Shell		グループを消去
 Today	Shell		今日
 Notification History Unavailable	Shell		通知履歴を利用できません
 Update notification_server or reboot to enable persistent history.	Shell		通知履歴を有効にするには notification_server を更新または再起動してください。
+Cast	Shell		キャスト
+Remote Desktop	Shell		リモートデスクトップ
+Linux VM	Shell		Linux VM
+Linux Shell	Shell		Linux シェル
+Copy Sharing URL	Shell		共有URLをコピー
+Up Next	Shell		次の予定
+Clipboard	Shell		クリップボード
+Stopped	Shell		停止中
+Running	Shell		実行中
+Live	Shell		ライブ
+live	Shell		ライブ
+client	Shell		件接続
+clients	Shell		件接続
+Capturing	Shell		記録中
+Paused	Shell		一時停止
+item	Shell		件
+items	Shell		件
+Stop Sharing	Shell		共有を停止
+Preferences	Shell		設定
+Remote session started	Shell		リモートセッション開始
+Connected from	Shell		接続元
+Quick Save	Shell		クイック保存

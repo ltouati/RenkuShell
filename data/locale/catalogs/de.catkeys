@@ -133,3 +133,25 @@ Dismiss Group	Shell		Gruppe löschen
 Today	Shell		Heute
 Notification History Unavailable	Shell		Mitteilungsverlauf nicht verfügbar
 Update notification_server or reboot to enable persistent history.	Shell		Aktualisieren Sie notification_server oder starten Sie neu.
+Cast	Shell		Übertragen
+Remote Desktop	Shell		Fernzugriff
+Linux VM	Shell		Linux-VM
+Linux Shell	Shell		Linux-Shell
+Copy Sharing URL	Shell		Freigabelink kopieren
+Up Next	Shell		Als Nächstes
+Clipboard	Shell		Zwischenablage
+Stopped	Shell		Gestoppt
+Running	Shell		Aktiv
+Live	Shell		Live
+live	Shell		live
+client	Shell		Client
+clients	Shell		Clients
+Capturing	Shell		Aktiv
+Paused	Shell		Pausiert
+item	Shell		Eintrag
+items	Shell		Einträge
+Stop Sharing	Shell		Freigabe stoppen
+Preferences	Shell		Einstellungen
+Remote session started	Shell		Ferne Sitzung gestartet
+Connected from	Shell		Verbunden von
+Quick Save	Shell		Schnellspeichern

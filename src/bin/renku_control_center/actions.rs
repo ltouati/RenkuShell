@@ -102,6 +102,7 @@ impl ControlCenterView {
             status,
             pane_nav: PaneNavState::new(ActivePane::Main, initial_pane),
             wifi_networks: Vec::new(),
+            wifi_scroll_offset: 0,
             wifi_scanning: false,
             wifi_scan_started: None,
             wifi_connecting_ssid: None,
@@ -151,7 +152,10 @@ impl ControlCenterView {
             opened_at: Instant::now(),
             dismiss_on_blur,
             dismiss_slide: None,
+            resize_popover: None,
             popover_width,
+            popover_height: crate::types::BASE_POPOVER_HEIGHT
+                * (theme.metrics().plain_font / 12.0).clamp(1.0, 2.0),
             #[cfg(test)]
             test_rects: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
         };
@@ -214,6 +218,7 @@ impl ControlCenterView {
                     saved.reconcile_with(&ids_vec);
                     this.layout = saved;
                 }
+                this.fit_popover_height();
                 cx.notify();
             });
         })
@@ -266,6 +271,7 @@ impl ControlCenterView {
             } else {
                 self.layout.reconcile_with(&ids_vec);
             }
+            self.fit_popover_height();
         }
         changed
     }
@@ -1137,7 +1143,7 @@ impl ControlCenterView {
                 .custom_widgets
                 .iter()
                 .find(|w| w.id == other)
-                .map(|w| w.title.clone())
+                .map(|w| renku_shell::i18n::localize_sdk_text(&w.title, &self.catalog))
                 .unwrap_or_else(|| other.to_string()),
         }
     }
@@ -1593,6 +1599,70 @@ impl ControlCenterView {
         cb: renku_shell::shell_anim::DismissSlideCallback,
     ) {
         self.dismiss_slide = Some(cb);
+    }
+
+    pub(crate) fn set_resize_popover(&mut self, cb: std::rc::Rc<dyn Fn(f32)>) {
+        self.resize_popover = Some(cb);
+    }
+
+    /// Computes the exact snug popover height for the currently visible modules
+    /// & SDK widgets so there is zero empty grey dead space above the footer.
+    pub(crate) fn fit_popover_height(&mut self) {
+        let Some(ref resize_cb) = self.resize_popover else {
+            return;
+        };
+        let font_scale = (self.theme.metrics().plain_font / 12.0).clamp(1.0, 2.0);
+        let gap = (10.0 * font_scale).round();
+        let outer_pad = (12.0 * font_scale).round();
+
+        let mut content_h = outer_pad * 2.0 + (34.0 * font_scale).round() + gap; // footer + padding
+        let mut compact_pending = 0usize;
+        let flush_compact_h = |pending: &mut usize, h: &mut f32| {
+            if *pending > 0 {
+                *h += (52.0 * font_scale).round() + gap;
+                *pending = 0;
+            }
+        };
+
+        for mod_id in &self.layout.order {
+            if !self.layout.is_visible(mod_id) {
+                continue;
+            }
+            match mod_id.as_str() {
+                "connectivity" => {
+                    flush_compact_h(&mut compact_pending, &mut content_h);
+                    content_h += (118.0 * font_scale).round() + gap;
+                }
+                "display" | "sound" => {
+                    flush_compact_h(&mut compact_pending, &mut content_h);
+                    content_h += (68.0 * font_scale).round() + gap;
+                }
+                "media" => {
+                    flush_compact_h(&mut compact_pending, &mut content_h);
+                    content_h += (66.0 * font_scale).round() + gap;
+                }
+                other => {
+                    if let Some(w) = self.custom_widgets.iter().find(|w| w.id == other) {
+                        if w.kind.is_compact() {
+                            compact_pending += 1;
+                            if compact_pending == 2 {
+                                flush_compact_h(&mut compact_pending, &mut content_h);
+                            }
+                        } else {
+                            flush_compact_h(&mut compact_pending, &mut content_h);
+                            content_h += (58.0 * font_scale).round() + gap;
+                        }
+                    }
+                }
+            }
+        }
+        flush_compact_h(&mut compact_pending, &mut content_h);
+
+        let desired = content_h.round();
+        if (desired - self.popover_height).abs() >= 8.0 {
+            self.popover_height = desired;
+            resize_cb(desired);
+        }
     }
 
     pub(crate) fn dismiss_window(&self, cx: &mut Context<Self>) {
