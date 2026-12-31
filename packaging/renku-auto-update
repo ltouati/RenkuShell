@@ -5,7 +5,7 @@
 # Auto-update RenkuOS desktop & service .hpkg packages (RenkuDeskbar, RenkuShell,
 # RenkuMissionControl, RenkuSpotLight, RenkuQuickLook, RenkuPreview, RenkuCast,
 # RenkuCapture, RenkuConsole, RenkuNotes, RenkuAirPrint, RenkuMdns, RenkuDrop,
-# RenkuPasswords, RenkuCalendar, RenkuClipboard) from GitHub Releases, and optionally delegate to `rsl-auto-update`
+# RenkuPasswords, RenkuCalendar, RenkuClipboard, Remote Desktop) from GitHub Releases, and optionally delegate to `rsl-auto-update`
 # for Virtualization/RSL/Venus.
 #
 # Dependencies: bash, curl, sha256sum, pkgman, grep, sed, awk (all built into RenkuOS).
@@ -19,6 +19,7 @@ USER_PKG_DIR="${RENKU_USER_PKG_DIR:-/boot/home/config/packages}"
 LAUNCH_DIR="${RENKU_LAUNCH_DIR:-/boot/home/config/settings/launch}"
 DESKBAR_BIN="${RENKU_DESKBAR_BIN:-/boot/system/apps/Deskbar}"
 SHELL_BIN="${RENKU_SHELL_BIN:-/boot/system/bin/renku-shell}"
+REMOTE_DESKTOP_BIN="${RENKU_REMOTE_DESKTOP_BIN:-/boot/system/apps/HaikuRemoteDesktop/HaikuRemoteDesktop}"
 RSL_UPDATER_BIN="${RENKU_RSL_UPDATER_BIN:-}"
 RESTART_WAIT_SECS="${RENKU_RESTART_WAIT_SECS:-2}"
 LOG_FILE="${STATE_DIR}/auto-update.log"
@@ -49,6 +50,7 @@ COMPONENT_SPECS=(
     "passwords|${RENKU_PASSWORDS_REPO:-ltouati/RenkuPasswords}|renku_passwords|RenkuPasswords|passwords"
     "calendar|${RENKU_CALENDAR_REPO:-ltouati/RenkuCalendar}|renku_calendar|RenkuCalendar|calendar"
     "clipboard|${RENKU_CLIPBOARD_REPO:-ltouati/RenkuClipboard}|renku_clipboard|RenkuClipboard|clipboard"
+    "remote-desktop|${RENKU_REMOTE_DESKTOP_REPO:-ltouati/HaikuRemoteDesktop}|HaikuRemoteDesktop|Remote Desktop|remote-desktop"
 )
 
 valid_component_ids_csv() {
@@ -81,7 +83,7 @@ Usage: renku-auto-update [options]
 Checks GitHub Releases for all RenkuOS desktop & service packages (RenkuDeskbar,
 RenkuShell, RenkuMissionControl, RenkuSpotLight, RenkuQuickLook, RenkuPreview,
 RenkuCast, RenkuCapture, RenkuConsole, RenkuNotes, RenkuAirPrint, RenkuMdns,
-RenkuDrop, RenkuPasswords, RenkuCalendar, RenkuClipboard), verifies SHA-256 checksums, installs updates atomically via
+RenkuDrop, RenkuPasswords, RenkuCalendar, RenkuClipboard, Remote Desktop), verifies SHA-256 checksums, installs updates atomically via
 \`pkgman install -R -y\`, and cleanly restarts updated desktop/launch services.
 
 Options:
@@ -550,24 +552,32 @@ semver_compare() {
 }
 
 # Returns the highest installed X.Y.Z version for a package prefix across system and user
-# package directories, or empty if absent.
+# package directories, or empty if absent. Checks both exact and lowercase prefix because
+# Haiku's pkgman normalizes installed .hpkg filenames to lowercase package names.
 installed_pkg_version() {
     local prefix="$1"
-    local best="" dir f ver cmp
+    local prefix_lc="${prefix,,}"
+    local prefixes=("$prefix")
+    if [[ "$prefix_lc" != "$prefix" ]]; then
+        prefixes+=("$prefix_lc")
+    fi
+    local best="" dir p f ver cmp
     for dir in "$PKG_DIR" "$USER_PKG_DIR"; do
         [[ -n "$dir" && -d "$dir" ]] || continue
-        for f in "${dir}/${prefix}"-[0-9]*-x86_64.hpkg; do
-            [[ -e "$f" ]] || continue
-            ver="$(basename -- "$f" | sed -n "s/^${prefix}-\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)-.*$/\1/p")"
-            [[ -n "$ver" ]] || continue
-            if [[ -z "$best" ]]; then
-                best="$ver"
-            else
-                cmp="$(semver_compare "$ver" "$best")"
-                if [[ "$cmp" == "1" ]]; then
+        for p in "${prefixes[@]}"; do
+            for f in "${dir}/${p}"-[0-9]*-x86_64.hpkg; do
+                [[ -e "$f" ]] || continue
+                ver="$(basename -- "$f" | sed -n "s/^${p}-\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)-.*$/\1/p")"
+                [[ -n "$ver" ]] || continue
+                if [[ -z "$best" ]]; then
                     best="$ver"
+                else
+                    cmp="$(semver_compare "$ver" "$best")"
+                    if [[ "$cmp" == "1" ]]; then
+                        best="$ver"
+                    fi
                 fi
-            fi
+            done
         done
     done
     printf '%s\n' "$best"
@@ -623,6 +633,16 @@ is_renku_deskbar_running() {
     '
 }
 
+is_remote_desktop_running() {
+    ps 2>/dev/null | awk '
+        NR > 1 && $1 ~ /(^|\/)HaikuRemoteDesktop$/ {
+            found = 1
+            exit
+        }
+        END { exit !found }
+    '
+}
+
 quit_app_if_running() {
     local sig="$1"
     if command -v hey >/dev/null 2>&1; then
@@ -645,6 +665,7 @@ restart_updated_services() {
     local quicklook_updated="$5"
     local mdns_updated="$6"
     local airprint_updated="$7"
+    local remote_desktop_updated="${8:-0}"
 
     if [[ "$NO_RESTART" -eq 1 ]]; then
         log "Skipping service restart (--no-restart)."
@@ -674,6 +695,23 @@ restart_updated_services() {
     local wait_secs=0
     if [[ "$RESTART_WAIT_SECS" =~ ^[0-9]+$ ]]; then
         wait_secs=$((10#$RESTART_WAIT_SECS))
+    fi
+
+    if [[ "$remote_desktop_updated" -eq 1 ]]; then
+        if is_remote_desktop_running; then
+            log "Restarting Remote Desktop server..."
+            quit_app_if_running "application/x-vnd.Haiku-ScreenCaster"
+            if (( wait_secs > 0 )); then
+                sleep "$wait_secs"
+            fi
+            if [[ -f "$REMOTE_DESKTOP_BIN" && -x "$REMOTE_DESKTOP_BIN" ]]; then
+                if command -v nohup >/dev/null 2>&1; then
+                    nohup "$REMOTE_DESKTOP_BIN" </dev/null >/dev/null 2>&1 &
+                else
+                    "$REMOTE_DESKTOP_BIN" </dev/null >/dev/null 2>&1 &
+                fi
+            fi
+        fi
     fi
 
     if [[ "$deskbar_updated" -eq 1 || "$shell_updated" -eq 1 ]]; then
@@ -765,6 +803,7 @@ run_once() {
     local quicklook_updated=0
     local mdns_updated=0
     local airprint_updated=0
+    local remote_desktop_updated=0
 
     local spec cid repo prefix display group
     for spec in "${COMPONENT_SPECS[@]}"; do
@@ -836,6 +875,7 @@ run_once() {
             quicklook) quicklook_updated=1 ;;
             mdns) mdns_updated=1 ;;
             airprint) airprint_updated=1 ;;
+            remote-desktop) remote_desktop_updated=1 ;;
         esac
     done
 
@@ -860,7 +900,7 @@ run_once() {
                 summary="${summary:+${summary}, }${lbl}"
             done
             log "Updated: ${summary}"
-            restart_updated_services "$deskbar_updated" "$shell_updated" "$mc_updated" "$spotlight_updated" "$quicklook_updated" "$mdns_updated" "$airprint_updated"
+            restart_updated_services "$deskbar_updated" "$shell_updated" "$mc_updated" "$spotlight_updated" "$quicklook_updated" "$mdns_updated" "$airprint_updated" "$remote_desktop_updated"
             notify_user "Updated: ${summary}"
         else
             log "ERROR: pkgman install failed; leaving state tags unchanged."

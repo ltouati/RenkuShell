@@ -214,6 +214,13 @@ touch "${MOCK_LOG_DIR:?}/deskbar_restarted"
 MOCK_DESKBAR
   chmod 0755 "$sb/bin/RenkuDeskbar"
 
+  cat >"$sb/bin/HaikuRemoteDesktop" <<'MOCK_RD'
+#!/usr/bin/env bash
+printf 'HaikuRemoteDesktop %s\n' "$*" >> "${MOCK_LOG_DIR:?}/actions.log"
+touch "${MOCK_LOG_DIR:?}/rd_restarted"
+MOCK_RD
+  chmod 0755 "$sb/bin/HaikuRemoteDesktop"
+
   cat >"$sb/bin/rsl-auto-update" <<'MOCK_RSL'
 #!/usr/bin/env bash
 printf 'rsl-auto-update %s\n' "$*" >> "${MOCK_LOG_DIR:?}/actions.log"
@@ -261,6 +268,9 @@ fi
 if [[ -n "${MOCK_UNRELATED_PID:-}" ]]; then
   echo "/boot/system/servers/sshd                   ${MOCK_UNRELATED_PID} 10 0 0"
 fi
+if [[ "${MOCK_REMOTE_DESKTOP_RUNNING:-0}" == "1" ]]; then
+  echo "/boot/system/apps/HaikuRemoteDesktop/HaikuRemoteDesktop  250  8  0  0"
+fi
 MOCK_PS
   chmod 0755 "$sb/bin/ps"
 
@@ -301,6 +311,7 @@ seed_all_releases() {
   seed_release "$sb" "ltouati/RenkuPasswords" "v0.1.0" "renku_passwords" "passwords-0.1.0"
   seed_release "$sb" "ltouati/RenkuCalendar" "v0.1.0" "renku_calendar" "calendar-0.1.0"
   seed_release "$sb" "ltouati/RenkuClipboard" "v0.1.0" "renku_clipboard" "clipboard-0.1.0"
+  seed_release "$sb" "ltouati/HaikuRemoteDesktop" "v1.0.4" "HaikuRemoteDesktop" "rd-1.0.4"
 }
 
 run_updater() {
@@ -316,6 +327,7 @@ run_updater() {
     RENKU_LAUNCH_DIR="$sb/launch" \
     RENKU_DESKBAR_BIN="$sb/bin/RenkuDeskbar" \
     RENKU_SHELL_BIN="$sb/bin/renku-shell" \
+    RENKU_REMOTE_DESKTOP_BIN="$sb/bin/HaikuRemoteDesktop" \
     RENKU_RSL_UPDATER_BIN="$sb/bin/rsl-auto-update" \
     RENKU_RESTART_WAIT_SECS="0" \
     "$SCRIPT" "$@"
@@ -410,6 +422,7 @@ touch "$SB/pkgs/renku_drop-0.1.0-1-x86_64.hpkg"
 touch "$SB/pkgs/renku_passwords-0.1.0-1-x86_64.hpkg"
 touch "$SB/pkgs/renku_calendar-0.1.0-1-x86_64.hpkg"
 touch "$SB/pkgs/renku_clipboard-0.1.0-1-x86_64.hpkg"
+touch "$SB/pkgs/haikuremotedesktop-1.0.4-1-x86_64.hpkg"
 OUT="$(run_updater "$SB")"
 assert_contains "$OUT" "ahead" "reports newer local renku_spotlight as ahead"
 if [[ ! -f "$SB/logs/pkgman.log" ]]; then
@@ -614,11 +627,16 @@ else
   fail "SIGTERM left stale lock dir behind"
 fi
 
-echo "=== Test 15: New desktop & service components (notes, airprint, mdns, drop, passwords, calendar, clipboard) ==="
+echo "=== Test 15: New desktop & service components (notes, airprint, mdns, drop, passwords, calendar, clipboard, remote-desktop) ==="
 SB="$(setup_sandbox)"; ALL_SANDBOXES+=("$SB")
 seed_all_releases "$SB"
 touch "$SB/pkgs/renku_notes-0.1.0-1-x86_64.hpkg"
-OUT="$(run_updater "$SB" --only notes,airprint,mdns,drop,passwords,calendar,clipboard)"
+touch "$SB/pkgs/haikuremotedesktop-1.0.3-1-x86_64.hpkg"
+OUT="$(MOCK_REMOTE_DESKTOP_RUNNING=1 run_updater "$SB" --only notes,airprint,mdns,drop,passwords,calendar,clipboard,remote-desktop)"
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [[ -f "$SB/logs/rd_restarted" ]] && break
+  sleep 0.05
+done
 PKGMAN_LINE="$(cat "$SB/logs/pkgman.log")"
 assert_contains "$PKGMAN_LINE" "renku_notes-0.1.1-1-x86_64.hpkg" "upgrades renku_notes to 0.1.1"
 assert_contains "$PKGMAN_LINE" "renku_airprint-0.1.0-1-x86_64.hpkg" "installs renku_airprint 0.1.0"
@@ -627,6 +645,7 @@ assert_contains "$PKGMAN_LINE" "renku_drop-0.1.0-1-x86_64.hpkg" "installs renku_
 assert_contains "$PKGMAN_LINE" "renku_passwords-0.1.0-1-x86_64.hpkg" "installs renku_passwords 0.1.0"
 assert_contains "$PKGMAN_LINE" "renku_calendar-0.1.0-1-x86_64.hpkg" "installs renku_calendar 0.1.0"
 assert_contains "$PKGMAN_LINE" "renku_clipboard-0.1.0-1-x86_64.hpkg" "installs renku_clipboard 0.1.0"
+assert_contains "$PKGMAN_LINE" "HaikuRemoteDesktop-1.0.4-1-x86_64.hpkg" "upgrades lowercase haikuremotedesktop 1.0.3 to HaikuRemoteDesktop 1.0.4"
 assert_eq "$(cat "$SB/state/auto-update-notes.tag")" "v0.1.1" "records notes state tag"
 assert_eq "$(cat "$SB/state/auto-update-airprint.tag")" "v0.1.0" "records airprint state tag"
 assert_eq "$(cat "$SB/state/auto-update-mdns.tag")" "v0.1.0" "records mdns state tag"
@@ -634,9 +653,12 @@ assert_eq "$(cat "$SB/state/auto-update-drop.tag")" "v0.1.0" "records drop state
 assert_eq "$(cat "$SB/state/auto-update-passwords.tag")" "v0.1.0" "records passwords state tag"
 assert_eq "$(cat "$SB/state/auto-update-calendar.tag")" "v0.1.0" "records calendar state tag"
 assert_eq "$(cat "$SB/state/auto-update-clipboard.tag")" "v0.1.0" "records clipboard state tag"
+assert_eq "$(cat "$SB/state/auto-update-remote-desktop.tag")" "v1.0.4" "records remote-desktop state tag"
 ACTIONS="$(cat "$SB/logs/actions.log")"
 assert_contains "$ACTIONS" "launch_roster restart renku_mdnsd" "restarts renku_mdnsd service on mdns update"
 assert_contains "$ACTIONS" "launch_roster restart renku_airprintd" "restarts renku_airprintd service on airprint update"
+assert_contains "$ACTIONS" "hey application/x-vnd.Haiku-ScreenCaster quit" "quits running Remote Desktop server on update"
+assert_contains "$ACTIONS" "HaikuRemoteDesktop " "relaunches Remote Desktop server when it was running"
 BOGUS_ERR="$(run_updater "$SB" --only bogus 2>&1 || true)"
 assert_contains "$BOGUS_ERR" "notes" "unknown component error lists notes"
 assert_contains "$BOGUS_ERR" "airprint" "unknown component error lists airprint"
@@ -645,6 +667,7 @@ assert_contains "$BOGUS_ERR" "drop" "unknown component error lists drop"
 assert_contains "$BOGUS_ERR" "passwords" "unknown component error lists passwords"
 assert_contains "$BOGUS_ERR" "calendar" "unknown component error lists calendar"
 assert_contains "$BOGUS_ERR" "clipboard" "unknown component error lists clipboard"
+assert_contains "$BOGUS_ERR" "remote-desktop" "unknown component error lists remote-desktop"
 
 echo ""
 echo "Summary: ${PASS} passed, ${FAIL} failed"
