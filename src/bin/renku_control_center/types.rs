@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) const BASE_POPOVER_WIDTH: f32 = 396.0;
-pub(crate) const BASE_POPOVER_HEIGHT: f32 = 382.0;
+pub(crate) const BASE_POPOVER_HEIGHT: f32 = 404.0;
 pub(crate) const SLIDER_THUMB_DIAMETER: f32 = 18.0;
 pub(crate) const MAX_WIFI_PASSWORD_BYTES: usize = 128;
 

@@ -3,3 +3,6 @@
 *.hpkg
 
 sdk/renku-shell-sdk/target/
+
+__pycache__/
+*.pyc

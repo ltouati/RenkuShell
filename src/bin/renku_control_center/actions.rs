@@ -1615,7 +1615,7 @@ impl ControlCenterView {
         let gap = (12.0 * font_scale).round();
         let outer_pad = (12.0 * font_scale).round();
 
-        let mut content_h = outer_pad * 2.0 + (30.0 * font_scale).round(); // footer + outer padding
+        let mut content_h = outer_pad * 2.0 + (40.0 * font_scale).round(); // footer + outer padding
         let mut compact_pending = 0usize;
         let flush_compact_h = |pending: &mut usize, h: &mut f32| {
             if *pending > 0 {
@@ -1631,7 +1631,7 @@ impl ControlCenterView {
             match mod_id.as_str() {
                 "connectivity" => {
                     flush_compact_h(&mut compact_pending, &mut content_h);
-                    content_h += (113.0 * font_scale).round() + gap;
+                    content_h += (125.0 * font_scale).round() + gap;
                 }
                 "display" | "sound" | "media" => {
                     flush_compact_h(&mut compact_pending, &mut content_h);
