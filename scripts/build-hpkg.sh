@@ -28,6 +28,7 @@ TOOLS_DIR="$HAIKU_BUILD/objects/linux/x86_64/release/tools"
 
 CC_BIN="${CC_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-control-center}"
 NC_BIN="${NC_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-notification-center}"
+LOCK_BIN="${LOCK_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-lock-screen}"
 PRIVACY_BIN="${PRIVACY_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-privacy}"
 CLI_BIN="${CLI_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-shell}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
@@ -53,7 +54,7 @@ if [[ -d "$HAIKU_BUILD/objects/linux/lib" ]]; then
   export LD_LIBRARY_PATH="$HAIKU_BUILD/objects/linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
-for bin in "$CC_BIN" "$NC_BIN" "$PRIVACY_BIN" "$CLI_BIN"; do
+for bin in "$CC_BIN" "$NC_BIN" "$LOCK_BIN" "$PRIVACY_BIN" "$CLI_BIN"; do
   if [[ ! -f "$bin" ]]; then
     echo "Error: missing binary $bin. Build first with:" >&2
     echo "  cargo build -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku" >&2
@@ -89,6 +90,8 @@ cp "$CC_BIN" "$STAGE_DIR/apps/ControlCenter"
 chmod 0755 "$STAGE_DIR/apps/ControlCenter"
 cp "$NC_BIN" "$STAGE_DIR/apps/NotificationCenter"
 chmod 0755 "$STAGE_DIR/apps/NotificationCenter"
+cp "$LOCK_BIN" "$STAGE_DIR/apps/LockScreen"
+chmod 0755 "$STAGE_DIR/apps/LockScreen"
 cp "$PRIVACY_BIN" "$STAGE_DIR/preferences/Privacy"
 chmod 0755 "$STAGE_DIR/preferences/Privacy"
 cp "$CLI_BIN" "$STAGE_DIR/bin/renku-shell"
@@ -176,6 +179,9 @@ embed_rdef "$STAGE_DIR/apps/ControlCenter" \
 embed_rdef "$STAGE_DIR/apps/NotificationCenter" \
   "$ROOT_DIR/packaging/RenkuNotificationCenter.rdef" \
   "application/x-vnd.RenkuOS-NotificationCenter"
+embed_rdef "$STAGE_DIR/apps/LockScreen" \
+  "$ROOT_DIR/packaging/RenkuLockScreen.rdef" \
+  "application/x-vnd.RenkuOS-LockScreen"
 embed_rdef "$STAGE_DIR/preferences/Privacy" \
   "$ROOT_DIR/packaging/RenkuPrivacy.rdef" \
   "application/x-vnd.RenkuOS-Privacy"
@@ -216,6 +222,7 @@ if ! "$PACKAGE_TOOL" list -i "$HPKG_PATH" | grep -Fq "post-install script: boot/
 fi
 PKG_PATHS="$("$PACKAGE_TOOL" list -p "$HPKG_PATH")"
 for required in \
+  "apps/LockScreen" \
   "preferences/Privacy" \
   "data/deskbar/menu/Preferences/Privacy" \
   "boot/post-install/renku_shell_post_install.sh" \

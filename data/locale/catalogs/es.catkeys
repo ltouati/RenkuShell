@@ -190,3 +190,16 @@ Don't Allow	Shell		No permitir
 min ago	Shell		min
 hr ago	Shell		h
 d ago	Shell		d
+Lock Screen	LockScreen		Pantalla de bloqueo
+Session locked	LockScreen		Sesión bloqueada
+Unlock	LockScreen		Desbloquear
+Press Enter to unlock	LockScreen		Pulsa Intro para desbloquear
+Caps Lock is on	LockScreen		Bloq Mayús activado
+Incorrect password. Try again in {sec}s.	LockScreen		Contraseña incorrecta. Reintenta en {sec}s.
+Please wait {sec}s before trying again.	LockScreen		Espera {sec}s antes de reintentar.
+Unable to verify password right now.	LockScreen		No se puede verificar la contraseña.
+Sleep	LockScreen		Suspender
+Restart	LockScreen		Reiniciar
+Shut Down	LockScreen		Apagar
+Confirm Restart	LockScreen		Confirmar reinicio
+Confirm Shut Down	LockScreen		Confirmar apagado

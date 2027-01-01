@@ -147,6 +147,13 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Some("--lock") => {
+            if let Err(err) = Command::new("/boot/system/apps/LockScreen").spawn() {
+                eprintln!("Failed to launch Lock Screen: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
         Some("--privacy") => {
             if let Err(err) = Command::new("/boot/system/preferences/Privacy").spawn() {
                 eprintln!("Failed to launch Privacy preferences: {err}");
@@ -357,7 +364,7 @@ fn main() -> ExitCode {
         }
         _ => {
             println!(
-                "Usage: renku-shell [--install-tray [path] | --remove-tray | --install-shortcuts | --appearance <light|dark|auto> | --control-center | --notification-center | --privacy | --privacy-list [policy] | --privacy-allow <app> [policy] | --privacy-revoke <app> [policy] | --privacy-remove <app> [policy] | --sdk-dirs | --list-plugins | --test-notification [group title body]]"
+                "Usage: renku-shell [--install-tray [path] | --remove-tray | --install-shortcuts | --lock | --appearance <light|dark|auto> | --control-center | --notification-center | --privacy | --privacy-list [policy] | --privacy-allow <app> [policy] | --privacy-revoke <app> [policy] | --privacy-remove <app> [policy] | --sdk-dirs | --list-plugins | --test-notification [group title body]]"
             );
             ExitCode::SUCCESS
         }

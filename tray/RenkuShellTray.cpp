@@ -100,6 +100,7 @@ static const uint32 kNotifSetDnd = 'nsdn';
 
 static const uint32 kMsgOpenControlCenter = 'rscc';
 static const uint32 kMsgOpenNotificationCenter = 'rsnc';
+static const uint32 kMsgOpenLockScreen = 'rslk';
 static const uint32 kMsgCustomizeControls = 'rscz';
 static const uint32 kMsgDndOneHour = 'rsd1';
 static const uint32 kMsgDndUntilEvening = 'rsde';
@@ -246,6 +247,9 @@ public:
 				break;
 			case kMsgOpenNotificationCenter:
 				_LaunchApp("NotificationCenter", NULL);
+				break;
+			case kMsgOpenLockScreen:
+				_LaunchApp("LockScreen", NULL);
 				break;
 			case kMsgCustomizeControls:
 				_LaunchApp("ControlCenter", "--pane=customize");
@@ -849,6 +853,7 @@ private:
 		menu->SetAsyncAutoDestruct(true);
 		_AddMenuItem(menu, "Control Center", kMsgOpenControlCenter);
 		_AddMenuItem(menu, "Notification Center", kMsgOpenNotificationCenter);
+		_AddMenuItem(menu, "Lock Screen", kMsgOpenLockScreen);
 		_AddMenuItem(menu, "Customize Control Center…", kMsgCustomizeControls);
 		menu->AddSeparatorItem();
 

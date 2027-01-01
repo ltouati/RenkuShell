@@ -190,3 +190,16 @@ Don't Allow	Shell		Refuser
 min ago	Shell		min
 hr ago	Shell		h
 d ago	Shell		j
+Lock Screen	LockScreen		Écran verrouillé
+Session locked	LockScreen		Session verrouillée
+Unlock	LockScreen		Déverrouiller
+Press Enter to unlock	LockScreen		Appuyez sur Entrée pour déverrouiller
+Caps Lock is on	LockScreen		Verr. maj. activé
+Incorrect password. Try again in {sec}s.	LockScreen		Mot de passe incorrect. Réessayez dans {sec}s.
+Please wait {sec}s before trying again.	LockScreen		Veuillez patienter {sec}s avant de réessayer.
+Unable to verify password right now.	LockScreen		Impossible de vérifier le mot de passe.
+Sleep	LockScreen		Mettre en veille
+Restart	LockScreen		Redémarrer
+Shut Down	LockScreen		Éteindre
+Confirm Restart	LockScreen		Confirmer le redémarrage
+Confirm Shut Down	LockScreen		Confirmer l’extinction

@@ -190,3 +190,16 @@ Don't Allow	Shell		Nicht erlauben
 min ago	Shell		Min.
 hr ago	Shell		Std.
 d ago	Shell		Tg.
+Lock Screen	LockScreen		Sperrbildschirm
+Session locked	LockScreen		Sitzung gesperrt
+Unlock	LockScreen		Entsperren
+Press Enter to unlock	LockScreen		Eingabetaste zum Entsperren drücken
+Caps Lock is on	LockScreen		Feststelltaste ist aktiv
+Incorrect password. Try again in {sec}s.	LockScreen		Falsches Passwort. In {sec}s erneut versuchen.
+Please wait {sec}s before trying again.	LockScreen		Bitte {sec}s warten.
+Unable to verify password right now.	LockScreen		Passwort kann derzeit nicht geprüft werden.
+Sleep	LockScreen		Ruhezustand
+Restart	LockScreen		Neu starten
+Shut Down	LockScreen		Herunterfahren
+Confirm Restart	LockScreen		Neustart bestätigen
+Confirm Shut Down	LockScreen		Herunterfahren bestätigen
