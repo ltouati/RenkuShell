@@ -19,6 +19,7 @@ use renku_shell::bridge;
 use renku_shell::i18n::Catalog;
 use renku_shell::icons::{ShellIcon, icon_image};
 use renku_shell::media_thumb::bgra_to_render_image;
+use renku_shell::plugins::{self, PrivacyPluginCategory};
 use renku_shell::privacy::{
     self, ActiveCaptureSession, CaptureRuntimeState, DeniedCaptureRequest, InstalledApp,
     ScreenCapturePolicy, display_name_for_path, format_relative_time, location_for_path,
@@ -44,7 +45,29 @@ pub struct PrivacyConfig {
     pub state_path: PathBuf,
     pub demo_state: bool,
     pub installed_apps_override: Option<Vec<InstalledApp>>,
+    pub plugin_dirs_override: Option<Vec<PathBuf>>,
     pub enable_live_poll: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ActivePrivacyCategory {
+    ScreenSharing,
+    Plugin(String),
+}
+
+#[derive(Debug, Clone)]
+struct DisplayAppRow {
+    path: String,
+    name: String,
+    subtitle: String,
+    allowed: bool,
+    active: bool,
+}
+
+#[derive(Debug, Clone)]
+struct DisplayDeniedRow {
+    path: String,
+    at_sec: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +81,8 @@ pub struct PrivacyView {
     pub(crate) catalog: Catalog,
     pub(crate) config: PrivacyConfig,
     pub(crate) focus_handle: FocusHandle,
+    pub(crate) active_category: ActivePrivacyCategory,
+    pub(crate) plugin_categories: Vec<PrivacyPluginCategory>,
     pub(crate) policy: ScreenCapturePolicy,
     pub(crate) runtime_state: CaptureRuntimeState,
     pub(crate) selected_path: Option<String>,
@@ -112,12 +137,18 @@ impl PrivacyView {
         let selected_path = policy.apps.first().map(|e| e.path.clone());
         let last_policy_stamp = file_stamp(&config.policy_path);
         let last_state_stamp = file_stamp(&config.state_path);
+        let plugin_categories = match &config.plugin_dirs_override {
+            Some(dirs) => plugins::load_privacy_elements_from(dirs),
+            None => plugins::load_privacy_elements(),
+        };
 
         let view = Self {
             theme,
             catalog,
             config,
             focus_handle,
+            active_category: ActivePrivacyCategory::ScreenSharing,
+            plugin_categories,
             policy,
             runtime_state,
             selected_path,
@@ -197,19 +228,112 @@ impl PrivacyView {
         changed
     }
 
+    fn active_plugin(&self) -> Option<&PrivacyPluginCategory> {
+        let ActivePrivacyCategory::Plugin(ref id) = self.active_category else {
+            return None;
+        };
+        self.plugin_categories.iter().find(|p| &p.id == id)
+    }
+
+    fn current_entry_paths(&self) -> Vec<String> {
+        match &self.active_category {
+            ActivePrivacyCategory::ScreenSharing => {
+                self.policy.apps.iter().map(|e| e.path.clone()).collect()
+            }
+            ActivePrivacyCategory::Plugin(id) => self
+                .plugin_categories
+                .iter()
+                .find(|p| &p.id == id)
+                .map(|p| p.entries.iter().map(|e| e.path.clone()).collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn is_allowed_in_active_category(&self, path: &str) -> bool {
+        match &self.active_category {
+            ActivePrivacyCategory::ScreenSharing => self.policy.is_allowed(path),
+            ActivePrivacyCategory::Plugin(id) => self
+                .plugin_categories
+                .iter()
+                .find(|p| &p.id == id)
+                .is_some_and(|p| p.is_allowed(path)),
+        }
+    }
+
+    fn active_category_allows_add(&self) -> bool {
+        match &self.active_category {
+            ActivePrivacyCategory::ScreenSharing => true,
+            ActivePrivacyCategory::Plugin(_) => {
+                self.active_plugin().is_none_or(|p| p.allow_add_app)
+            }
+        }
+    }
+
+    pub(crate) fn select_category(
+        &mut self,
+        category: ActivePrivacyCategory,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_category == category {
+            return;
+        }
+        self.active_category = category;
+        self.scrollbar = ScrollBarState::new();
+        self.feedback = None;
+        self.selected_path = self.current_entry_paths().into_iter().next();
+        cx.notify();
+    }
+
     fn sync_selection(&mut self) {
+        let paths = self.current_entry_paths();
         if let Some(ref sel) = self.selected_path {
-            if !self.policy.apps.iter().any(|e| &e.path == sel) {
-                self.selected_path = self.policy.apps.first().map(|e| e.path.clone());
+            if !paths.iter().any(|p| p == sel) {
+                self.selected_path = paths.into_iter().next();
             }
         } else {
-            self.selected_path = self.policy.apps.first().map(|e| e.path.clone());
+            self.selected_path = paths.into_iter().next();
         }
     }
 
     fn selected_index(&self) -> Option<usize> {
         let sel = self.selected_path.as_deref()?;
-        self.policy.apps.iter().position(|e| e.path == sel)
+        self.current_entry_paths().iter().position(|p| p == sel)
+    }
+
+    fn apply_plugin_action(
+        &mut self,
+        plugin_id: &str,
+        action: &str,
+        app_path: &str,
+        success_message: String,
+    ) {
+        let Some(idx) = self.plugin_categories.iter().position(|p| p.id == plugin_id) else {
+            return;
+        };
+        let plugin_path = self.plugin_categories[idx].plugin_path.clone();
+        match plugins::run_privacy_plugin_action(&plugin_path, action, app_path) {
+            Ok(updated) => {
+                self.plugin_categories[idx] = updated;
+                if action != "remove" {
+                    self.selected_path = Some(app_path.to_string());
+                } else {
+                    self.sync_selection();
+                }
+                if let Some(sel_idx) = self.selected_index() {
+                    self.scrollbar.ensure_visible(sel_idx);
+                }
+                self.feedback = Some(FeedbackBanner {
+                    text: success_message,
+                    is_error: false,
+                });
+            }
+            Err(err) => {
+                self.feedback = Some(FeedbackBanner {
+                    text: format!("{}: {err}", self.catalog.tr("Could not save settings")),
+                    is_error: true,
+                });
+            }
+        }
     }
 
     fn persist_policy(&mut self, success_message: String) -> bool {
@@ -233,6 +357,19 @@ impl PrivacyView {
     }
 
     pub(crate) fn toggle_app(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let ActivePrivacyCategory::Plugin(id) = self.active_category.clone() {
+            let next_allowed = !self.is_allowed_in_active_category(path);
+            let action = if next_allowed { "allow" } else { "revoke" };
+            let name = display_name_for_path(path);
+            let msg = if next_allowed {
+                format!("{} — {name}", self.catalog.tr("Access allowed"))
+            } else {
+                format!("{} — {name}", self.catalog.tr("Access revoked"))
+            };
+            self.apply_plugin_action(&id, action, path, msg);
+            cx.notify();
+            return;
+        }
         let prev_policy = self.policy.clone();
         let prev_selected = self.selected_path.clone();
         let next_allowed = !self.policy.is_allowed(path);
@@ -263,6 +400,13 @@ impl PrivacyView {
     }
 
     pub(crate) fn allow_denied_app(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let ActivePrivacyCategory::Plugin(id) = self.active_category.clone() {
+            let name = display_name_for_path(path);
+            let msg = format!("{} — {name}", self.catalog.tr("Access allowed"));
+            self.apply_plugin_action(&id, "allow", path, msg);
+            cx.notify();
+            return;
+        }
         let prev_policy = self.policy.clone();
         let prev_selected = self.selected_path.clone();
         let prev_denied = self.runtime_state.recent_denied.clone();
@@ -292,9 +436,19 @@ impl PrivacyView {
     }
 
     pub(crate) fn remove_selected_app(&mut self, cx: &mut Context<Self>) {
+        if !self.active_category_allows_add() {
+            return;
+        }
         let Some(path) = self.selected_path.clone() else {
             return;
         };
+        if let ActivePrivacyCategory::Plugin(id) = self.active_category.clone() {
+            let name = display_name_for_path(&path);
+            let msg = format!("{} — {name}", self.catalog.tr("Removed"));
+            self.apply_plugin_action(&id, "remove", &path, msg);
+            cx.notify();
+            return;
+        }
         let prev_policy = self.policy.clone();
         let prev_selected = self.selected_path.clone();
         let old_idx = self.selected_index().unwrap_or(0);
@@ -316,6 +470,9 @@ impl PrivacyView {
     }
 
     pub(crate) fn open_picker(&mut self, cx: &mut Context<Self>) {
+        if !self.active_category_allows_add() {
+            return;
+        }
         self.picker_apps = self
             .config
             .installed_apps_override
@@ -340,7 +497,7 @@ impl PrivacyView {
         let q = self.picker_query.text().trim().to_ascii_lowercase();
         self.picker_apps
             .iter()
-            .filter(|app| !self.policy.is_allowed(&app.path))
+            .filter(|app| !self.is_allowed_in_active_category(&app.path))
             .filter(|app| {
                 q.is_empty()
                     || app.name.to_ascii_lowercase().contains(&q)
@@ -391,14 +548,13 @@ impl PrivacyView {
     }
 
     fn move_main_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.policy.apps.is_empty() {
+        let paths = self.current_entry_paths();
+        if paths.is_empty() {
             return;
         }
         let cur = self.selected_index().unwrap_or(0);
-        let next = cur
-            .saturating_add_signed(delta)
-            .min(self.policy.apps.len() - 1);
-        self.selected_path = Some(self.policy.apps[next].path.clone());
+        let next = cur.saturating_add_signed(delta).min(paths.len() - 1);
+        self.selected_path = Some(paths[next].clone());
         self.scrollbar.ensure_visible(next);
         cx.notify();
     }
@@ -591,20 +747,90 @@ impl Render for PrivacyView {
         let warn_border = if is_dark { 0x6b5835 } else { 0xd9c28a };
         let err_fg = if is_dark { 0xff6b63 } else { 0xb52424 };
 
-        let allowed_count = self.policy.allowed_count();
         let now_sec = current_unix_secs().max(0) as u64;
+        let is_screen_sharing = self.active_category == ActivePrivacyCategory::ScreenSharing;
+        let active_plugin_clone = self.active_plugin().cloned();
+
+        let (header_title, header_desc, allow_add_app, live_badge_label, display_rows, pending_denied): (
+            String,
+            String,
+            bool,
+            String,
+            Vec<DisplayAppRow>,
+            Vec<DisplayDeniedRow>,
+        ) = if let Some(ref plug) = active_plugin_clone {
+            let rows = plug
+                .entries
+                .iter()
+                .map(|e| DisplayAppRow {
+                    path: e.path.clone(),
+                    name: e
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| display_name_for_path(&e.path)),
+                    subtitle: e
+                        .subtitle
+                        .clone()
+                        .unwrap_or_else(|| location_label(location_for_path(&e.path), &self.catalog)),
+                    allowed: e.allowed,
+                    active: e.active,
+                })
+                .collect();
+            let denied = plug
+                .pending_denied()
+                .into_iter()
+                .take(3)
+                .map(|d| DisplayDeniedRow {
+                    path: d.path.clone(),
+                    at_sec: d.at_sec,
+                })
+                .collect();
+            (
+                plug.title.clone(),
+                plug.description.clone(),
+                plug.allow_add_app,
+                self.catalog.tr("Active").to_string(),
+                rows,
+                denied,
+            )
+        } else {
+            let rows = self
+                .policy
+                .apps
+                .iter()
+                .map(|e| DisplayAppRow {
+                    path: e.path.clone(),
+                    name: display_name_for_path(&e.path),
+                    subtitle: location_label(location_for_path(&e.path), &self.catalog),
+                    allowed: e.allowed,
+                    active: self.runtime_state.is_actively_capturing(&e.path),
+                })
+                .collect();
+            let denied = self
+                .runtime_state
+                .pending_denied(&self.policy)
+                .into_iter()
+                .take(3)
+                .map(|d| DisplayDeniedRow {
+                    path: d.path.clone(),
+                    at_sec: d.at_sec,
+                })
+                .collect();
+            (
+                self.catalog.tr("Screen Sharing").to_string(),
+                self.catalog
+                    .tr("Choose which applications can capture and share your screen.")
+                    .to_string(),
+                true,
+                self.catalog.tr("Capturing now").to_string(),
+                rows,
+                denied,
+            )
+        };
 
         // Pre-fetch icons before constructing element tree so we don't borrow `&mut self` mid-render.
-        let pending_denied: Vec<DeniedCaptureRequest> = self
-            .runtime_state
-            .pending_denied(&self.policy)
-            .into_iter()
-            .take(3)
-            .cloned()
-            .collect();
-        let app_paths: Vec<String> = self.policy.apps.iter().map(|e| e.path.clone()).collect();
-        for p in &app_paths {
-            let _ = self.icon_for_app(p, icon_dim);
+        for r in &display_rows {
+            let _ = self.icon_for_app(&r.path, icon_dim);
         }
         for d in &pending_denied {
             let _ = self.icon_for_app(&d.path, icon_dim);
@@ -612,56 +838,81 @@ impl Render for PrivacyView {
 
         // --- Left category sidebar ---
         let sidebar_icon_sz = (15.0 * font_scale).round() as u32;
-        let sidebar_row = div()
-            .w_full()
-            .px(px((10.0 * font_scale).round()))
-            .py(px((8.0 * font_scale).round()))
-            .rounded(px(3.0))
-            .bg(rgb(sel_bg))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(gap_sm))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(gap_sm))
-                    .min_w_0()
-                    .child(
-                        img(icon_image(
-                            ShellIcon::ScreenMirroring,
-                            sidebar_icon_sz,
-                            sel_text,
-                            sel_bg,
-                        ))
-                        .w(px(sidebar_icon_sz as f32))
-                        .h(px(sidebar_icon_sz as f32))
-                        .flex_shrink_0(),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(m.plain_font))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(sel_text))
-                            .truncate()
-                            .child(SharedString::from(
-                                self.catalog.tr("Screen Sharing").to_string(),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .px(px((6.0 * font_scale).round()))
-                    .py(px((1.0 * font_scale).round()))
-                    .rounded(px(8.0))
-                    .bg(rgb(blend_rgb(sel_text, sel_bg, 0.80)))
-                    .text_size(px(m.sub_font))
-                    .text_color(rgb(sel_text))
-                    .child(SharedString::from(allowed_count.to_string())),
-            );
+        let sidebar_hover = if is_dark { 0x3b3b3b } else { 0xe5e5e5 };
+        let screen_allowed_count = self.policy.allowed_count();
+        let make_sidebar_row = |id_key: String,
+                                title: String,
+                                icon: ShellIcon,
+                                count: usize,
+                                selected: bool,
+                                target: ActivePrivacyCategory| {
+            let row_bg = if selected { sel_bg } else { panel_bg };
+            let fg = if selected { sel_text } else { panel_text };
+            let pill_bg = if selected {
+                blend_rgb(sel_text, sel_bg, 0.80)
+            } else if is_dark {
+                0x444444
+            } else {
+                0xd4d4d4
+            };
+            let ent = cx.entity().downgrade();
+            let row = div()
+                .id(SharedString::from(format!("sidebar-{id_key}")))
+                .w_full()
+                .px(px((10.0 * font_scale).round()))
+                .py(px((8.0 * font_scale).round()))
+                .rounded(px(3.0))
+                .bg(rgb(row_bg))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(gap_sm))
+                .cursor_pointer()
+                .when(!selected, |el| el.hover(move |s| s.bg(rgb(sidebar_hover))))
+                .on_mouse_down(MouseButton::Left, move |_, _win, app| {
+                    let _ = ent.update(app, |this, cx| {
+                        this.select_category(target.clone(), cx);
+                    });
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(gap_sm))
+                        .min_w_0()
+                        .child(
+                            img(icon_image(icon, sidebar_icon_sz, fg, row_bg))
+                                .w(px(sidebar_icon_sz as f32))
+                                .h(px(sidebar_icon_sz as f32))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(m.plain_font))
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(rgb(fg))
+                                .truncate()
+                                .child(SharedString::from(title)),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px((6.0 * font_scale).round()))
+                        .py(px((1.0 * font_scale).round()))
+                        .rounded(px(8.0))
+                        .bg(rgb(pill_bg))
+                        .text_size(px(m.sub_font))
+                        .text_color(rgb(fg))
+                        .child(SharedString::from(count.to_string())),
+                );
+            self.track_rect(format!("sidebar-cat:{id_key}"), div().child(row))
+        };
 
-        let sidebar = div()
+        let mut sidebar = div()
             .w(px(sidebar_w))
             .h_full()
             .flex_shrink_0()
@@ -669,10 +920,11 @@ impl Render for PrivacyView {
             .p(px((10.0 * font_scale).round()))
             .flex()
             .flex_col()
-            .gap(px(gap_sm))
+            .gap(px((4.0 * font_scale).round()))
             .child(
                 div()
                     .px(px((6.0 * font_scale).round()))
+                    .pb(px((4.0 * font_scale).round()))
                     .text_size(px(m.sub_font))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(muted_panel))
@@ -680,7 +932,26 @@ impl Render for PrivacyView {
                         self.catalog.tr("Privacy").to_uppercase(),
                     )),
             )
-            .child(sidebar_row);
+            .child(make_sidebar_row(
+                "screen-sharing".to_string(),
+                self.catalog.tr("Screen Sharing").to_string(),
+                ShellIcon::ScreenMirroring,
+                screen_allowed_count,
+                is_screen_sharing,
+                ActivePrivacyCategory::ScreenSharing,
+            ));
+
+        for plug in &self.plugin_categories {
+            let selected = self.active_category == ActivePrivacyCategory::Plugin(plug.id.clone());
+            sidebar = sidebar.child(make_sidebar_row(
+                plug.id.clone(),
+                plug.title.clone(),
+                plug.icon,
+                plug.allowed_count(),
+                selected,
+                ActivePrivacyCategory::Plugin(plug.id.clone()),
+            ));
+        }
 
         // --- Right pane header ---
         let header = div()
@@ -692,19 +963,13 @@ impl Render for PrivacyView {
                     .text_size(px(m.plain_font + 3.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(panel_text))
-                    .child(SharedString::from(
-                        self.catalog.tr("Screen Sharing").to_string(),
-                    )),
+                    .child(SharedString::from(header_title)),
             )
             .child(
                 div()
                     .text_size(px(m.sub_font))
                     .text_color(rgb(muted_panel))
-                    .child(SharedString::from(
-                        self.catalog
-                            .tr("Choose which applications can capture and share your screen.")
-                            .to_string(),
-                    )),
+                    .child(SharedString::from(header_desc)),
             );
 
         // --- Optional progressive-disclosure "Recently blocked" banner ---
@@ -809,27 +1074,13 @@ impl Render for PrivacyView {
         };
         let list_h = (win_h - (160.0 * font_scale) - denied_est_h).max(140.0);
         let visible_rows = ((list_h / row_h).floor() as usize).max(2);
-        let total_apps = self.policy.apps.len();
+        let total_apps = display_rows.len();
         self.scrollbar.update_bounds(total_apps, visible_rows);
         let start = self.scrollbar.offset.min(total_apps);
         let end = (start + visible_rows).min(total_apps);
 
         let list_body = if total_apps == 0 {
-            let add_ent = cx.entity().downgrade();
-            let empty_add_btn = self.track_rect(
-                "empty-add-app",
-                renku_button(
-                    &self.theme,
-                    self.catalog.tr("Add Application…"),
-                    ButtonStyle::Primary,
-                    move |_: &MouseDownEvent, _win, app| {
-                        let _ = add_ent.update(app, |this, cx| {
-                            this.open_picker(cx);
-                        });
-                    },
-                ),
-            );
-            div()
+            let mut empty_col = div()
                 .flex_1()
                 .h_full()
                 .bg(rgb(doc_bg))
@@ -847,27 +1098,34 @@ impl Render for PrivacyView {
                         .child(SharedString::from(
                             self.catalog.tr("No applications allowed").to_string(),
                         )),
-                )
-                .child(
-                    div()
-                        .text_size(px(m.sub_font))
-                        .text_color(rgb(muted_doc))
-                        .child(SharedString::from(
-                            self.catalog
-                                .tr("Add an application to let it capture or share your screen.")
-                                .to_string(),
-                        )),
-                )
-                .child(empty_add_btn)
+                );
+            if allow_add_app {
+                let add_ent = cx.entity().downgrade();
+                let empty_add_btn = self.track_rect(
+                    "empty-add-app",
+                    renku_button(
+                        &self.theme,
+                        self.catalog.tr("Add Application…"),
+                        ButtonStyle::Primary,
+                        move |_: &MouseDownEvent, _win, app| {
+                            let _ = add_ent.update(app, |this, cx| {
+                                this.open_picker(cx);
+                            });
+                        },
+                    ),
+                );
+                empty_col = empty_col.child(empty_add_btn);
+            }
+            empty_col
         } else {
             let mut rows_col = div().flex_1().h_full().bg(rgb(doc_bg)).flex().flex_col();
-            for (rel_idx, entry) in self.policy.apps[start..end].iter().enumerate() {
+            for (rel_idx, entry) in display_rows[start..end].iter().enumerate() {
                 let path = entry.path.clone();
                 let allowed = entry.allowed;
                 let selected = self.selected_path.as_deref() == Some(path.as_str());
-                let capturing = self.runtime_state.is_actively_capturing(&path);
-                let name = display_name_for_path(&path);
-                let loc = location_label(location_for_path(&path), &self.catalog);
+                let capturing = entry.active;
+                let name = entry.name.clone();
+                let loc = entry.subtitle.clone();
                 let cached_icon = self.icon_cache.get(&path).cloned().flatten();
 
                 let row_bg = if selected { sel_bg } else { doc_bg };
@@ -969,9 +1227,7 @@ impl Render for PrivacyView {
                                     .text_size(px(m.sub_font))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(pill_fg))
-                                    .child(SharedString::from(
-                                        self.catalog.tr("Capturing now").to_string(),
-                                    )),
+                                    .child(SharedString::from(live_badge_label.clone())),
                             ),
                     );
                 }
@@ -1040,13 +1296,19 @@ impl Render for PrivacyView {
         let list_frame = renku_group_frame(&self.theme, list_inner).flex_1().min_h(px(120.0));
 
         // --- Bottom Action Bar ---
+        let add_state = if allow_add_app {
+            ControlState::NORMAL
+        } else {
+            ControlState::DISABLED
+        };
         let add_ent = cx.entity().downgrade();
         let add_btn = self.track_rect(
             "btn-add-app",
-            renku_button(
+            renku_button_with_state(
                 &self.theme,
                 self.catalog.tr("Add Application…"),
                 ButtonStyle::Standard,
+                add_state,
                 move |_: &MouseDownEvent, _win, app| {
                     let _ = add_ent.update(app, |this, cx| {
                         this.open_picker(cx);
@@ -1055,7 +1317,7 @@ impl Render for PrivacyView {
             ),
         );
 
-        let remove_enabled = self.selected_path.is_some();
+        let remove_enabled = allow_add_app && self.selected_path.is_some();
         let rem_ent = cx.entity().downgrade();
         let remove_state = if remove_enabled {
             ControlState::NORMAL

@@ -35,6 +35,7 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| PathBuf::from(privacy::DEFAULT_POLICY_PATH));
     let state_path = parse_arg_value(&args, "--state")
         .unwrap_or_else(|| PathBuf::from(privacy::DEFAULT_STATE_PATH));
+    let plugin_dirs_override = parse_arg_value(&args, "--privacy-plugins-dir").map(|d| vec![d]);
     let demo_state = args.iter().any(|a| a == "--demo-state");
 
     let scale_factor = std::env::var("RENKU_SCALE_FACTOR")
@@ -91,6 +92,7 @@ fn main() -> ExitCode {
                         state_path,
                         demo_state,
                         installed_apps_override: None,
+                        plugin_dirs_override,
                         enable_live_poll: true,
                     },
                     window,

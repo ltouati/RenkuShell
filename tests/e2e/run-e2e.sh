@@ -274,6 +274,17 @@ case_privacy_preferences_and_policy_cli() {
   /boot/system/bin/renku-shell --privacy-remove /boot/system/non-packaged/apps/TestRecorder "$TMP_POL"
   ! /boot/system/bin/renku-shell --privacy-list "$TMP_POL" | grep -q "TestRecorder"
 
+  # Verify Privacy SDK plugin discovery & live sidebar rendering
+  PRIV_PLUG_DIR="/boot/home/config/non-packaged/add-ons/RenkuShell/Privacy"
+  mkdir -p "$PRIV_PLUG_DIR"
+  cat > "$PRIV_PLUG_DIR/e2e_mic" <<'EOF'
+#!/bin/sh
+printf '{"id":"e2e-mic","title":"Microphone","description":"Choose which apps can record audio.","icon":"speaker","order":20,"entries":[{"path":"/boot/system/apps/SoundRecorder","allowed":true}],"recent_denied":[]}\n'
+EOF
+  chmod 0755 "$PRIV_PLUG_DIR/e2e_mic"
+  /boot/system/bin/renku-shell --sdk-dirs | grep -q "Privacy"
+  /boot/system/bin/renku-shell --list-plugins | grep -q "e2e-mic"
+
   # Launch Privacy preference pane in Light, Dark, and French locales with demo live state
   rm -f "$TMP_POL"
   /boot/system/preferences/Privacy --demo-state --policy "$TMP_POL" < /dev/null > /tmp/privacy_light.log 2>&1 &
@@ -305,7 +316,7 @@ case_privacy_preferences_and_policy_cli() {
   e2e_kill_app "preferences/Privacy"
   wait "$PID" 2>/dev/null || true
 
-  rm -rf "$TMP_POL_DIR"
+  rm -rf "$TMP_POL_DIR" "$PRIV_PLUG_DIR/e2e_mic"
 }
 
 e2e_run "Binaries, SDK dirs, global shortcuts & untrusted tray rejection" case_binaries_sdk_and_shortcuts

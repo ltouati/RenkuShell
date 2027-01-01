@@ -165,6 +165,7 @@ fn toggle_checkbox_and_keyboard_space_persist_policy_changes() {
                             state_path,
                             demo_state: false,
                             installed_apps_override: Some(sample_installed_apps()),
+                            plugin_dirs_override: Some(Vec::new()),
                             enable_live_poll: false,
                         },
                         window,
@@ -246,6 +247,7 @@ fn recent_request_one_click_allow_and_picker_modal_search_add_remove_flow() {
                             state_path,
                             demo_state: false,
                             installed_apps_override: Some(sample_installed_apps()),
+                            plugin_dirs_override: Some(Vec::new()),
                             enable_live_poll: false,
                         },
                         window,
@@ -404,6 +406,7 @@ fn removing_all_apps_shows_empty_state_with_recovery_button() {
                             state_path,
                             demo_state: false,
                             installed_apps_override: Some(sample_installed_apps()),
+                            plugin_dirs_override: Some(Vec::new()),
                             enable_live_poll: false,
                         },
                         window,
@@ -440,5 +443,125 @@ fn removing_all_apps_shows_empty_state_with_recovery_button() {
     });
 
     assert!(passed.get(), "empty state E2E did not finish");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sdk_privacy_plugin_category_switch_allow_revoke_and_remove() {
+    let dir = temp_dir("sdk_plugin");
+    let policy_path = dir.join("screen_capture_policy.json");
+    let state_path = dir.join("capture_state.json");
+    let plugin_dir = dir.join("plugins");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::set_permissions(&plugin_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let plugin_state = dir.join("mic_state.tsv");
+    let plugin_script = plugin_dir.join("microphone");
+    let script_body = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         ST=\"{}\"\n\
+         if [ ! -f \"$ST\" ]; then printf '/boot/system/apps/SoundRecorder\\t1\\n' > \"$ST\"; fi\n\
+         if [ \"${{1:-}}\" = \"--action\" ]; then\n\
+           ACT=\"$2\"; APP=\"$4\"; TMP=\"$ST.tmp\"\n\
+           awk -F '\\t' -v a=\"$APP\" '$1 != a {{ print $0 }}' \"$ST\" > \"$TMP\"\n\
+           if [ \"$ACT\" = \"allow\" ]; then printf '%s\\t1\\n' \"$APP\" >> \"$TMP\"; fi\n\
+           if [ \"$ACT\" = \"revoke\" ]; then printf '%s\\t0\\n' \"$APP\" >> \"$TMP\"; fi\n\
+           mv \"$TMP\" \"$ST\"\n\
+         fi\n\
+         ENT=\"$(awk -F '\\t' 'BEGIN{{f=1}} NF>=2{{if(!f)printf \",\"; f=0; printf \"{{\\\"path\\\":\\\"%s\\\",\\\"allowed\\\":%s}}\", $1, ($2==\"1\"?\"true\":\"false\")}}' \"$ST\")\"\n\
+         printf '{{\"id\":\"microphone\",\"title\":\"Microphone\",\"description\":\"Manage mic access.\",\"icon\":\"speaker\",\"order\":20,\"allow_add_app\":true,\"entries\":[%s],\"recent_denied\":[{{\"path\":\"/boot/system/apps/WebPositive\",\"at\":100}}]}}\\n' \"$ENT\"\n",
+        plugin_state.display()
+    );
+    fs::write(&plugin_script, script_body).unwrap();
+    fs::set_permissions(&plugin_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let platform = RenkuPlatform::new_headless_software(10_000);
+    let passed = Rc::new(Cell::new(false));
+    let passed_app = passed.clone();
+
+    Application::with_platform(platform).run(move |cx| {
+        let bounds = Bounds::centered(
+            None,
+            size(px(BASE_WINDOW_WIDTH), px(BASE_WINDOW_HEIGHT)),
+            cx,
+        );
+        let passed_win = passed_app.clone();
+        let open = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    PrivacyView::new(
+                        HaikuTheme::light(),
+                        Catalog::for_locale("en_US.UTF-8"),
+                        PrivacyConfig {
+                            policy_path,
+                            state_path,
+                            demo_state: false,
+                            installed_apps_override: Some(sample_installed_apps()),
+                            plugin_dirs_override: Some(vec![plugin_dir]),
+                            enable_live_poll: false,
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            },
+        );
+        cx.spawn(async move |cx| {
+            let win = open.await.unwrap();
+            let handle: gpui::AnyWindowHandle = win.into();
+            settle_draw(cx, handle).await;
+
+            // 1. Click "Microphone" SDK category in sidebar
+            let mic_cat_rect = win
+                .read_with(cx, |v, _| v.rect_of("sidebar-cat:microphone"))
+                .unwrap()
+                .expect("Microphone SDK category must appear in sidebar");
+            click_rect(cx, handle, mic_cat_rect);
+            settle_draw(cx, handle).await;
+
+            // 2. One-click Allow WebPositive from plugin's Recent Requests
+            let allow_rect = win
+                .read_with(cx, |v, _| {
+                    v.rect_of("allow-denied:/boot/system/apps/WebPositive")
+                })
+                .unwrap()
+                .expect("Plugin Recent Requests Allow button must exist");
+            click_rect(cx, handle, allow_rect);
+            settle_draw(cx, handle).await;
+            let state_text = fs::read_to_string(&plugin_state).unwrap();
+            assert!(state_text.contains("/boot/system/apps/WebPositive\t1"));
+
+            // 3. Toggle SoundRecorder off via checkbox -> invokes --action revoke
+            let toggle_rect = win
+                .read_with(cx, |v, _| v.rect_of("toggle:/boot/system/apps/SoundRecorder"))
+                .unwrap()
+                .expect("SoundRecorder toggle must exist");
+            click_rect(cx, handle, toggle_rect);
+            settle_draw(cx, handle).await;
+            let state_text2 = fs::read_to_string(&plugin_state).unwrap();
+            assert!(state_text2.contains("/boot/system/apps/SoundRecorder\t0"));
+
+            // 4. Remove selected app (SoundRecorder) -> invokes --action remove
+            let rem_rect = win
+                .read_with(cx, |v, _| v.rect_of("btn-remove-app"))
+                .unwrap()
+                .expect("Remove button must exist");
+            click_rect(cx, handle, rem_rect);
+            settle_draw(cx, handle).await;
+            let state_text3 = fs::read_to_string(&plugin_state).unwrap();
+            assert!(!state_text3.contains("SoundRecorder"));
+
+            passed_win.set(true);
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+
+    assert!(passed.get(), "SDK privacy plugin E2E did not finish");
     let _ = fs::remove_dir_all(&dir);
 }

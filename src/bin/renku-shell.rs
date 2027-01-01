@@ -265,6 +265,10 @@ fn main() -> ExitCode {
             for d in plugins::resolved_notif_rule_dirs() {
                 println!("  {}", d.display());
             }
+            println!("Privacy preference elements:");
+            for d in plugins::resolved_privacy_plugin_dirs() {
+                println!("  {}", d.display());
+            }
             ExitCode::SUCCESS
         }
         Some("--list-plugins") => {
@@ -301,6 +305,17 @@ fn main() -> ExitCode {
             println!("Notification rule files ({}):", rules.len());
             for r in &rules {
                 println!("  - {}", r.display());
+            }
+            let privacy_plugins = plugins::load_privacy_elements();
+            println!("Privacy preference elements ({}):", privacy_plugins.len());
+            for p in &privacy_plugins {
+                println!(
+                    "  - [{}] {} ({} allowed) — {}",
+                    p.id,
+                    p.title,
+                    p.allowed_count(),
+                    p.plugin_path.display()
+                );
             }
             ExitCode::SUCCESS
         }

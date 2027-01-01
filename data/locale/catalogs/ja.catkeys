@@ -176,6 +176,8 @@ Select an installed application to allow screen sharing.	Shell		画面共有を�
 Search applications…	Shell		アプリケーションを検索…
 No matching applications found	Shell		一致するアプリケーションが見つかりません
 Screen sharing allowed	Shell		画面共有を許可しました
+Access allowed	Shell		アクセスを許可しました
+Active	Shell		アクティブ
 Access revoked	Shell		アクセスを取り消しました
 Removed	Shell		削除しました
 Could not read settings	Shell		設定を読み込めませんでした

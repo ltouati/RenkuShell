@@ -19,6 +19,7 @@ renku-shell --list-plugins
 | **Today widgets** (Notification Center) | `/boot/home/config/non-packaged/add-ons/RenkuShell/Today/` | `/boot/system/add-ons/RenkuShell/Today/` |
 | **Notification customizers** (executables) | `/boot/home/config/non-packaged/add-ons/RenkuShell/Notifications/` | `/boot/system/add-ons/RenkuShell/Notifications/` |
 | **Notification JSON rules** (`*.json`) | `/boot/home/config/settings/RenkuShell/notifications.d/` | `/boot/system/settings/RenkuShell/notifications.d/` |
+| **Privacy elements** (executables) | `/boot/home/config/non-packaged/add-ons/RenkuShell/Privacy/` | `/boot/system/add-ons/RenkuShell/Privacy/` |
 
 > **Security guardrails:** Plugins must be regular files (no symlinks), non-world-writable (`chmod 0755` / `0644`), are bounded to `64 KiB` output, and enforce hard timeouts (`500 ms` render/customize, `3 s` action).
 
@@ -119,4 +120,39 @@ Run Notification Center with `--preview-sample` to immediately preview your cust
 
 ```bash
 /boot/system/apps/RenkuNotificationCenter --preview-sample --keep-open
+```
+
+---
+
+## 4. Privacy Preference Pane Elements
+
+Add new permission categories (such as **Microphone**, **Camera**, **Clipboard**, or **Network**) to `/boot/system/preferences/Privacy` without modifying `RenkuShell`.
+
+Any executable placed in `/boot/home/config/non-packaged/add-ons/RenkuShell/Privacy/` (or `/boot/system/add-ons/RenkuShell/Privacy/`) is invoked with:
+
+1. `--render` — prints a single JSON category object on stdout:
+   ```json
+   {
+     "id": "microphone",
+     "title": "Microphone",
+     "description": "Choose which applications can record audio from your microphone.",
+     "icon": "speaker",
+     "order": 20,
+     "allow_add_app": true,
+     "entries": [
+       { "path": "/boot/system/apps/SoundRecorder", "allowed": true, "active": false }
+     ],
+     "recent_denied": [
+       { "path": "/boot/system/apps/WebPositive", "at": 1798798000 }
+     ]
+   }
+   ```
+2. `--action <allow|revoke|remove> --app <app_path>` — applies the permission change and prints the updated JSON category object on stdout (or exits `0` with empty stdout to trigger a `--render` refresh).
+
+In Rust, implement `PrivacyElement` with `PrivacyCategorySpec` and call `run_privacy_element(...)` from `renku-shell-sdk` — see [rust_privacy_demo.rs](examples/rust_privacy_demo.rs) and the POSIX shell example [microphone_privacy_plugin.sh](examples/microphone_privacy_plugin.sh).
+
+Preview a directory of plugins during development with:
+
+```bash
+/boot/system/preferences/Privacy --privacy-plugins-dir /path/to/plugins
 ```

@@ -54,6 +54,12 @@ pub const NOTIFICATION_RULES_DIRS: &[&str] = &[
     "/boot/system/settings/RenkuShell/notifications.d",
 ];
 
+pub const PRIVACY_PLUGIN_DIRS: &[&str] = &[
+    "/boot/home/config/non-packaged/add-ons/RenkuShell/Privacy",
+    "/boot/home/config/add-ons/RenkuShell/Privacy",
+    "/boot/system/add-ons/RenkuShell/Privacy",
+];
+
 pub const PLUGIN_RENDER_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const PLUGIN_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PLUGINS_PER_SURFACE: usize = 16;
@@ -529,6 +535,15 @@ pub fn resolved_notif_rule_dirs() -> Vec<PathBuf> {
     ]
 }
 
+pub fn resolved_privacy_plugin_dirs() -> Vec<PathBuf> {
+    let home = renku_kit::user_home_dir("/boot/home");
+    vec![
+        home.join("config/non-packaged/add-ons/RenkuShell/Privacy"),
+        home.join("config/add-ons/RenkuShell/Privacy"),
+        PathBuf::from("/boot/system/add-ons/RenkuShell/Privacy"),
+    ]
+}
+
 /// Loads all Control Center widgets from the standard RenkuOS add-on folders.
 pub fn load_control_center_widgets() -> Vec<ControlWidget> {
     load_control_center_widgets_from(&resolved_cc_widget_dirs())
@@ -628,6 +643,260 @@ pub fn invoke_widget_action_with_surface(
     }
     let rendered = run_plugin_bounded(plugin_path, &["--render"], None, PLUGIN_RENDER_TIMEOUT)?;
     parse_widget_json_with_surface(&rendered, plugin_path, default_surface)
+}
+
+// ---------------------------------------------------------------------------
+// Privacy Preference Pane Elements (SDK Plugins)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyPluginEntry {
+    pub path: String,
+    pub allowed: bool,
+    pub active: bool,
+    pub name: Option<String>,
+    pub subtitle: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyPluginDenied {
+    pub path: String,
+    pub at_sec: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyPluginCategory {
+    pub id: String,
+    pub plugin_path: PathBuf,
+    pub title: String,
+    pub description: String,
+    pub icon: ShellIcon,
+    pub order: i32,
+    pub allow_add_app: bool,
+    pub entries: Vec<PrivacyPluginEntry>,
+    pub recent_denied: Vec<PrivacyPluginDenied>,
+}
+
+impl PrivacyPluginCategory {
+    pub fn allowed_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.allowed).count()
+    }
+
+    pub fn is_allowed(&self, path: &str) -> bool {
+        let mut saw_allow = false;
+        for entry in &self.entries {
+            if entry.path == path {
+                if !entry.allowed {
+                    return false;
+                }
+                saw_allow = true;
+            }
+        }
+        saw_allow
+    }
+
+    pub fn pending_denied(&self) -> Vec<&PrivacyPluginDenied> {
+        self.recent_denied
+            .iter()
+            .filter(|req| !self.is_allowed(&req.path))
+            .collect()
+    }
+}
+
+/// Parses a Privacy element JSON payload returned by `--render` or `--action`.
+pub fn parse_privacy_category_json(
+    raw: &str,
+    plugin_path: &Path,
+) -> Option<PrivacyPluginCategory> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let obj = val.as_object()?;
+    let title = sanitize_text(obj.get("title")?.as_str()?, 48);
+    if title.is_empty() {
+        return None;
+    }
+    let id = obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(|s| sanitize_text(s, 48))
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("screen-sharing"))
+        .unwrap_or_else(|| {
+            plugin_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| sanitize_text(s, 48))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "privacy-plugin".to_string())
+        });
+    let description = obj
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(|s| sanitize_text(s, 140))
+        .unwrap_or_default();
+    let icon = obj
+        .get("icon")
+        .and_then(|v| v.as_str())
+        .map(ShellIcon::from_sdk_name)
+        .unwrap_or(ShellIcon::Lock);
+    let order = obj
+        .get("order")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(100)
+        .clamp(-10_000, 10_000) as i32;
+    let allow_add_app = obj
+        .get("allow_add_app")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    // Deduplicate entries using deny-wins semantics, rejecting invalid paths.
+    let mut entry_map: std::collections::BTreeMap<String, PrivacyPluginEntry> =
+        std::collections::BTreeMap::new();
+    if let Some(arr) = obj.get("entries").and_then(|v| v.as_array()) {
+        for item in arr.iter().take(crate::privacy::MAX_POLICY_ENTRIES) {
+            let Some(m) = item.as_object() else { continue };
+            let Some(path) = m.get("path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(allowed) = m.get("allowed").and_then(|v| v.as_bool()) else {
+                continue;
+            };
+            if !crate::privacy::is_valid_app_path(path) {
+                continue;
+            }
+            let active = m.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+            let name = m
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| sanitize_text(s, 48))
+                .filter(|s| !s.is_empty());
+            let subtitle = m
+                .get("subtitle")
+                .and_then(|v| v.as_str())
+                .map(|s| sanitize_text(s, 64))
+                .filter(|s| !s.is_empty());
+            entry_map
+                .entry(path.to_string())
+                .and_modify(|cur| {
+                    cur.allowed = cur.allowed && allowed;
+                    cur.active = cur.active && cur.allowed;
+                })
+                .or_insert(PrivacyPluginEntry {
+                    path: path.to_string(),
+                    allowed,
+                    active: active && allowed,
+                    name,
+                    subtitle,
+                });
+        }
+    }
+    let mut entries: Vec<PrivacyPluginEntry> = entry_map.into_values().collect();
+    entries.sort_by(|a, b| {
+        let na = a
+            .name
+            .as_deref()
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| crate::privacy::display_name_for_path(&a.path).to_ascii_lowercase());
+        let nb = b
+            .name
+            .as_deref()
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| crate::privacy::display_name_for_path(&b.path).to_ascii_lowercase());
+        na.cmp(&nb).then_with(|| a.path.cmp(&b.path))
+    });
+
+    let mut recent_denied = Vec::new();
+    let mut seen_denied = std::collections::HashSet::new();
+    if let Some(arr) = obj.get("recent_denied").and_then(|v| v.as_array()) {
+        for item in arr.iter().take(16) {
+            let Some(m) = item.as_object() else { continue };
+            let Some(path) = m.get("path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !crate::privacy::is_valid_app_path(path) || !seen_denied.insert(path.to_string()) {
+                continue;
+            }
+            let at_sec = m.get("at").and_then(|v| v.as_u64()).unwrap_or(0);
+            recent_denied.push(PrivacyPluginDenied {
+                path: path.to_string(),
+                at_sec,
+            });
+        }
+    }
+    recent_denied.sort_by(|a, b| b.at_sec.cmp(&a.at_sec).then_with(|| a.path.cmp(&b.path)));
+
+    Some(PrivacyPluginCategory {
+        id,
+        plugin_path: plugin_path.to_path_buf(),
+        title,
+        description,
+        icon,
+        order,
+        allow_add_app,
+        entries,
+        recent_denied,
+    })
+}
+
+/// Loads all custom Privacy preference pane categories from the standard
+/// RenkuOS add-on directories.
+pub fn load_privacy_elements() -> Vec<PrivacyPluginCategory> {
+    load_privacy_elements_from(&resolved_privacy_plugin_dirs())
+}
+
+/// Loads custom Privacy categories from `dirs` (for deterministic testing).
+pub fn load_privacy_elements_from(dirs: &[PathBuf]) -> Vec<PrivacyPluginCategory> {
+    let mut categories = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for path in discover_executables(dirs) {
+        let Some(stdout) = run_plugin_bounded(&path, &["--render"], None, PLUGIN_RENDER_TIMEOUT)
+        else {
+            continue;
+        };
+        if let Some(cat) = parse_privacy_category_json(&stdout, &path)
+            && seen_ids.insert(cat.id.clone())
+        {
+            categories.push(cat);
+        }
+    }
+    categories.sort_by(|a, b| {
+        a.order
+            .cmp(&b.order)
+            .then_with(|| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    categories
+}
+
+/// Invokes `--action <allow|revoke|remove> --app <app_path>` on a Privacy plugin
+/// and returns its refreshed category state.
+pub fn run_privacy_plugin_action(
+    plugin_path: &Path,
+    action: &str,
+    app_path: &str,
+) -> Result<PrivacyPluginCategory, String> {
+    if !is_safe_executable(plugin_path) {
+        return Err("privacy plugin is not a safe executable".to_string());
+    }
+    if !matches!(action, "allow" | "revoke" | "remove") {
+        return Err(format!("unsupported privacy action: {action}"));
+    }
+    if !crate::privacy::is_valid_app_path(app_path) {
+        return Err(format!("invalid application path: {app_path}"));
+    }
+    let args = ["--action", action, "--app", app_path];
+    if let Some(stdout) = run_plugin_bounded(plugin_path, &args, None, PLUGIN_ACTION_TIMEOUT) {
+        if let Some(updated) = parse_privacy_category_json(&stdout, plugin_path) {
+            return Ok(updated);
+        }
+        if !stdout.trim().is_empty() {
+            return Err("privacy plugin returned invalid JSON".to_string());
+        }
+    } else {
+        return Err("privacy plugin action failed or timed out".to_string());
+    }
+    let rendered = run_plugin_bounded(plugin_path, &["--render"], None, PLUGIN_RENDER_TIMEOUT)
+        .ok_or_else(|| "privacy plugin failed to re-render".to_string())?;
+    parse_privacy_category_json(&rendered, plugin_path)
+        .ok_or_else(|| "privacy plugin returned invalid JSON on render".to_string())
 }
 
 // ---------------------------------------------------------------------------

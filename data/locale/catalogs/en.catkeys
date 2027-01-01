@@ -176,6 +176,8 @@ Select an installed application to allow screen sharing.	Shell		Select an instal
 Search applications…	Shell		Search applications…
 No matching applications found	Shell		No matching applications found
 Screen sharing allowed	Shell		Screen sharing allowed
+Access allowed	Shell		Access allowed
+Active	Shell		Active
 Access revoked	Shell		Access revoked
 Removed	Shell		Removed
 Could not read settings	Shell		Could not read settings

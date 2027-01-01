@@ -54,6 +54,8 @@ pub const NOTIFICATION_PLUGIN_DIR: &str =
     "/boot/home/config/non-packaged/add-ons/RenkuShell/Notifications";
 pub const NOTIFICATION_RULES_DIR: &str =
     "/boot/home/config/settings/RenkuShell/notifications.d";
+pub const PRIVACY_PLUGIN_DIR: &str =
+    "/boot/home/config/non-packaged/add-ons/RenkuShell/Privacy";
 
 /// Layout / interaction kind for a Control Center widget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,6 +342,266 @@ pub fn dispatch_widget<W: ControlCenterWidget>(
 pub fn run_widget<W: ControlCenterWidget>(widget: W) {
     let args: Vec<String> = std::env::args().collect();
     match dispatch_widget(&widget, &args) {
+        Ok(out) => {
+            if !out.is_empty() {
+                println!("{out}");
+            }
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Privacy Preference Pane Elements SDK
+// ---------------------------------------------------------------------------
+
+/// Single application permission row inside a custom Privacy category.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyAppEntry {
+    pub path: String,
+    pub allowed: bool,
+    pub active: bool,
+    pub name: Option<String>,
+    pub subtitle: Option<String>,
+}
+
+impl PrivacyAppEntry {
+    pub fn new(path: impl Into<String>, allowed: bool) -> Self {
+        Self {
+            path: path.into(),
+            allowed,
+            active: false,
+            name: None,
+            subtitle: None,
+        }
+    }
+
+    /// Marks the application as actively using this capability right now
+    /// (renders the live green active pill).
+    pub fn active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+
+    /// Optional custom display name (defaults to the executable basename).
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Optional secondary subtitle (defaults to localized System/Home Applications).
+    pub fn subtitle(mut self, subtitle: impl Into<String>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        out.push_str(&format!("\"path\":{},", json_str(&self.path)));
+        out.push_str(&format!("\"allowed\":{}", self.allowed));
+        if self.active {
+            out.push_str(",\"active\":true");
+        }
+        if let Some(ref name) = self.name {
+            out.push_str(&format!(",\"name\":{}", json_str(name)));
+        }
+        if let Some(ref sub) = self.subtitle {
+            out.push_str(&format!(",\"subtitle\":{}", json_str(sub)));
+        }
+        out.push('}');
+        out
+    }
+}
+
+/// Recently blocked application request displayed in the "Recent Requests"
+/// banner with a one-click Allow button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyDeniedRequest {
+    pub path: String,
+    pub at_sec: u64,
+}
+
+impl PrivacyDeniedRequest {
+    pub fn new(path: impl Into<String>, at_sec: u64) -> Self {
+        Self {
+            path: path.into(),
+            at_sec,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"path\":{},\"at\":{}}}",
+            json_str(&self.path),
+            self.at_sec
+        )
+    }
+}
+
+/// Declarative category model returned by a Privacy preference pane plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyCategorySpec {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub icon: String,
+    pub order: i32,
+    pub allow_add_app: bool,
+    pub entries: Vec<PrivacyAppEntry>,
+    pub recent_denied: Vec<PrivacyDeniedRequest>,
+}
+
+impl PrivacyCategorySpec {
+    pub fn new(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            description: description.into(),
+            icon: "lock".to_string(),
+            order: 100,
+            allow_add_app: true,
+            entries: Vec::new(),
+            recent_denied: Vec::new(),
+        }
+    }
+
+    /// Sets a named RenkuShell icon (`lock`, `speaker`, `video`, `clipboard`,
+    /// `calendar`, `wifi`, `bluetooth`, `cast`, `bolt`, `cpu`, `bell`, etc.).
+    pub fn icon(mut self, name: impl Into<String>) -> Self {
+        self.icon = name.into();
+        self
+    }
+
+    /// Sets sidebar sort priority (lower numbers appear first; default `100`).
+    pub fn order(mut self, order: i32) -> Self {
+        self.order = order;
+        self
+    }
+
+    /// Controls whether the user can add/remove apps via the "Add Application…"
+    /// modal (default `true`).
+    pub fn allow_add_app(mut self, enabled: bool) -> Self {
+        self.allow_add_app = enabled;
+        self
+    }
+
+    pub fn entry(mut self, entry: PrivacyAppEntry) -> Self {
+        self.entries.push(entry);
+        self
+    }
+
+    pub fn denied(mut self, req: PrivacyDeniedRequest) -> Self {
+        self.recent_denied.push(req);
+        self
+    }
+
+    /// Serializes the Privacy category specification as compact single-line JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        out.push_str(&format!("\"id\":{},", json_str(&self.id)));
+        out.push_str(&format!("\"title\":{},", json_str(&self.title)));
+        out.push_str(&format!("\"description\":{},", json_str(&self.description)));
+        out.push_str(&format!("\"icon\":{},", json_str(&self.icon)));
+        out.push_str(&format!("\"order\":{},", self.order));
+        out.push_str(&format!("\"allow_add_app\":{},", self.allow_add_app));
+        out.push_str("\"entries\":[");
+        for (idx, e) in self.entries.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(&e.to_json());
+        }
+        out.push_str("],\"recent_denied\":[");
+        for (idx, d) in self.recent_denied.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(&d.to_json());
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+/// User action dispatched from the RenkuOS Privacy preference pane to a plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrivacyAction {
+    /// Grant permission for an application (`--action allow --app <path>`).
+    Allow(String),
+    /// Revoke permission while keeping the entry visible (`--action revoke --app <path>`).
+    Revoke(String),
+    /// Remove the application from the category (`--action remove --app <path>`).
+    Remove(String),
+}
+
+/// Trait implemented by Privacy preference pane element plugins.
+pub trait PrivacyElement {
+    /// Returns the category's current entries and recent requests (`--render`).
+    fn render(&self) -> PrivacyCategorySpec;
+
+    /// Handles a user permission change (`--action <allow|revoke|remove> --app <path>`).
+    /// Return `Ok(Some(spec))` to immediately refresh the UI without a second
+    /// `--render` spawn, or `Ok(None)` to let Privacy re-run `--render`.
+    fn on_action(&self, action: &PrivacyAction) -> Result<Option<PrivacyCategorySpec>, String> {
+        let _ = action;
+        Ok(Some(self.render()))
+    }
+}
+
+/// Dispatches CLI arguments (`--render` or `--action <allow|revoke|remove> --app <path>`)
+/// for a [`PrivacyElement`].
+pub fn dispatch_privacy_element<E: PrivacyElement>(
+    element: &E,
+    args: &[String],
+) -> Result<String, String> {
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--render" => return Ok(element.render().to_json()),
+            "--action" => {
+                let Some(action_kind) = args.get(i + 1) else {
+                    return Err("missing action kind after --action".to_string());
+                };
+                let mut app_path: Option<String> = None;
+                let mut j = i + 2;
+                while j + 1 < args.len() {
+                    if args[j] == "--app" {
+                        app_path = Some(args[j + 1].clone());
+                        break;
+                    }
+                    j += 1;
+                }
+                let Some(path) = app_path.filter(|p| !p.is_empty()) else {
+                    return Err("missing --app <path> for privacy action".to_string());
+                };
+                let action = match action_kind.as_str() {
+                    "allow" => PrivacyAction::Allow(path),
+                    "revoke" => PrivacyAction::Revoke(path),
+                    "remove" => PrivacyAction::Remove(path),
+                    other => return Err(format!("unsupported privacy action: {other}")),
+                };
+                return match element.on_action(&action)? {
+                    Some(spec) => Ok(spec.to_json()),
+                    None => Ok(String::new()),
+                };
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(element.render().to_json())
+}
+
+/// Main entrypoint for a Privacy preference pane plugin binary.
+pub fn run_privacy_element<E: PrivacyElement>(element: E) {
+    let args: Vec<String> = std::env::args().collect();
+    match dispatch_privacy_element(&element, &args) {
         Ok(out) => {
             if !out.is_empty() {
                 println!("{out}");
@@ -1407,5 +1669,101 @@ mod tests {
 
         let c = DemoCustomizer;
         assert!(dispatch_customizer(&c, &["bin".into(), "--action".into()], "").is_err());
+    }
+
+    struct DemoPrivacy;
+
+    impl PrivacyElement for DemoPrivacy {
+        fn render(&self) -> PrivacyCategorySpec {
+            PrivacyCategorySpec::new(
+                "microphone",
+                "Microphone",
+                "Choose which apps can record audio.",
+            )
+            .icon("speaker")
+            .order(20)
+            .entry(PrivacyAppEntry::new("/boot/system/apps/SoundRecorder", true).active(true))
+            .denied(PrivacyDeniedRequest::new("/boot/system/apps/WebPositive", 1700))
+        }
+
+        fn on_action(
+            &self,
+            action: &PrivacyAction,
+        ) -> Result<Option<PrivacyCategorySpec>, String> {
+            let mut spec = self.render();
+            match action {
+                PrivacyAction::Allow(p) => {
+                    spec.entries.push(PrivacyAppEntry::new(p, true));
+                    spec.recent_denied.retain(|d| d.path != *p);
+                }
+                PrivacyAction::Revoke(p) => {
+                    for e in &mut spec.entries {
+                        if e.path == *p {
+                            e.allowed = false;
+                            e.active = false;
+                        }
+                    }
+                }
+                PrivacyAction::Remove(p) => {
+                    spec.entries.retain(|e| e.path != *p);
+                }
+            }
+            Ok(Some(spec))
+        }
+    }
+
+    #[test]
+    fn dispatches_privacy_element_render_and_actions() {
+        let p = DemoPrivacy;
+        let rendered = dispatch_privacy_element(&p, &["bin".into(), "--render".into()]).unwrap();
+        assert!(rendered.contains("\"id\":\"microphone\""));
+        assert!(rendered.contains("\"title\":\"Microphone\""));
+        assert!(rendered.contains("\"active\":true"));
+        assert!(rendered.contains("/boot/system/apps/WebPositive"));
+
+        let allowed = dispatch_privacy_element(
+            &p,
+            &[
+                "bin".into(),
+                "--action".into(),
+                "allow".into(),
+                "--app".into(),
+                "/boot/system/apps/WebPositive".into(),
+            ],
+        )
+        .unwrap();
+        assert!(allowed.contains("\"recent_denied\":[]"));
+
+        let revoked = dispatch_privacy_element(
+            &p,
+            &[
+                "bin".into(),
+                "--action".into(),
+                "revoke".into(),
+                "--app".into(),
+                "/boot/system/apps/SoundRecorder".into(),
+            ],
+        )
+        .unwrap();
+        assert!(revoked.contains("\"allowed\":false"));
+
+        // Missing --app or unsupported action fails cleanly
+        assert!(
+            dispatch_privacy_element(&p, &["bin".into(), "--action".into(), "allow".into()])
+                .is_err()
+        );
+        assert!(
+            dispatch_privacy_element(
+                &p,
+                &[
+                    "bin".into(),
+                    "--action".into(),
+                    "wipe".into(),
+                    "--app".into(),
+                    "/boot/system/apps/Cast".into(),
+                ]
+            )
+            .is_err()
+        );
     }
 }
