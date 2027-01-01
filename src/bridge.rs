@@ -222,6 +222,12 @@ mod sys {
             dim: u32,
             out_bgra: *mut u8,
         ) -> i32;
+        pub fn renku_shell_load_path_icon_bgra(
+            path: *const c_char,
+            dim: u32,
+            out_bgra: *mut u8,
+        ) -> i32;
+        pub fn renku_shell_signal_venus_reload() -> i32;
         pub fn renku_shell_watcher_start() -> i32;
         pub fn renku_shell_watcher_take_events() -> u32;
         pub fn renku_shell_watcher_stop() -> i32;
@@ -580,6 +586,37 @@ pub fn load_app_icon_bgra(sig: &str, dim: u32) -> Option<Vec<u8>> {
         let _ = (sig, dim);
     }
     None
+}
+
+pub fn load_path_icon_bgra(path: &str, dim: u32) -> Option<Vec<u8>> {
+    #[cfg(target_os = "haiku")]
+    {
+        let d = dim.clamp(16, 128);
+        let c = sys::to_cstring(path)?;
+        let len = (d as usize).checked_mul(d as usize)?.checked_mul(4)?;
+        let mut buf = vec![0u8; len];
+        // SAFETY: `buf` has exact capacity `d * d * 4` bytes and `c` is NUL-terminated.
+        if unsafe { sys::renku_shell_load_path_icon_bgra(c.as_ptr(), d, buf.as_mut_ptr()) == 0 } {
+            return Some(buf);
+        }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (path, dim);
+    }
+    None
+}
+
+pub fn signal_venus_policy_reload() -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: Native bridge verifies PID file ownership, non-symlink, and target image before SIGHUP.
+        unsafe { sys::renku_shell_signal_venus_reload() == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
 }
 
 pub fn system_watcher_start() -> bool {

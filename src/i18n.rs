@@ -244,6 +244,12 @@ mod tests {
             "Th",
             "Fr",
             "Sa",
+            "Privacy",
+            "Screen Sharing",
+            "Recent Requests",
+            "Capturing now",
+            "Add Application…",
+            "Access revoked",
         ];
         for key in required {
             assert!(

@@ -71,6 +71,9 @@ jobs:
           for f in \
             src/bin/renku_control_center/main.rs \
             src/bin/renku_notification_center/main.rs \
+            src/bin/renku_privacy/main.rs \
+            src/bin/renku_privacy/view.rs \
+            src/bin/renku_privacy/tests.rs \
             src/bin/renku-shell.rs \
             src/anchor.rs \
             src/devices.rs \
@@ -84,6 +87,7 @@ jobs:
             src/notification_anim.rs \
             src/notifications.rs \
             src/plugins.rs \
+            src/privacy.rs \
             src/shell_anim.rs \
             src/shortcuts.rs \
             src/status.rs \
@@ -109,9 +113,11 @@ jobs:
           grep -q 'cmd:renku_auto_update' packaging/PackageInfo.in
           test -f packaging/RenkuControlCenter.rdef
           test -f packaging/RenkuNotificationCenter.rdef
+          test -f packaging/RenkuPrivacy.rdef
           test -f packaging/RenkuShellTray.rdef
           grep -q 'application/x-vnd.RenkuOS-ControlCenter' packaging/RenkuControlCenter.rdef
           grep -q 'application/x-vnd.RenkuOS-NotificationCenter' packaging/RenkuNotificationCenter.rdef
+          grep -q 'application/x-vnd.RenkuOS-Privacy' packaging/RenkuPrivacy.rdef
           grep -q 'application/x-vnd.RenkuOS-ShellTray' packaging/RenkuShellTray.rdef
           for f in data/locale/catalogs/*.catkeys; do
             echo "Checking $f"
@@ -165,6 +171,7 @@ jobs:
           path: |
             target/x86_64-unknown-haiku/release/renku-control-center
             target/x86_64-unknown-haiku/release/renku-notification-center
+            target/x86_64-unknown-haiku/release/renku-privacy
             target/x86_64-unknown-haiku/release/renku-shell
           key: cross-bins-v1-33d46bf5-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'build.rs', 'src/**', 'crates/**', 'cpp/**', 'data/**/*.catkeys', 'sdk/**') }}
 

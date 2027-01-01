@@ -158,3 +158,28 @@ Quick Save	Shell		Quick Save
 LIVE	Shell		LIVE
 1 active	Shell		1 active
 active	Shell		active
+Privacy	Shell		Privacy
+Screen Sharing	Shell		Screen Sharing
+Choose which applications can capture and share your screen.	Shell		Choose which applications can capture and share your screen.
+Recent Requests	Shell		Recent Requests
+Blocked	Shell		Blocked
+Allow	Shell		Allow
+Capturing now	Shell		Capturing now
+System Applications	Shell		System Applications
+Home Applications	Shell		Home Applications
+Add Application…	Shell		Add Application…
+Add Application	Shell		Add Application
+Remove	Shell		Remove
+No applications allowed	Shell		No applications allowed
+Add an application to let it capture or share your screen.	Shell		Add an application to let it capture or share your screen.
+Select an installed application to allow screen sharing.	Shell		Select an installed application to allow screen sharing.
+Search applications…	Shell		Search applications…
+No matching applications found	Shell		No matching applications found
+Screen sharing allowed	Shell		Screen sharing allowed
+Access revoked	Shell		Access revoked
+Removed	Shell		Removed
+Could not read settings	Shell		Could not read settings
+Could not save settings	Shell		Could not save settings
+min ago	Shell		min ago
+hr ago	Shell		hr ago
+d ago	Shell		d ago

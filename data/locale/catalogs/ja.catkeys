@@ -158,3 +158,28 @@ Quick Save	Shell		クイック保存
 LIVE	Shell		ライブ
 1 active	Shell		1件アクティブ
 active	Shell		アクティブ
+Privacy	Shell		プライバシー
+Screen Sharing	Shell		画面共有
+Choose which applications can capture and share your screen.	Shell		画面の録画・共有を許可するアプリケーションを選択します。
+Recent Requests	Shell		最近の要求
+Blocked	Shell		ブロック済み
+Allow	Shell		許可
+Capturing now	Shell		キャプチャ中
+System Applications	Shell		システムアプリケーション
+Home Applications	Shell		ユーザーアプリケーション
+Add Application…	Shell		アプリケーションを追加…
+Add Application	Shell		アプリケーションを追加
+Remove	Shell		削除
+No applications allowed	Shell		許可されたアプリケーションはありません
+Add an application to let it capture or share your screen.	Shell		画面の録画・共有を許可するアプリケーションを追加してください。
+Select an installed application to allow screen sharing.	Shell		画面共有を許可するインストール済みアプリを選択してください。
+Search applications…	Shell		アプリケーションを検索…
+No matching applications found	Shell		一致するアプリケーションが見つかりません
+Screen sharing allowed	Shell		画面共有を許可しました
+Access revoked	Shell		アクセスを取り消しました
+Removed	Shell		削除しました
+Could not read settings	Shell		設定を読み込めませんでした
+Could not save settings	Shell		設定を保存できませんでした
+min ago	Shell		分前
+hr ago	Shell		時間前
+d ago	Shell		日前

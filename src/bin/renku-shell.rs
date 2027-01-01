@@ -8,6 +8,7 @@
 
 use renku_shell::bridge;
 use renku_shell::plugins;
+use renku_shell::privacy;
 use renku_shell::shortcuts;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -146,6 +147,107 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Some("--privacy") => {
+            if let Err(err) = Command::new("/boot/system/preferences/Privacy").spawn() {
+                eprintln!("Failed to launch Privacy preferences: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Some("--privacy-list") => {
+            let pol_path = args
+                .get(1)
+                .map(Path::new)
+                .unwrap_or_else(|| Path::new(privacy::DEFAULT_POLICY_PATH));
+            match privacy::load_policy(pol_path) {
+                Ok(policy) => {
+                    let state = privacy::load_capture_state(Path::new(privacy::DEFAULT_STATE_PATH));
+                    for entry in &policy.apps {
+                        let status = if entry.allowed { "allowed" } else { "denied" };
+                        let live = if state.is_actively_capturing(&entry.path) {
+                            " [capturing]"
+                        } else {
+                            ""
+                        };
+                        println!("{status}\t{}{live}", entry.path);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("--privacy-allow") | Some("--privacy-revoke") => {
+            let allow = args.first().map(|s| s.as_str()) == Some("--privacy-allow");
+            let Some(app_path) = args.get(1) else {
+                eprintln!(
+                    "Usage: renku-shell {} <app-path> [policy-path]",
+                    args[0]
+                );
+                return ExitCode::FAILURE;
+            };
+            let pol_path = args
+                .get(2)
+                .map(Path::new)
+                .unwrap_or_else(|| Path::new(privacy::DEFAULT_POLICY_PATH));
+            let mut policy = match privacy::load_policy(pol_path) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(err) = policy.set_allowed(app_path, allow) {
+                eprintln!("Error: {err}");
+                return ExitCode::FAILURE;
+            }
+            match privacy::save_and_notify(pol_path, &policy) {
+                Ok(reloaded) => {
+                    let verb = if allow { "Allowed" } else { "Revoked" };
+                    let suffix = if reloaded { " (reloaded live)" } else { "" };
+                    println!("{verb} screen sharing for {app_path}{suffix}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("--privacy-remove") => {
+            let Some(app_path) = args.get(1) else {
+                eprintln!("Usage: renku-shell --privacy-remove <app-path> [policy-path]");
+                return ExitCode::FAILURE;
+            };
+            let pol_path = args
+                .get(2)
+                .map(Path::new)
+                .unwrap_or_else(|| Path::new(privacy::DEFAULT_POLICY_PATH));
+            let mut policy = match privacy::load_policy(pol_path) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let removed = policy.remove(app_path);
+            match privacy::save_and_notify(pol_path, &policy) {
+                Ok(_) => {
+                    if removed {
+                        println!("Removed {app_path} from screen sharing policy");
+                    } else {
+                        println!("{app_path} was not in screen sharing policy");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("--sdk-dirs") => {
             println!("Control Center widgets:");
             for d in plugins::resolved_cc_widget_dirs() {
@@ -222,7 +324,7 @@ fn main() -> ExitCode {
         }
         _ => {
             println!(
-                "Usage: renku-shell [--install-tray [path] | --remove-tray | --install-shortcuts | --appearance <light|dark|auto> | --control-center | --notification-center | --sdk-dirs | --list-plugins | --test-notification [group title body]]"
+                "Usage: renku-shell [--install-tray [path] | --remove-tray | --install-shortcuts | --appearance <light|dark|auto> | --control-center | --notification-center | --privacy | --privacy-list [policy] | --privacy-allow <app> [policy] | --privacy-revoke <app> [policy] | --privacy-remove <app> [policy] | --sdk-dirs | --list-plugins | --test-notification [group title body]]"
             );
             ExitCode::SUCCESS
         }

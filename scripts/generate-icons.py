@@ -541,6 +541,148 @@ def build_notification_center_icon() -> bytes:
     return b.build()
 
 
+def build_privacy_icon() -> bytes:
+    """
+    Authentic BeOS/Haiku 3D Privacy Shield & Padlock icon:
+    - Soft translucent ground shadow
+    - Sculpted beveled silver outer shield rim
+    - Glossy BeOS Cobalt Blue inner shield face with curved top-left highlight
+    - Gleaming BeOS Golden Padlock with brushed steel shackle & dark keyhole
+    - Crisp dark BeOS contour outline
+    """
+    b = HvifBuilder()
+
+    s_shadow = b.radial_gradient(
+        32.0,
+        57.5,
+        21.0,
+        5.5,
+        [(0.0, (0, 0, 0, 120)), (0.72, (0, 0, 0, 48)), (1.0, (0, 0, 0, 0))],
+    )
+    s_outline = b.solid(24, 30, 38)
+    s_rim = b.linear_gradient(
+        10.0,
+        6.0,
+        54.0,
+        56.0,
+        [
+            (0.0, (250, 252, 255, 255)),
+            (0.50, (206, 216, 228, 255)),
+            (1.0, (124, 140, 158, 255)),
+        ],
+    )
+    s_shield = b.linear_gradient(
+        14.0,
+        10.0,
+        50.0,
+        54.0,
+        [
+            (0.0, (92, 162, 232, 255)),
+            (0.45, (44, 108, 182, 255)),
+            (1.0, (24, 62, 118, 255)),
+        ],
+    )
+    s_gloss = b.linear_gradient(
+        14.0,
+        10.0,
+        36.0,
+        34.0,
+        [(0.0, (255, 255, 255, 130)), (1.0, (255, 255, 255, 0))],
+    )
+    s_shackle = b.linear_gradient(
+        24.0,
+        18.0,
+        40.0,
+        32.0,
+        [
+            (0.0, (245, 248, 252, 255)),
+            (0.55, (186, 198, 212, 255)),
+            (1.0, (120, 134, 150, 255)),
+        ],
+    )
+    s_lock_gold = b.linear_gradient(
+        22.0,
+        29.0,
+        42.0,
+        46.0,
+        [
+            (0.0, (255, 232, 112, 255)),
+            (0.50, (255, 196, 18, 255)),
+            (1.0, (208, 126, 0, 255)),
+        ],
+    )
+    s_keyhole = b.solid(42, 32, 16)
+
+    p_shadow = b.ellipse(32.0, 57.5, 20.0, 4.8)
+
+    p_outer_shield = b.bezier(
+        [
+            (32.0, 6.0, 25.0, 8.0, 39.0, 8.0),
+            (53.0, 13.0, 48.0, 11.2, 53.0, 18.0),
+            (51.0, 34.0, 53.0, 24.0, 48.0, 43.0),
+            (32.0, 57.0, 40.5, 52.5, 23.5, 52.5),
+            (13.0, 34.0, 16.0, 43.0, 11.0, 24.0),
+            (11.0, 13.0, 11.0, 18.0, 16.0, 11.2),
+        ],
+        closed=True,
+    )
+
+    p_inner_shield = b.bezier(
+        [
+            (32.0, 10.2, 26.5, 11.8, 37.5, 11.8),
+            (49.0, 16.0, 45.0, 14.5, 49.0, 20.0),
+            (47.2, 33.4, 49.0, 25.0, 44.8, 40.8),
+            (32.0, 52.2, 39.0, 48.4, 25.0, 48.4),
+            (16.8, 33.4, 19.2, 40.8, 15.0, 25.0),
+            (15.0, 16.0, 15.0, 20.0, 19.0, 14.5),
+        ],
+        closed=True,
+    )
+
+    p_gloss = b.bezier(
+        [
+            (32.0, 11.0, 27.0, 12.2, 36.5, 12.0),
+            (47.2, 16.4, 43.8, 15.0, 46.8, 20.0),
+            (32.0, 27.0, 41.0, 23.0, 22.0, 31.0),
+            (16.4, 28.0, 18.0, 29.8, 15.8, 22.0),
+            (15.8, 16.4, 15.8, 19.8, 19.6, 15.0),
+        ],
+        closed=True,
+    )
+
+    p_shackle = b.bezier(
+        [
+            (25.5, 31.0, 25.5, 31.0, 25.5, 25.0),
+            (32.0, 18.5, 25.5, 18.5, 38.5, 18.5),
+            (38.5, 31.0, 38.5, 25.0, 38.5, 31.0),
+        ],
+        closed=False,
+    )
+
+    p_lock_body = b.polygon(
+        [(22.0, 29.5), (42.0, 29.5), (42.0, 44.5), (22.0, 44.5)],
+        closed=True,
+    )
+    p_key_circle = b.ellipse(32.0, 35.5, 2.6, 2.6)
+    p_key_slot = b.polygon(
+        [(30.7, 36.5), (33.3, 36.5), (33.8, 41.2), (30.2, 41.2)],
+        closed=True,
+    )
+
+    b.fill(s_shadow, [p_shadow])
+    b.fill(s_rim, [p_outer_shield])
+    b.fill(s_shield, [p_inner_shield])
+    b.fill(s_gloss, [p_gloss])
+    b.stroke(s_outline, [p_outer_shield], width=2.8)
+    b.stroke(s_outline, [p_shackle], width=5.6)
+    b.stroke(s_shackle, [p_shackle], width=2.8)
+    b.fill(s_lock_gold, [p_lock_body])
+    b.stroke(s_outline, [p_lock_body], width=2.2)
+    b.fill(s_keyhole, [p_key_circle, p_key_slot])
+
+    return b.build()
+
+
 def format_rdef_hex(hvif: bytes) -> str:
     lines = []
     hx = hvif.hex().upper()
@@ -599,14 +741,17 @@ def write_tray_header(cc_hvif: bytes, nc_hvif: bytes) -> None:
 def main() -> int:
     cc = build_control_center_icon()
     nc = build_notification_center_icon()
+    pv = build_privacy_icon()
 
     update_rdef(ROOT / "packaging" / "RenkuControlCenter.rdef", cc)
     update_rdef(ROOT / "packaging" / "RenkuNotificationCenter.rdef", nc)
+    update_rdef(ROOT / "packaging" / "RenkuPrivacy.rdef", pv)
     update_rdef(ROOT / "packaging" / "RenkuShellTray.rdef", cc)
     write_tray_header(cc, nc)
 
     print(f"Control Center HVIF: {len(cc)} bytes")
     print(f"Notification Center HVIF: {len(nc)} bytes")
+    print(f"Privacy HVIF: {len(pv)} bytes")
 
     if "--dump-dir" in sys.argv:
         idx = sys.argv.index("--dump-dir")
@@ -614,6 +759,7 @@ def main() -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "control_center.hvif").write_bytes(cc)
         (out_dir / "notification_center.hvif").write_bytes(nc)
+        (out_dir / "privacy.hvif").write_bytes(pv)
     return 0
 
 

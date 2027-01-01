@@ -158,3 +158,28 @@ Quick Save	Shell		Schnellspeichern
 LIVE	Shell		LIVE
 1 active	Shell		1 aktiv
 active	Shell		aktiv
+Privacy	Shell		Datenschutz
+Screen Sharing	Shell		Bildschirmfreigabe
+Choose which applications can capture and share your screen.	Shell		Wählen Sie aus, welche Anwendungen Ihren Bildschirm aufnehmen und teilen dürfen.
+Recent Requests	Shell		Letzte Anfragen
+Blocked	Shell		Blockiert
+Allow	Shell		Erlauben
+Capturing now	Shell		Nimmt auf
+System Applications	Shell		Systemanwendungen
+Home Applications	Shell		Benutzeranwendungen
+Add Application…	Shell		Anwendung hinzufügen…
+Add Application	Shell		Anwendung hinzufügen
+Remove	Shell		Entfernen
+No applications allowed	Shell		Keine Anwendungen erlaubt
+Add an application to let it capture or share your screen.	Shell		Fügen Sie eine Anwendung hinzu, um die Bildschirmfreigabe zu erlauben.
+Select an installed application to allow screen sharing.	Shell		Wählen Sie eine installierte Anwendung für die Bildschirmfreigabe aus.
+Search applications…	Shell		Anwendungen durchsuchen…
+No matching applications found	Shell		Keine passenden Anwendungen gefunden
+Screen sharing allowed	Shell		Bildschirmfreigabe erlaubt
+Access revoked	Shell		Zugriff entzogen
+Removed	Shell		Entfernt
+Could not read settings	Shell		Einstellungen konnten nicht gelesen werden
+Could not save settings	Shell		Einstellungen konnten nicht gespeichert werden
+min ago	Shell		Min.
+hr ago	Shell		Std.
+d ago	Shell		Tg.

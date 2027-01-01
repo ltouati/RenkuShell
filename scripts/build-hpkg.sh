@@ -28,6 +28,7 @@ TOOLS_DIR="$HAIKU_BUILD/objects/linux/x86_64/release/tools"
 
 CC_BIN="${CC_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-control-center}"
 NC_BIN="${NC_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-notification-center}"
+PRIVACY_BIN="${PRIVACY_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-privacy}"
 CLI_BIN="${CLI_BIN:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-shell}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
 
@@ -52,7 +53,7 @@ if [[ -d "$HAIKU_BUILD/objects/linux/lib" ]]; then
   export LD_LIBRARY_PATH="$HAIKU_BUILD/objects/linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 
-for bin in "$CC_BIN" "$NC_BIN" "$CLI_BIN"; do
+for bin in "$CC_BIN" "$NC_BIN" "$PRIVACY_BIN" "$CLI_BIN"; do
   if [[ ! -f "$bin" ]]; then
     echo "Error: missing binary $bin. Build first with:" >&2
     echo "  cargo build -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku" >&2
@@ -71,11 +72,13 @@ STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
 mkdir -p "$STAGE_DIR/apps"
+mkdir -p "$STAGE_DIR/preferences"
 mkdir -p "$STAGE_DIR/bin"
 mkdir -p "$STAGE_DIR/add-ons/RenkuShell"
 mkdir -p "$STAGE_DIR/boot/post-install"
 mkdir -p "$STAGE_DIR/boot/first-login"
 mkdir -p "$STAGE_DIR/data/deskbar/menu/Applications"
+mkdir -p "$STAGE_DIR/data/deskbar/menu/Preferences"
 mkdir -p "$STAGE_DIR/data/renku-shell"
 mkdir -p "$STAGE_DIR/data/licenses"
 mkdir -p "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Shell"
@@ -86,6 +89,8 @@ cp "$CC_BIN" "$STAGE_DIR/apps/ControlCenter"
 chmod 0755 "$STAGE_DIR/apps/ControlCenter"
 cp "$NC_BIN" "$STAGE_DIR/apps/NotificationCenter"
 chmod 0755 "$STAGE_DIR/apps/NotificationCenter"
+cp "$PRIVACY_BIN" "$STAGE_DIR/preferences/Privacy"
+chmod 0755 "$STAGE_DIR/preferences/Privacy"
 cp "$CLI_BIN" "$STAGE_DIR/bin/renku-shell"
 chmod 0755 "$STAGE_DIR/bin/renku-shell"
 cp "$ROOT_DIR/packaging/renku-auto-update" "$STAGE_DIR/bin/renku-auto-update"
@@ -171,6 +176,9 @@ embed_rdef "$STAGE_DIR/apps/ControlCenter" \
 embed_rdef "$STAGE_DIR/apps/NotificationCenter" \
   "$ROOT_DIR/packaging/RenkuNotificationCenter.rdef" \
   "application/x-vnd.RenkuOS-NotificationCenter"
+embed_rdef "$STAGE_DIR/preferences/Privacy" \
+  "$ROOT_DIR/packaging/RenkuPrivacy.rdef" \
+  "application/x-vnd.RenkuOS-Privacy"
 embed_rdef "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray" \
   "$ROOT_DIR/packaging/RenkuShellTray.rdef" \
   "application/x-vnd.RenkuOS-ShellTray"
@@ -178,6 +186,7 @@ embed_rdef "$STAGE_DIR/add-ons/RenkuShell/RenkuShellTray" \
 # 4. Deskbar menu entries, post-install / first-login hooks, license, and .catkeys locales
 ln -sf "../../../../apps/ControlCenter" "$STAGE_DIR/data/deskbar/menu/Applications/Control Center"
 ln -sf "../../../../apps/NotificationCenter" "$STAGE_DIR/data/deskbar/menu/Applications/Notification Center"
+ln -sf "../../../../preferences/Privacy" "$STAGE_DIR/data/deskbar/menu/Preferences/Privacy"
 cp "$ROOT_DIR/packaging/post-install/renku_shell_post_install.sh" \
   "$STAGE_DIR/boot/post-install/renku_shell_post_install.sh"
 chmod 0755 "$STAGE_DIR/boot/post-install/renku_shell_post_install.sh"
@@ -207,6 +216,8 @@ if ! "$PACKAGE_TOOL" list -i "$HPKG_PATH" | grep -Fq "post-install script: boot/
 fi
 PKG_PATHS="$("$PACKAGE_TOOL" list -p "$HPKG_PATH")"
 for required in \
+  "preferences/Privacy" \
+  "data/deskbar/menu/Preferences/Privacy" \
   "boot/post-install/renku_shell_post_install.sh" \
   "boot/first-login/renku_shell_tray.sh" \
   "bin/renku-auto-update" \

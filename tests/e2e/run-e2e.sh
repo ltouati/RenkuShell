@@ -246,6 +246,68 @@ case_auto_update_daemon_lifecycle() {
   rm -rf "$TMP_LAUNCH" "$TMP_STATE"
 }
 
+case_privacy_preferences_and_policy_cli() {
+  test -x /boot/system/preferences/Privacy
+  test -L /boot/system/data/deskbar/menu/Preferences/Privacy
+
+  TMP_POL_DIR="$(mktemp -d /tmp/e2e_privacy.XXXXXX)"
+  chmod 0755 "$TMP_POL_DIR"
+  TMP_POL="$TMP_POL_DIR/screen_capture_policy.json"
+
+  # Default seeded list includes Cast, Capture, HaikuRemoteDesktop
+  LIST0="$(/boot/system/bin/renku-shell --privacy-list "$TMP_POL")"
+  echo "$LIST0" | grep -q "allowed	/boot/system/apps/Cast"
+  echo "$LIST0" | grep -q "allowed	/boot/system/apps/Capture"
+
+  # Security: untrusted app path MUST be rejected
+  ! /boot/system/bin/renku-shell --privacy-allow /tmp/evil_recorder "$TMP_POL" 2>/dev/null
+
+  # Security: saving directly in world-writable /tmp MUST be rejected (never chmod /tmp)
+  ! /boot/system/bin/renku-shell --privacy-allow /boot/system/apps/Cast /tmp/e2e_bad_policy.json 2>/dev/null
+
+  # Revoke Cast, allow a custom app, verify persistence, then remove it
+  /boot/system/bin/renku-shell --privacy-revoke /boot/system/apps/Cast "$TMP_POL"
+  /boot/system/bin/renku-shell --privacy-allow /boot/system/non-packaged/apps/TestRecorder "$TMP_POL"
+  LIST1="$(/boot/system/bin/renku-shell --privacy-list "$TMP_POL")"
+  echo "$LIST1" | grep -q "denied	/boot/system/apps/Cast"
+  echo "$LIST1" | grep -q "allowed	/boot/system/non-packaged/apps/TestRecorder"
+  /boot/system/bin/renku-shell --privacy-remove /boot/system/non-packaged/apps/TestRecorder "$TMP_POL"
+  ! /boot/system/bin/renku-shell --privacy-list "$TMP_POL" | grep -q "TestRecorder"
+
+  # Launch Privacy preference pane in Light, Dark, and French locales with demo live state
+  rm -f "$TMP_POL"
+  /boot/system/preferences/Privacy --demo-state --policy "$TMP_POL" < /dev/null > /tmp/privacy_light.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "preferences/Privacy" 15
+  sleep 2.2
+  e2e_screenshot privacy_preferences_light
+  kill -0 "$PID"
+  e2e_kill_app "preferences/Privacy"
+  wait "$PID" 2>/dev/null || true
+
+  /boot/system/bin/renku-shell --appearance dark
+  /boot/system/preferences/Privacy --demo-state --policy "$TMP_POL" < /dev/null > /tmp/privacy_dark.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "preferences/Privacy" 15
+  sleep 2.2
+  e2e_screenshot privacy_preferences_dark
+  kill -0 "$PID"
+  e2e_kill_app "preferences/Privacy"
+  wait "$PID" 2>/dev/null || true
+
+  /boot/system/bin/renku-shell --appearance light
+  LC_ALL=fr_FR.UTF-8 /boot/system/preferences/Privacy --demo-state --policy "$TMP_POL" < /dev/null > /tmp/privacy_fr.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "preferences/Privacy" 15
+  sleep 2.2
+  e2e_screenshot privacy_preferences_fr
+  kill -0 "$PID"
+  e2e_kill_app "preferences/Privacy"
+  wait "$PID" 2>/dev/null || true
+
+  rm -rf "$TMP_POL_DIR"
+}
+
 e2e_run "Binaries, SDK dirs, global shortcuts & untrusted tray rejection" case_binaries_sdk_and_shortcuts
 e2e_run "Deskbar RenkuShellTray replicant install/remove/idempotency" case_deskbar_tray_replicant_lifecycle
 e2e_run "Live notification_server delivery + declarative notifications.d rule" case_live_notification_server_and_rules
@@ -253,4 +315,5 @@ e2e_run "ControlCenter & Today runtime SDK plugin discovery and live rendering" 
 e2e_run "NotificationCenter executable customizer plugin discovery and live badge/action rendering" case_sdk_notification_customizer_plugin
 e2e_run "ControlCenter <-> NotificationCenter mutual exclusion & toggle" case_mutual_exclusion_and_toggle
 e2e_run "All 7 ControlCenter sub-panes + dark/auto/light appearance + CLI launch flags" case_subpanes_and_appearance
+e2e_run "Privacy preference pane (Light/Dark/FR) & screen-sharing policy CLI" case_privacy_preferences_and_policy_cli
 e2e_run "renku-auto-update offline --install-daemon / --uninstall-daemon" case_auto_update_daemon_lifecycle

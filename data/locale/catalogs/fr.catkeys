@@ -158,3 +158,28 @@ Quick Save	Shell		Réception auto
 LIVE	Shell		EN DIRECT
 1 active	Shell		1 actif
 active	Shell		actifs
+Privacy	Shell		Confidentialité
+Screen Sharing	Shell		Partage d'écran
+Choose which applications can capture and share your screen.	Shell		Choisissez les applications autorisées à capturer et partager votre écran.
+Recent Requests	Shell		Demandes récentes
+Blocked	Shell		Bloqué
+Allow	Shell		Autoriser
+Capturing now	Shell		Capture en cours
+System Applications	Shell		Applications système
+Home Applications	Shell		Applications personnelles
+Add Application…	Shell		Ajouter une application…
+Add Application	Shell		Ajouter une application
+Remove	Shell		Supprimer
+No applications allowed	Shell		Aucune application autorisée
+Add an application to let it capture or share your screen.	Shell		Ajoutez une application pour l'autoriser à capturer ou partager votre écran.
+Select an installed application to allow screen sharing.	Shell		Sélectionnez une application installée pour autoriser le partage d'écran.
+Search applications…	Shell		Rechercher une application…
+No matching applications found	Shell		Aucune application correspondante
+Screen sharing allowed	Shell		Partage d'écran autorisé
+Access revoked	Shell		Accès révoqué
+Removed	Shell		Supprimé
+Could not read settings	Shell		Impossible de lire les réglages
+Could not save settings	Shell		Impossible d'enregistrer les réglages
+min ago	Shell		min
+hr ago	Shell		h
+d ago	Shell		j

@@ -908,6 +908,37 @@ renku_shell_launch_app_sig(const char* sig)
 	return (st == B_OK || st == B_ALREADY_RUNNING) ? 0 : -3;
 }
 
+static int32_t
+load_entry_ref_icon_bgra(const entry_ref* ref, uint32_t dim, uint8_t* out_bgra)
+{
+	if (ref == nullptr || out_bgra == nullptr || dim < 16 || dim > 128)
+		return -1;
+	BBitmap bmp(BRect(0, 0, static_cast<float>(dim - 1), static_cast<float>(dim - 1)),
+		B_BITMAP_NO_SERVER_LINK, B_RGBA32);
+	if (bmp.InitCheck() != B_OK)
+		return -3;
+	void* bits = bmp.Bits();
+	int32 bitsLen = bmp.BitsLength();
+	if (bits == nullptr || bitsLen <= 0)
+		return -3;
+	std::memset(bits, 0, static_cast<size_t>(bitsLen));
+	if (BNodeInfo::GetTrackerIcon(ref, &bmp, static_cast<icon_size>(dim)) != B_OK)
+		return -4;
+
+	const uint8_t* src = static_cast<const uint8_t*>(bmp.Bits());
+	int32 bpr = bmp.BytesPerRow();
+	if (src == nullptr || bpr < static_cast<int32>(dim * 4)
+		|| static_cast<size_t>(bitsLen) < static_cast<size_t>(dim) * static_cast<size_t>(bpr)) {
+		return -5;
+	}
+	for (uint32_t y = 0; y < dim; ++y) {
+		std::memcpy(out_bgra + static_cast<size_t>(y) * dim * 4,
+			src + static_cast<size_t>(y) * bpr,
+			static_cast<size_t>(dim) * 4);
+	}
+	return 0;
+}
+
 int32_t
 renku_shell_load_app_icon_bgra(const char* sig, uint32_t dim, uint8_t* out_bgra)
 {
@@ -918,25 +949,106 @@ renku_shell_load_app_icon_bgra(const char* sig, uint32_t dim, uint8_t* out_bgra)
 	entry_ref ref;
 	if (be_roster->FindApp(sig, &ref) != B_OK)
 		return -2;
+	return load_entry_ref_icon_bgra(&ref, dim, out_bgra);
+}
 
-	BBitmap bmp(BRect(0, 0, static_cast<float>(dim - 1), static_cast<float>(dim - 1)),
-		B_RGBA32);
-	if (bmp.InitCheck() != B_OK)
-		return -3;
-	std::memset(bmp.Bits(), 0, static_cast<size_t>(bmp.BitsLength()));
-	if (BNodeInfo::GetTrackerIcon(&ref, &bmp, static_cast<icon_size>(dim)) != B_OK)
-		return -4;
-
-	const uint8_t* src = static_cast<const uint8_t*>(bmp.Bits());
-	int32 bpr = bmp.BytesPerRow();
-	if (src == nullptr || bpr < static_cast<int32>(dim * 4))
-		return -5;
-	for (uint32_t y = 0; y < dim; ++y) {
-		std::memcpy(out_bgra + static_cast<size_t>(y) * dim * 4,
-			src + static_cast<size_t>(y) * bpr,
-			static_cast<size_t>(dim) * 4);
+int32_t
+renku_shell_load_path_icon_bgra(const char* path, uint32_t dim, uint8_t* out_bgra)
+{
+	if (path == nullptr || path[0] != '/' || out_bgra == nullptr
+		|| dim < 16 || dim > 128) {
+		return -1;
 	}
-	return 0;
+	BEntry entry(path, false);
+	entry_ref ref;
+	if (entry.InitCheck() != B_OK || !entry.Exists() || entry.GetRef(&ref) != B_OK)
+		return -2;
+	return load_entry_ref_icon_bgra(&ref, dim, out_bgra);
+}
+
+int32_t
+renku_shell_signal_venus_reload(void)
+{
+	int dir_fd = open("/var/run/venus",
+		O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (dir_fd < 0)
+		return -1;
+	struct stat dst;
+	if (fstat(dir_fd, &dst) != 0 || !S_ISDIR(dst.st_mode)
+		|| dst.st_uid != 0 || (dst.st_mode & 0022) != 0) {
+		close(dir_fd);
+		return -1;
+	}
+	int fd = openat(dir_fd, "gpu_microvm.pid",
+		O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	close(dir_fd);
+	if (fd < 0)
+		return -2;
+	struct stat pst;
+	if (fstat(fd, &pst) != 0 || !S_ISREG(pst.st_mode)
+		|| pst.st_uid != 0 || (pst.st_mode & 0022) != 0
+		|| pst.st_size <= 0 || pst.st_size > 32) {
+		close(fd);
+		return -3;
+	}
+	char buf[40];
+	ssize_t n = 0;
+	do {
+		n = read(fd, buf, sizeof(buf) - 1);
+	} while (n < 0 && errno == EINTR);
+	if (n <= 0) {
+		close(fd);
+		return -4;
+	}
+	buf[n] = '\0';
+
+	if (buf[0] < '0' || buf[0] > '9') {
+		close(fd);
+		return -5;
+	}
+	char* endp = nullptr;
+	errno = 0;
+	long pid = std::strtol(buf, &endp, 10);
+	if (errno != 0 || endp == buf || pid <= 1 || pid > 0x7fffffffL
+		|| (*endp != '\0' && *endp != '\n' && *endp != '\r')) {
+		close(fd);
+		return -5;
+	}
+
+	// Verify gpu_microvm's PidFileGuard still holds the exclusive write lock
+	// so a stale PID file can never target a recycled PID.
+	struct flock fl;
+	std::memset(&fl, 0, sizeof(fl));
+	fl.l_type = F_WRLCK;
+	fl.l_whence = SEEK_SET;
+	fl.l_start = 0;
+	fl.l_len = 0;
+	bool lock_ok = (fcntl(fd, F_GETLK, &fl) == 0
+		&& fl.l_type == F_WRLCK
+		&& fl.l_pid == static_cast<pid_t>(pid));
+	close(fd);
+	if (!lock_ok)
+		return -6;
+
+	// Verify target team is root-owned and its app image is an exact installed
+	// gpu_microvm binary path.
+	team_info ti;
+	if (get_team_info(static_cast<team_id>(pid), &ti) != B_OK || ti.uid != 0)
+		return -7;
+	int32 cookie = 0;
+	image_info img;
+	bool is_microvm = false;
+	while (get_next_image_info(static_cast<team_id>(pid), &cookie, &img) == B_OK) {
+		if (img.type == B_APP_IMAGE) {
+			is_microvm = (std::strcmp(img.name, "/boot/system/bin/gpu_microvm") == 0)
+				|| (std::strcmp(img.name, "/boot/system/non-packaged/bin/gpu_microvm") == 0);
+			break;
+		}
+	}
+	if (!is_microvm)
+		return -8;
+
+	return (kill(static_cast<pid_t>(pid), SIGHUP) == 0) ? 0 : -9;
 }
 
 namespace {

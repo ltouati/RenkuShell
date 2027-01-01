@@ -15,6 +15,7 @@ provides {
 	renku_shell = @VERSION@
 	app:RenkuControlCenter = @VERSION@
 	app:RenkuNotificationCenter = @VERSION@
+	app:RenkuPrivacy = @VERSION@
 	cmd:renku_shell = @VERSION@
 	cmd:renku_auto_update = @VERSION@
 }
