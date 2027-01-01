@@ -13,7 +13,6 @@ pub mod icons;
 pub mod instance;
 pub mod layout;
 pub mod live_sync;
-pub mod lock_screen;
 pub mod media_thumb;
 pub mod notification_anim;
 pub mod notifications;

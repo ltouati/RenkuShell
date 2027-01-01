@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 #
 # Auto-update RenkuOS desktop & service .hpkg packages (RenkuDeskbar, RenkuShell,
-# RenkuMissionControl, RenkuSpotLight, RenkuQuickLook, RenkuPreview, RenkuCast,
+# RenkuLockScreen, RenkuMissionControl, RenkuSpotLight, RenkuQuickLook, RenkuPreview, RenkuCast,
 # RenkuCapture, RenkuConsole, RenkuNotes, RenkuAirPrint, RenkuMdns, RenkuDrop,
 # RenkuPasswords, RenkuCalendar, RenkuClipboard, Remote Desktop) from GitHub Releases, and optionally delegate to `rsl-auto-update`
 # for Virtualization/RSL/Venus.
@@ -36,6 +36,7 @@ LOCK_ORPHAN_AGE_SECS=60
 COMPONENT_SPECS=(
     "deskbar|${RENKU_DESKBAR_REPO:-ltouati/RenkuDeskbar}|renku_deskbar|RenkuDeskbar|deskbar"
     "shell|${RENKU_SHELL_REPO:-ltouati/RenkuShell}|renku_shell|RenkuShell|shell"
+    "lockscreen|${RENKU_LOCKSCREEN_REPO:-ltouati/RenkuLockScreen}|renku_lockscreen|RenkuLockScreen|lockscreen"
     "mission-control|${RENKU_MISSION_CONTROL_REPO:-ltouati/RenkuMissionControl}|renku_mission_control|RenkuMissionControl|mission-control"
     "spotlight|${RENKU_SPOTLIGHT_REPO:-ltouati/RenkuSpotLight}|renku_spotlight|RenkuSpotLight|spotlight"
     "quicklook|${RENKU_QUICKLOOK_REPO:-ltouati/RenkuQuickLook}|renku_quicklook|RenkuQuickLook|quicklook"
@@ -81,7 +82,7 @@ usage() {
 Usage: renku-auto-update [options]
 
 Checks GitHub Releases for all RenkuOS desktop & service packages (RenkuDeskbar,
-RenkuShell, RenkuMissionControl, RenkuSpotLight, RenkuQuickLook, RenkuPreview,
+RenkuShell, RenkuLockScreen, RenkuMissionControl, RenkuSpotLight, RenkuQuickLook, RenkuPreview,
 RenkuCast, RenkuCapture, RenkuConsole, RenkuNotes, RenkuAirPrint, RenkuMdns,
 RenkuDrop, RenkuPasswords, RenkuCalendar, RenkuClipboard, Remote Desktop), verifies SHA-256 checksums, installs updates atomically via
 \`pkgman install -R -y\`, and cleanly restarts updated desktop/launch services.

@@ -191,15 +191,3 @@ min ago	Shell		min ago
 hr ago	Shell		hr ago
 d ago	Shell		d ago
 Lock Screen	LockScreen		Lock Screen
-Session locked	LockScreen		Session locked
-Unlock	LockScreen		Unlock
-Press Enter to unlock	LockScreen		Press Enter to unlock
-Caps Lock is on	LockScreen		Caps Lock is on
-Incorrect password. Try again in {sec}s.	LockScreen		Incorrect password. Try again in {sec}s.
-Please wait {sec}s before trying again.	LockScreen		Please wait {sec}s before trying again.
-Unable to verify password right now.	LockScreen		Unable to verify password right now.
-Sleep	LockScreen		Sleep
-Restart	LockScreen		Restart
-Shut Down	LockScreen		Shut Down
-Confirm Restart	LockScreen		Confirm Restart
-Confirm Shut Down	LockScreen		Confirm Shut Down

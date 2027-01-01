@@ -18,10 +18,6 @@ name = "renku-privacy"
 path = "src/bin/renku_privacy/main.rs"
 
 [[bin]]
-name = "renku-lock-screen"
-path = "src/bin/renku_lock_screen/main.rs"
-
-[[bin]]
 name = "renku-shell"
 path = "src/bin/renku-shell.rs"
 

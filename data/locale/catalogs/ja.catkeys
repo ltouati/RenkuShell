@@ -191,15 +191,3 @@ min ago	Shell		分前
 hr ago	Shell		時間前
 d ago	Shell		日前
 Lock Screen	LockScreen		ロック画面
-Session locked	LockScreen		セッションはロックされています
-Unlock	LockScreen		ロック解除
-Press Enter to unlock	LockScreen		Enterキーでロック解除
-Caps Lock is on	LockScreen		Caps Lockがオンです
-Incorrect password. Try again in {sec}s.	LockScreen		パスワードが違います。{sec}秒後に再試行してください。
-Please wait {sec}s before trying again.	LockScreen		{sec}秒待ってから再試行してください。
-Unable to verify password right now.	LockScreen		現在パスワードを確認できません。
-Sleep	LockScreen		スリープ
-Restart	LockScreen		再起動
-Shut Down	LockScreen		シャットダウン
-Confirm Restart	LockScreen		再起動を確認
-Confirm Shut Down	LockScreen		シャットダウンを確認
