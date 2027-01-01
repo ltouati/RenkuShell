@@ -979,6 +979,15 @@ renku_shell_signal_venus_reload(void)
 		close(dir_fd);
 		return -1;
 	}
+	// Only signal gpu_microvm if capture_state.json is present: older
+	// gpu_microvm (< 0.1.55) does not install a SIGHUP handler and would
+	// terminate on SIGHUP (blanking the display).
+	struct stat cst;
+	if (fstatat(dir_fd, "capture_state.json", &cst, AT_SYMLINK_NOFOLLOW) != 0
+		|| !S_ISREG(cst.st_mode) || cst.st_uid != 0) {
+		close(dir_fd);
+		return -10;
+	}
 	int fd = openat(dir_fd, "gpu_microvm.pid",
 		O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 	close(dir_fd);
