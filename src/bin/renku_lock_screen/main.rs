@@ -18,6 +18,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+const B_BUSY: i32 = -2147483634;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let demo_preview = args.iter().any(|a| a == "--demo-preview");
@@ -27,33 +29,17 @@ fn main() -> ExitCode {
         .filter(|s| (1.0..=4.0).contains(s))
         .unwrap_or(1.0);
 
-    let locked_by_us = if !demo_preview {
-        match bridge::lock_session() {
-            Ok(()) => true,
-            Err(rc) => {
-                // B_BUSY (-2147483634): another LockScreen already owns the lock.
-                if rc == -2147483634 {
-                    return ExitCode::SUCCESS;
-                }
-                eprintln!(
-                    "renku-lock-screen: session lock failed ({rc}); refusing unguarded lock"
-                );
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        false
-    };
-
+    let locked_by_us = Arc::new(AtomicBool::new(false));
+    let exit_failed = Arc::new(AtomicBool::new(false));
     let unlocked_flag = Arc::new(AtomicBool::new(false));
+
+    let locked_for_app = locked_by_us.clone();
+    let failed_for_app = exit_failed.clone();
     let unlocked_for_app = unlocked_flag.clone();
 
     let platform = match gpui_renku::RenkuPlatform::new("application/x-vnd.RenkuOS-LockScreen") {
         Ok(p) => p,
         Err(err) => {
-            if locked_by_us {
-                let _ = bridge::unlock_session();
-            }
             eprintln!("renku-lock-screen: failed to initialize RenkuPlatform: {err}");
             return ExitCode::FAILURE;
         }
@@ -61,6 +47,28 @@ fn main() -> ExitCode {
 
     let app = Application::with_platform(platform);
     app.run(move |cx: &mut App| {
+        if !demo_preview {
+            // Must run after RenkuPlatform::new() has initialized BApplication (be_app).
+            match bridge::lock_session() {
+                Ok(()) => {
+                    locked_for_app.store(true, Ordering::Release);
+                }
+                Err(rc) if rc == B_BUSY => {
+                    // Another LockScreen instance already owns the session lock.
+                    cx.quit();
+                    return;
+                }
+                Err(rc) => {
+                    eprintln!(
+                        "renku-lock-screen: session lock failed ({rc}); refusing unguarded lock"
+                    );
+                    failed_for_app.store(true, Ordering::Release);
+                    cx.quit();
+                    return;
+                }
+            }
+        }
+
         let theme = HaikuTheme::from_system();
         let catalog = Catalog::from_system_locale();
         let desktop = bridge::query_desktop_layout(scale_factor);
@@ -90,8 +98,12 @@ fn main() -> ExitCode {
         .detach();
     });
 
-    if locked_by_us && unlocked_flag.load(Ordering::Acquire) {
+    if locked_by_us.load(Ordering::Acquire) && unlocked_flag.load(Ordering::Acquire) {
         let _ = bridge::unlock_session();
     }
-    ExitCode::SUCCESS
+    if exit_failed.load(Ordering::Acquire) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
