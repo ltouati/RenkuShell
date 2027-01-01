@@ -27,6 +27,7 @@
 #include <Messenger.h>
 #include <NetworkInterface.h>
 #include <NetworkRoster.h>
+#include <NodeMonitor.h>
 #include <OS.h>
 #include <Path.h>
 #include <PopUpMenu.h>
@@ -127,7 +128,10 @@ public:
 		fCachedControlTip("Control Center"),
 		fLastTipRefresh(0),
 		fTipThread(-1),
-		fTipInFlight(false)
+		fTipInFlight(false),
+		fWatchingVenus(false),
+		fLastDeniedAt(0),
+		fLastPromptTime(0)
 	{
 	}
 
@@ -144,7 +148,10 @@ public:
 		fCachedControlTip("Control Center"),
 		fLastTipRefresh(0),
 		fTipThread(-1),
-		fTipInFlight(false)
+		fTipInFlight(false),
+		fWatchingVenus(false),
+		fLastDeniedAt(0),
+		fLastPromptTime(0)
 	{
 	}
 
@@ -175,10 +182,12 @@ public:
 		SetViewColor(B_TRANSPARENT_COLOR);
 		SetLowColor(B_TRANSPARENT_COLOR);
 		_SubscribeNotifications(true);
+		_StartVenusCaptureWatch();
 	}
 
 	virtual void DetachedFromWindow()
 	{
+		_StopVenusCaptureWatch();
 		_SubscribeNotifications(false);
 		_JoinTipThread();
 		BView::DetachedFromWindow();
@@ -228,6 +237,9 @@ public:
 				SetViewColor(B_TRANSPARENT_COLOR);
 				Invalidate();
 				BView::MessageReceived(message);
+				break;
+			case B_NODE_MONITOR:
+				_CheckVenusDeniedRequest(false);
 				break;
 			case kMsgOpenControlCenter:
 				_LaunchApp("ControlCenter", NULL);
@@ -860,6 +872,147 @@ private:
 		menu->Go(screenWhere, true, true, true);
 	}
 
+	static bool _IsValidTrustedAppPath(const char* path)
+	{
+		if (path == NULL || path[0] != '/')
+			return false;
+		static const char* const kPrefixes[] = {
+			"/boot/system/apps/",
+			"/boot/system/non-packaged/apps/",
+			"/boot/home/config/apps/",
+			"/boot/home/config/non-packaged/apps/",
+		};
+		bool ok = false;
+		for (size_t i = 0; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); ++i) {
+			size_t plen = strlen(kPrefixes[i]);
+			if (strncmp(path, kPrefixes[i], plen) == 0 && path[plen] != '\0') {
+				ok = true;
+				break;
+			}
+		}
+		if (!ok)
+			return false;
+		if (strstr(path, "..") != NULL || strstr(path, "//") != NULL)
+			return false;
+		for (const char* p = path; *p != '\0'; ++p) {
+			unsigned char ch = static_cast<unsigned char>(*p);
+			if (ch < 0x20 || ch == 0x7F)
+				return false;
+		}
+		return true;
+	}
+
+	static bool _ReadNewestDeniedCapture(char* pathOut, size_t pathCap, uint64* atOut)
+	{
+		if (pathOut == NULL || pathCap < 2 || atOut == NULL)
+			return false;
+		pathOut[0] = '\0';
+		*atOut = 0;
+
+		int dirFd = open("/var/run/venus",
+			O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (dirFd < 0)
+			return false;
+		struct stat dst;
+		if (fstat(dirFd, &dst) != 0 || !S_ISDIR(dst.st_mode)
+			|| dst.st_uid != 0 || (dst.st_mode & 0022) != 0) {
+			close(dirFd);
+			return false;
+		}
+		int fd = openat(dirFd, "capture_state.json",
+			O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		close(dirFd);
+		if (fd < 0)
+			return false;
+		struct stat st;
+		if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)
+			|| st.st_uid != 0 || st.st_size <= 0 || st.st_size > 16384) {
+			close(fd);
+			return false;
+		}
+		char buf[16385];
+		ssize_t n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (n <= 0)
+			return false;
+		buf[n] = '\0';
+
+		const char* den = strstr(buf, "\"recent_denied\":[");
+		if (den == NULL)
+			return false;
+		const char* pKey = strstr(den, "\"path\":\"");
+		if (pKey == NULL)
+			return false;
+		pKey += 8;
+		size_t outIdx = 0;
+		while (*pKey != '\0' && *pKey != '"' && outIdx + 1 < pathCap) {
+			if (*pKey == '\\' && pKey[1] != '\0')
+				++pKey;
+			pathOut[outIdx++] = *pKey++;
+		}
+		if (*pKey != '"' || outIdx == 0)
+			return false;
+		pathOut[outIdx] = '\0';
+
+		const char* atKey = strstr(pKey, "\"at\":");
+		if (atKey == NULL)
+			return false;
+		atKey += 5;
+		*atOut = static_cast<uint64>(strtoull(atKey, NULL, 10));
+		return _IsValidTrustedAppPath(pathOut);
+	}
+
+	void _StartVenusCaptureWatch()
+	{
+		_CheckVenusDeniedRequest(true);
+		BEntry dirEntry("/var/run/venus", false);
+		if (dirEntry.InitCheck() == B_OK && dirEntry.IsDirectory()
+			&& dirEntry.GetNodeRef(&fVenusDirRef) == B_OK) {
+			if (watch_node(&fVenusDirRef, B_WATCH_DIRECTORY, this) == B_OK)
+				fWatchingVenus = true;
+		}
+	}
+
+	void _StopVenusCaptureWatch()
+	{
+		if (fWatchingVenus) {
+			stop_watching(this);
+			fWatchingVenus = false;
+		}
+	}
+
+	void _CheckVenusDeniedRequest(bool seedOnly)
+	{
+		char appPath[512];
+		uint64 atSec = 0;
+		if (!_ReadNewestDeniedCapture(appPath, sizeof(appPath), &atSec))
+			return;
+		if (seedOnly) {
+			fLastDeniedAt = atSec;
+			return;
+		}
+		if (atSec <= fLastDeniedAt)
+			return;
+		bigtime_t nowUs = system_time();
+		if (fLastPromptedApp == appPath
+			&& (nowUs - fLastPromptTime) < 30 * 1000 * 1000LL) {
+			fLastDeniedAt = atSec;
+			return;
+		}
+		fLastDeniedAt = atSec;
+		fLastPromptedApp.SetTo(appPath);
+		fLastPromptTime = nowUs;
+
+		BEntry prefEntry("/boot/system/preferences/Privacy", false);
+		entry_ref ref;
+		if (be_roster == NULL || prefEntry.InitCheck() != B_OK
+			|| !prefEntry.Exists() || prefEntry.GetRef(&ref) != B_OK) {
+			return;
+		}
+		const char* argv[3] = { "--prompt", "--app", appPath };
+		be_roster->Launch(&ref, 3, argv);
+	}
+
 	int32		fUnreadCount;
 	bool		fDnd;
 	int64		fDndUntil;
@@ -871,6 +1024,11 @@ private:
 	bigtime_t	fLastTipRefresh;
 	thread_id	fTipThread;
 	std::atomic<bool> fTipInFlight;
+	node_ref	fVenusDirRef;
+	bool		fWatchingVenus;
+	uint64		fLastDeniedAt;
+	BString		fLastPromptedApp;
+	bigtime_t	fLastPromptTime;
 };
 
 

@@ -72,6 +72,7 @@ jobs:
             src/bin/renku_control_center/main.rs \
             src/bin/renku_notification_center/main.rs \
             src/bin/renku_privacy/main.rs \
+            src/bin/renku_privacy/prompt.rs \
             src/bin/renku_privacy/view.rs \
             src/bin/renku_privacy/tests.rs \
             src/bin/renku-shell.rs \

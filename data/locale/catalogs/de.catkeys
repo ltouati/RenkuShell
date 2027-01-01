@@ -182,6 +182,11 @@ Access revoked	Shell		Zugriff entzogen
 Removed	Shell		Entfernt
 Could not read settings	Shell		Einstellungen konnten nicht gelesen werden
 Could not save settings	Shell		Einstellungen konnten nicht gespeichert werden
+"{app}" wants to capture and share your screen.	Shell		„{app}“ möchte Ihren Bildschirm aufnehmen und teilen.
+"{app}" wants to access {category}.	Shell		„{app}“ möchte auf {category} zugreifen.
+You can change this at any time in Privacy preferences.	Shell		Sie können dies jederzeit in den Datenschutzeinstellungen ändern.
+Privacy Settings…	Shell		Datenschutz öffnen…
+Don't Allow	Shell		Nicht erlauben
 min ago	Shell		Min.
 hr ago	Shell		Std.
 d ago	Shell		Tg.

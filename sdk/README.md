@@ -156,3 +156,12 @@ Preview a directory of plugins during development with:
 ```bash
 /boot/system/preferences/Privacy --privacy-plugins-dir /path/to/plugins
 ```
+
+### Triggering the Native Permission Popup
+
+Any daemon or application can prompt the user interactively with a native RenkuOS permission dialog (showing the app's HVIF icon, **Allow**, **Don't Allow**, and **Privacy Settings…**) via:
+
+- **Rust SDK:** `renku_shell_sdk::request_privacy_permission("microphone", "/boot/system/apps/WebPositive")` (returns `Ok(true)` if Allowed, `Ok(false)` if Denied).
+- **CLI:** `renku-shell --privacy-prompt /boot/system/apps/WebPositive microphone` (exits `0` if Allowed, `2` if Denied).
+
+For **Screen Sharing**, `RenkuShellTray` watches `/var/run/venus/capture_state.json` via zero-polling `watch_node` and automatically opens the prompt when an unauthorized application attempts capture.

@@ -154,6 +154,24 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Some("--privacy-prompt") => {
+            let Some(app_path) = args.get(1) else {
+                eprintln!("Usage: renku-shell --privacy-prompt <app-path> [category-id]");
+                return ExitCode::FAILURE;
+            };
+            let category = args
+                .get(2)
+                .map(|s| s.as_str())
+                .unwrap_or("screen-sharing");
+            match Command::new("/boot/system/preferences/Privacy")
+                .args(["--prompt", "--category", category, "--app", app_path])
+                .status()
+            {
+                Ok(st) if st.code() == Some(0) => ExitCode::SUCCESS,
+                Ok(st) if st.code() == Some(2) => ExitCode::from(2),
+                Ok(_) | Err(_) => ExitCode::FAILURE,
+            }
+        }
         Some("--privacy-list") => {
             let pol_path = args
                 .get(1)

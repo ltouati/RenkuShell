@@ -614,6 +614,28 @@ pub fn run_privacy_element<E: PrivacyElement>(element: E) {
     }
 }
 
+/// Shows the native RenkuOS Privacy permission popup asking the user whether
+/// `app_path` may access `category_id` (e.g., `"screen-sharing"` or a custom
+/// Privacy SDK category ID).
+///
+/// Returns `Ok(true)` if the user clicked **Allow** (exit code `0`),
+/// `Ok(false)` if the user clicked **Don't Allow** or dismissed (exit code `2`),
+/// or `Err(...)` if the prompt binary could not be launched or failed.
+pub fn request_privacy_permission(category_id: &str, app_path: &str) -> Result<bool, String> {
+    if category_id.is_empty() || app_path.is_empty() {
+        return Err("category_id and app_path must be non-empty".to_string());
+    }
+    let status = std::process::Command::new("/boot/system/preferences/Privacy")
+        .args(["--prompt", "--category", category_id, "--app", app_path])
+        .status()
+        .map_err(|e| format!("failed to launch Privacy prompt: {e}"))?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(2) => Ok(false),
+        other => Err(format!("Privacy prompt exited with unexpected status {other:?}")),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Notification Center Customization SDK
 // ---------------------------------------------------------------------------

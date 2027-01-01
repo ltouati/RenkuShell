@@ -182,6 +182,11 @@ Access revoked	Shell		アクセスを取り消しました
 Removed	Shell		削除しました
 Could not read settings	Shell		設定を読み込めませんでした
 Could not save settings	Shell		設定を保存できませんでした
+"{app}" wants to capture and share your screen.	Shell		「{app}」が画面の録画と共有を求めています。
+"{app}" wants to access {category}.	Shell		「{app}」が{category}へのアクセスを求めています。
+You can change this at any time in Privacy preferences.	Shell		プライバシー設定でいつでも変更できます。
+Privacy Settings…	Shell		プライバシー設定…
+Don't Allow	Shell		許可しない
 min ago	Shell		分前
 hr ago	Shell		時間前
 d ago	Shell		日前

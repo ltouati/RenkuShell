@@ -316,6 +316,16 @@ EOF
   e2e_kill_app "preferences/Privacy"
   wait "$PID" 2>/dev/null || true
 
+  # Verify native Privacy permission popup (--prompt) renders cleanly
+  /boot/system/preferences/Privacy --prompt --app /boot/system/apps/WebPositive --policy "$TMP_POL" < /dev/null > /tmp/privacy_prompt.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "preferences/Privacy" 15
+  sleep 2.0
+  e2e_screenshot privacy_permission_prompt
+  kill -0 "$PID"
+  e2e_kill_app "preferences/Privacy"
+  wait "$PID" 2>/dev/null || true
+
   rm -rf "$TMP_POL_DIR" "$PRIV_PLUG_DIR/e2e_mic"
 }
 

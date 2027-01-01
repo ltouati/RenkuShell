@@ -182,6 +182,11 @@ Access revoked	Shell		Access revoked
 Removed	Shell		Removed
 Could not read settings	Shell		Could not read settings
 Could not save settings	Shell		Could not save settings
+"{app}" wants to capture and share your screen.	Shell		"{app}" wants to capture and share your screen.
+"{app}" wants to access {category}.	Shell		"{app}" wants to access {category}.
+You can change this at any time in Privacy preferences.	Shell		You can change this at any time in Privacy preferences.
+Privacy Settings…	Shell		Privacy Settings…
+Don't Allow	Shell		Don't Allow
 min ago	Shell		min ago
 hr ago	Shell		hr ago
 d ago	Shell		d ago

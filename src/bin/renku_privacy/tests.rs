@@ -3,6 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+use crate::prompt::{
+    PROMPT_BASE_HEIGHT, PROMPT_BASE_WIDTH, PrivacyPromptConfig, PrivacyPromptView, PromptOutcome,
+};
 use crate::view::{BASE_WINDOW_HEIGHT, BASE_WINDOW_WIDTH, PrivacyConfig, PrivacyView};
 use gpui::{
     AppContext, Application, Bounds, KeyDownEvent, Keystroke, Modifiers, MouseButton,
@@ -563,5 +566,119 @@ fn sdk_privacy_plugin_category_switch_allow_revoke_and_remove() {
     });
 
     assert!(passed.get(), "SDK privacy plugin E2E did not finish");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn permission_prompt_allow_and_deny_persist_for_screen_sharing_and_sdk_plugin() {
+    let dir = temp_dir("prompt");
+    let policy_path = dir.join("screen_capture_policy.json");
+
+    // 1. Screen Sharing prompt -> click Allow -> outcome Allowed & persisted as allowed: true
+    let outcome1 = Rc::new(Cell::new(PromptOutcome::Denied));
+    let outcome1_app = outcome1.clone();
+    let pol1 = policy_path.clone();
+    Application::with_platform(RenkuPlatform::new_headless_software(10_000)).run(move |cx| {
+        let bounds = Bounds::centered(
+            None,
+            size(px(PROMPT_BASE_WIDTH), px(PROMPT_BASE_HEIGHT)),
+            cx,
+        );
+        let open = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    PrivacyPromptView::new(
+                        HaikuTheme::light(),
+                        Catalog::for_locale("en_US.UTF-8"),
+                        PrivacyPromptConfig {
+                            category_id: "screen-sharing".to_string(),
+                            app_path: "/boot/system/apps/WebPositive".to_string(),
+                            policy_path: pol1,
+                            plugin_dirs_override: Some(Vec::new()),
+                            launch_settings_on_link: false,
+                        },
+                        outcome1_app,
+                        window,
+                        cx,
+                    )
+                })
+            },
+        );
+        cx.spawn(async move |cx| {
+            let win = open.await.unwrap();
+            let handle: gpui::AnyWindowHandle = win.into();
+            settle_draw(cx, handle).await;
+            let allow_rect = win
+                .read_with(cx, |v, _| v.rect_of("prompt-allow"))
+                .unwrap()
+                .expect("prompt Allow button must exist");
+            click_rect(cx, handle, allow_rect);
+        })
+        .detach();
+    });
+    assert_eq!(outcome1.get(), PromptOutcome::Allowed);
+    assert!(
+        privacy::load_policy(&policy_path)
+            .unwrap()
+            .is_allowed("/boot/system/apps/WebPositive")
+    );
+
+    // 2. Screen Sharing prompt -> click Don't Allow -> outcome Denied & persisted as allowed: false
+    let outcome2 = Rc::new(Cell::new(PromptOutcome::Allowed));
+    let outcome2_app = outcome2.clone();
+    let pol2 = policy_path.clone();
+    Application::with_platform(RenkuPlatform::new_headless_software(10_000)).run(move |cx| {
+        let bounds = Bounds::centered(
+            None,
+            size(px(PROMPT_BASE_WIDTH), px(PROMPT_BASE_HEIGHT)),
+            cx,
+        );
+        let open = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    PrivacyPromptView::new(
+                        HaikuTheme::dark(),
+                        Catalog::for_locale("fr_FR.UTF-8"),
+                        PrivacyPromptConfig {
+                            category_id: "screen-sharing".to_string(),
+                            app_path: "/boot/system/apps/WebPositive".to_string(),
+                            policy_path: pol2,
+                            plugin_dirs_override: Some(Vec::new()),
+                            launch_settings_on_link: false,
+                        },
+                        outcome2_app,
+                        window,
+                        cx,
+                    )
+                })
+            },
+        );
+        cx.spawn(async move |cx| {
+            let win = open.await.unwrap();
+            let handle: gpui::AnyWindowHandle = win.into();
+            settle_draw(cx, handle).await;
+            let deny_rect = win
+                .read_with(cx, |v, _| v.rect_of("prompt-deny"))
+                .unwrap()
+                .expect("prompt Don't Allow button must exist");
+            click_rect(cx, handle, deny_rect);
+        })
+        .detach();
+    });
+    assert_eq!(outcome2.get(), PromptOutcome::Denied);
+    assert!(
+        !privacy::load_policy(&policy_path)
+            .unwrap()
+            .is_allowed("/boot/system/apps/WebPositive")
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
