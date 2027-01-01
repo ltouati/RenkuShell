@@ -14,7 +14,7 @@ mod view;
 use crate::view::{BASE_WINDOW_HEIGHT, BASE_WINDOW_WIDTH, PrivacyConfig, PrivacyView};
 use gpui::{
     App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowKind, WindowOptions,
-    px, size,
+    point, px, size,
 };
 use renku_kit::HaikuTheme;
 use renku_shell::bridge;
@@ -63,7 +63,12 @@ fn main() -> ExitCode {
         let win_w = (BASE_WINDOW_WIDTH * font_scale).round().min(max_w);
         let win_h = (BASE_WINDOW_HEIGHT * font_scale).round().min(max_h);
 
-        let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+        let origin_x = ((desktop.screen_width - win_w) * 0.5).max(24.0).round();
+        let origin_y = ((desktop.screen_height - win_h) * 0.45).max(40.0).round();
+        let bounds = Bounds::new(
+            point(px(origin_x), px(origin_y)),
+            size(px(win_w), px(win_h)),
+        );
         let title = catalog.tr("Privacy").to_string();
 
         let options = WindowOptions {

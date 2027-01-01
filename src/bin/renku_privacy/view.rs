@@ -35,7 +35,7 @@ use std::time::{Duration, SystemTime};
 
 type FileStamp = (Option<SystemTime>, u64, u64);
 
-pub const BASE_WINDOW_WIDTH: f32 = 660.0;
+pub const BASE_WINDOW_WIDTH: f32 = 700.0;
 pub const BASE_WINDOW_HEIGHT: f32 = 470.0;
 
 #[derive(Debug, Clone)]
@@ -567,7 +567,7 @@ impl Render for PrivacyView {
         let pad_win = (14.0 * font_scale).round();
         let gap_sm = (8.0 * font_scale).round();
         let gap_md = (12.0 * font_scale).round();
-        let sidebar_w = (176.0 * font_scale).round();
+        let sidebar_w = (212.0 * font_scale).round();
         let icon_px = (24.0 * font_scale).round();
         let icon_dim = (icon_px as u32).clamp(16, 48);
         let row_h = (m.plain_font * 3.8).round().max(46.0);
@@ -983,8 +983,10 @@ impl Render for PrivacyView {
 
         let mut list_inner = div()
             .w_full()
+            .h_full()
             .flex_1()
             .min_h(px(120.0))
+            .bg(rgb(doc_bg))
             .flex()
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _win, cx| {
                 let dy = match ev.delta {
