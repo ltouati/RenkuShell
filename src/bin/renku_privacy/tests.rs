@@ -813,7 +813,7 @@ fn global_protection_pause_requires_password_and_re_enables_cleanly() {
 
     let calls = Rc::new(std::cell::RefCell::new(Vec::<(bool, String)>::new()));
     let calls_handler = calls.clone();
-    let handler: Rc<dyn Fn(bool, &str) -> Result<(), String>> = Rc::new(move |enabled, pw| {
+    let handler: crate::view::SetEnabledOverrideFn = Rc::new(move |enabled, pw| {
         calls_handler.borrow_mut().push((enabled, pw.to_string()));
         if !enabled && pw != "secret" {
             return Err("Incorrect password.".to_string());
@@ -1011,9 +1011,11 @@ fn unsupported_os_hides_protection_active_and_shows_upgrade_banner() {
     let policy_path = dir.join("screen_capture_policy.json");
     let state_path = dir.join("capture_state.json");
 
-    let mut st = privacy::SystemPrivacyState::default();
-    st.supported = false;
-    st.enabled = false;
+    let st = privacy::SystemPrivacyState {
+        supported: false,
+        enabled: false,
+        ..Default::default()
+    };
 
     let platform = RenkuPlatform::new_headless_software(10_000);
     let passed = Rc::new(Cell::new(false));

@@ -36,6 +36,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 type FileStamp = (Option<SystemTime>, u64, u64);
+pub type SetEnabledOverrideFn = Rc<dyn Fn(bool, &str) -> Result<(), String>>;
 
 pub const BASE_WINDOW_WIDTH: f32 = 700.0;
 pub const BASE_WINDOW_HEIGHT: f32 = 470.0;
@@ -51,7 +52,7 @@ pub struct PrivacyConfig {
     pub show_not_installed_banner: bool,
     pub initial_capability: Option<PrivacyCapability>,
     pub system_state_override: Option<SystemPrivacyState>,
-    pub set_enabled_override: Option<Rc<dyn Fn(bool, &str) -> Result<(), String>>>,
+    pub set_enabled_override: Option<SetEnabledOverrideFn>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,12 +270,12 @@ impl PrivacyView {
         }
 
         if self.config.use_system_privacy {
-            if let Ok(next_state) = privacy::load_system_privacy_state() {
-                if next_state != self.system_state {
-                    self.system_state = next_state;
-                    self.sync_selection();
-                    changed = true;
-                }
+            if let Ok(next_state) = privacy::load_system_privacy_state()
+                && next_state != self.system_state
+            {
+                self.system_state = next_state;
+                self.sync_selection();
+                changed = true;
             }
             return changed;
         }
@@ -786,10 +787,10 @@ impl PrivacyView {
                 self.pause_password.ensure_caret_blink(false, cx);
                 self.pause_error = None;
                 self.system_state.enabled = false;
-                if self.config.system_state_override.is_none() {
-                    if let Ok(reloaded) = privacy::load_system_privacy_state() {
-                        self.system_state = reloaded;
-                    }
+                if self.config.system_state_override.is_none()
+                    && let Ok(reloaded) = privacy::load_system_privacy_state()
+                {
+                    self.system_state = reloaded;
                 }
                 self.feedback = Some(FeedbackBanner {
                     text: self.catalog.tr("Privacy protection paused").to_string(),
@@ -813,10 +814,10 @@ impl PrivacyView {
         match res {
             Ok(()) => {
                 self.system_state.enabled = true;
-                if self.config.system_state_override.is_none() {
-                    if let Ok(reloaded) = privacy::load_system_privacy_state() {
-                        self.system_state = reloaded;
-                    }
+                if self.config.system_state_override.is_none()
+                    && let Ok(reloaded) = privacy::load_system_privacy_state()
+                {
+                    self.system_state = reloaded;
                 }
                 self.feedback = Some(FeedbackBanner {
                     text: self.catalog.tr("Privacy protection enabled").to_string(),
