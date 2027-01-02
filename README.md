@@ -1,133 +1,101 @@
 # RenkuShell
 
-**Quick system controls, persistent notifications, and a Today calendar strip — one click or keyboard shortcut from your RenkuOS Deskbar.**
+[![CI](https://github.com/ltouati/RenkuShell/actions/workflows/ci.yml/badge.svg)](https://github.com/ltouati/RenkuShell/actions/workflows/ci.yml)
 
-![RenkuShell Control Center and Deskbar Tray](docs/screenshots/control-center-light.png)
+Quick system controls, persistent notifications, and app privacy permissions right from your RenkuOS Deskbar.
+
+![RenkuShell Control Center in Light mode anchored to Deskbar](docs/screenshots/control-center-light.png)
+
+| Control Center (Dark) | Live Notification Center |
+| :---: | :---: |
+| ![Control Center in Dark mode](docs/screenshots/control-center-dark.png) | ![Notification Center with grouped live notifications and filters](docs/screenshots/notification-center-live.png) |
+
+![Privacy preferences showing Screen Sharing and Microphone permissions in Dark mode](docs/screenshots/privacy-dark.png)
+
+## What it does
+
+- **Control Center:** Toggle Wi-Fi (with masked password entry, blinking caret, and `Alt+V` paste / `Alt+A` select-all), Bluetooth, Timed Do Not Disturb, Light/Dark/Auto appearance, Night Shift warmth, Sound output, Now Playing controls, Battery & Keep Awake, and custom tile layout.
+- **Notification Center:** View grouped live notifications with app icons, **All / Unread / Important** filters, per-app mute, group dismissal, Timed DND presets, and a collapsible **Today** calendar and widget strip.
+- **Privacy Preferences:** Review and toggle per-app Screen Sharing, Microphone, and plugin-provided privacy permissions from **Deskbar → Preferences → Privacy**, plus interactive on-demand permission prompts.
+- **Localized Deskbar tray:** Native twin-slider and bell tray icons with numeric unread badge, DND indicator, localized hover tooltips, and a right-click quick menu.
+- **Extensible SDK widgets & rules:** Add custom Control Center tiles, Today widgets, notification rules, or Privacy categories under `~/config/non-packaged/add-ons/RenkuShell/`.
+- **Event-driven & 5 languages:** Watches system updates without background polling (0 Hz idle) and adapts live across English, French, German, Spanish, and Japanese.
 
 ## Quick Start
 
-1. **Install the package** on RenkuOS (the package post-install hook automatically adds the Deskbar tray icons and persists them across reboots):
+1. **Install** the latest `.hpkg` from [GitHub Releases](https://github.com/ltouati/RenkuShell/releases) (the post-install hook adds the Deskbar tray icons automatically):
    ```bash
-   cp renku_shell-0.2.0-1-x86_64.hpkg /boot/system/packages/
+   pkgman install -y renku_shell-<version>-1-x86_64.hpkg
    ```
-2. **Optional — re-add the tray icon manually** if you previously removed it from Deskbar:
-   ```bash
-   renku-shell --install-tray
-   ```
-3. **Optional — register global keyboard shortcuts** (`Alt+Shift+C` Control Center, `Alt+Shift+N` Notification Center):
+2. **Optional — register global keyboard shortcuts** (`Alt+Shift+C` and `Alt+Shift+N`):
    ```bash
    renku-shell --install-shortcuts
    ```
-4. **Click the twin sliders** in Deskbar to open **Control Center**, or **click the bell** to open **Notification Center**.
+3. **Click the Deskbar sliders** for Control Center, **click the bell** for Notification Center, or open **Deskbar → Preferences → Privacy** for app permissions.
 
-> Press `Esc`, click outside, or click the tray icon again to dismiss either panel. Hover over either tray icon for a live status tooltip, or right-click for Timed Do Not Disturb presets, **Customize Control Center…**, **Open Plugins Folder**, or **Remove from Deskbar**.
+### Keyboard Shortcuts
 
----
-
-## What's Included
-
-| Surface | What It Does |
+| Shortcut | Action |
 | :--- | :--- |
-| **Control Center** (`RenkuControlCenter`) | **Wi-Fi** & **Bluetooth** sub-panes with animated scan progress, inline masked password prompt, IPv4/WPA/MAC details & Disconnect; **Timed Do Not Disturb** (`For 1 Hour`, `Until Evening`, `Until Turned Off`); **Display & Appearance** (`Light`/`Dark`/`Auto`, 5 WCAG-AA accent swatches, Night Shift `2000K`–`6500K` warmth slider, live resolution/Hz); **Sound Output** picker via `BMediaRoster`; **Now Playing** with clickable seek bar, album artwork & animated 6-bar equalizer; **Battery & Power** telemetry + **Keep Awake**; and **Customize Controls** layout editor |
-| **Notification Center** (`RenkuNotificationCenter`) | Live push auto-refresh while open, native HVIF source-app icons, click-to-launch/focus source apps, **All / Unread / Important / Muted** filter pills, per-group **Dismiss Group**, per-app **Mute / Unmute**, inline Timed DND presets, and a collapsible **Today** strip (localized 7-day calendar, live clock & SDK Today widgets) |
-| **Deskbar Tray** (`RenkuShellTray`) | Two native 3D BeOS HVIF icons (sliders + golden bell) with a crisp numeric unread badge (`1`–`9+`), DND prohibition slash, live hover tooltips, and a Timed DND context menu — with **0.0% idle CPU** |
+| `Alt+Shift+C` | Toggle Control Center (after `--install-shortcuts`) |
+| `Alt+Shift+N` | Toggle Notification Center (after `--install-shortcuts`) |
+| `Esc` | Go back from a sub-pane, cancel Wi-Fi password, or close panel |
+| `Enter` | Submit Wi-Fi password |
+| `Alt+V` / `Ctrl+V` | Paste into Wi-Fi password field |
+| `Alt+A` / `Ctrl+A` | Select all in Wi-Fi password field |
 
----
+<details>
+<summary><strong>Command-Line Options</strong></summary>
 
-## Screenshots
-
-| Control Center (Light) | Notification Center & Today Strip (Light) |
-| :---: | :---: |
-| ![Control Center Light](docs/screenshots/control-center-light.png) | ![Notification Center Light](docs/screenshots/notification-center-light.png) |
-
-| Control Center (Dark) | Notification Center (Dark) |
-| :---: | :---: |
-| ![Control Center Dark](docs/screenshots/control-center-dark.png) | ![Notification Center Dark](docs/screenshots/notification-center-dark.png) |
-
-| Deskbar Tray — Numeric Unread Badge (Light) | Deskbar Tray — Unread Badge (Dark) |
-| :---: | :---: |
-| ![Deskbar Tray Unread Badge Light](docs/screenshots/tray-light-unread.png) | ![Deskbar Tray Unread Badge Dark](docs/screenshots/tray-dark-dnd.png) |
-
-![Notification Center in French](docs/screenshots/notification-center-fr.png)
-*Automatic localization across English, French, German, Spanish, and Japanese (including locale-aware Monday/Sunday week starts), anchored cleanly to Bottom, Top-Right, and Top-Left Deskbar layouts.*
-
----
-
-## Highlights
-
-- **Native compositor drop shadows & Deskbar-aware anchoring:** Both popovers cast soft Gaussian `app_server` drop shadows (`WindowFlags::SHADOW` / `B_BORDERED_WINDOW_LOOK`), anchor cleanly 8 px from Deskbar in Bottom, Top-Right, Top-Left, and Top layouts, and scale automatically with the system font size.
-- **Zero-polling efficiency:** Both popovers and the Deskbar tray stay at **0.0% idle CPU** — live updates flow over `notification_server` push subscriptions.
-- **Native Light & Dark themes:** Adapts live to RenkuOS Light, Dark, and Automatic appearance changes across all 5 WCAG-AA accent presets.
-- **Extensible SDK:** Drop custom Control Center widgets, Today widgets, declarative JSON notification rules, or executable customizers into `~/config/non-packaged/add-ons/RenkuShell/`.
-
----
-
-## Developer
-
-Built in Rust with **GPUI (`gpui.rs`)** via [`ltouati/renku-gpui`](https://github.com/ltouati/renku-gpui) (`renku-kit` + Blade/Vulkan) plus a small native C++ Deskbar replicant (`RenkuShellTray`) and Haiku Kit bridge.
-
-### Architecture & Key Paths
-
-| Path | Responsibility |
-| :--- | :--- |
-| `src/anchor.rs` | Pure Deskbar-aware popover & drawer geometry solver for all 6 `deskbar_location` positions and shared `WindowFlags::SHADOW` native drop-shadow flags |
-| `src/devices.rs` | Wi-Fi mesh SSID deduplication, Bluetooth device classification, audio output sorting, and scan progress curve |
-| `src/equalizer.rs` | Pure 6-bar rounded-pill animated equalizer geometry for active media playback |
-| `src/layout.rs` | Timed Do Not Disturb deadline computation and Control Center `layout.json` section ordering/visibility |
-| `src/live_sync.rs` | Deterministic live-update reconciliation engine, active-drag slider guards, and SDK widget refresh scheduling |
-| `src/notifications.rs` | Grouping, `+N more` collapse/expand state, `All`/`Unread`/`Important` filtering, app-key & launch resolution, relative timestamps |
-| `src/today.rs` | Pure Howard Hinnant civil-date 7-day Today calendar & clock model with locale-aware week start |
-| `src/plugins.rs` | Timeout-bounded, permission-checked SDK host for Control Center widgets, Today widgets, JSON rules & notification customizers |
-| `src/shortcuts.rs` | Global shortcut definitions (`Alt+Shift+C`, `Alt+Shift+N`) and native `shortcuts_settings` registration |
-| `src/status.rs` | System status model, kernel-path sanitization, Night Shift Kelvin mapping, ACPI battery telemetry, WCAG AA contrast guard |
-| `src/icons.rs` | Pure-Rust 4×4 supersampled anti-aliased vector icons cached in `renku-kit` |
-| `src/instance.rs` | Hardened `0600`/`O_NOFOLLOW` single-instance toggle & mutually exclusive sibling dismissal |
-| `src/i18n.rs`, `data/locale/catalogs/*.catkeys` | Haiku `.catkeys` catalog loader (`en`, `fr`, `de`, `es`, `ja`) |
-| `cpp/renku_shell_bridge.cpp`, `src/bridge.rs` | Native bridge to `notification_server` (incl. `BLooper` live observer), `BScreen`, Night Shift LUT, `BMediaRoster`, `BNodeInfo` HVIF icons, ACPI battery, `BNetworkDevice`, `Bluetooth::LocalDevice`, `shortcuts_settings`, and `BDeskbar` |
-| `tray/RenkuShellTray.cpp` | Native transparent `BView` Deskbar replicant exporting `instantiate_deskbar_item` and `RenkuShellTrayView::Instantiate` |
-| `src/bin/renku-control-center.rs`, `src/bin/renku-notification-center.rs`, `src/bin/renku-shell.rs` | GPUI Control Center, GPUI Notification Center, and `renku-shell` CLI |
-| `scripts/generate-icons.py`, `scripts/build-hpkg.sh`, `packaging/` | Original MIT HVIF `.rdef` generator and standalone `.hpkg` builder |
-
-### Build, Test & Package
+The package installs `/boot/system/apps/ControlCenter`, `/boot/system/apps/NotificationCenter`, `/boot/system/preferences/Privacy`, `/boot/system/add-ons/RenkuShell/RenkuShellTray`, and `/boot/system/bin/renku-shell`.
 
 ```bash
-# 1. Host unit tests & strict Clippy (main crate + SDK)
+renku-shell [command]
+```
+
+| Command | Description |
+| :--- | :--- |
+| `--install-tray [path]` | Install `RenkuShellTray` into Deskbar |
+| `--remove-tray` | Remove `RenkuShellTray` from Deskbar |
+| `--install-shortcuts` | Register `Alt+Shift+C` and `Alt+Shift+N` in `shortcuts_settings` |
+| `--appearance <light\|dark\|auto>` | Switch RenkuOS appearance mode live |
+| `--control-center` / `--notification-center` / `--privacy` | Launch or toggle the corresponding surface |
+| `--privacy-prompt <app> [category]` | Show an interactive permission prompt for an application |
+| `--privacy-list` / `--privacy-allow` / `--privacy-revoke` / `--privacy-remove` | Inspect or update privacy policy entries |
+| `--sdk-dirs` / `--list-plugins` | List SDK add-on directories and discovered plugins |
+| `--test-notification [group title body]` | Send a test notification |
+
+`ControlCenter`, `NotificationCenter`, and `Privacy` also accept `-h` / `--help` (plus `--pane=<name>` / `--keep-open` on ControlCenter, `--preview-sample` on NotificationCenter, and `--policy` / `--state` / `--prompt` on Privacy).
+
+</details>
+
+<details>
+<summary><strong>Building from Source</strong></summary>
+
+```bash
+# Host unit tests & Clippy (main crate + SDK)
 cargo test --target x86_64-unknown-linux-gnu
 cargo test --manifest-path sdk/renku-shell-sdk/Cargo.toml --target x86_64-unknown-linux-gnu
 cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 
-# 2. Cross-compile release binaries for RenkuOS (x86_64-unknown-haiku)
-#    Requires RenkuOS x86_64 sysroot + nightly-2026-11-03 (rust-src)
+# Cross-compile for RenkuOS x86_64
 cargo build -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku
 
-# 3. Cross-compile RenkuShellTray add-on and build dist/renku_shell-0.2.0-1-x86_64.hpkg
-VERSION=0.2.0 ./scripts/build-hpkg.sh
+# Build RenkuShellTray add-on and dist/renku_shell-<version>-1-x86_64.hpkg
+VERSION=0.1.0 ./scripts/build-hpkg.sh
 ```
 
-### CLI Reference
+</details>
 
-```text
-Usage: renku-shell [command]
-  --install-tray [path]                 Install RenkuShellTray into Deskbar
-  --remove-tray                         Remove RenkuShellTray from Deskbar
-  --install-shortcuts                   Register Alt+Shift+C and Alt+Shift+N in shortcuts_settings
-  --appearance <light|dark|auto>        Switch RenkuOS appearance mode live
-  --control-center                      Toggle Control Center popover
-  --notification-center                 Toggle Notification Center drawer
-  --sdk-dirs                            Print Control Center, Today & Notification SDK directories
-  --list-plugins                        List discovered Control Center/Today widgets, customizers & rules
-  --test-notification [group title body] Send a test notification via notification_server
-```
+<details>
+<summary><strong>Architecture, SDK & Privacy/Security</strong></summary>
 
-### Extending RenkuShell (SDK)
+- **GPUI + native Deskbar replicant:** Built in Rust with `#![forbid(unsafe_code)]` on GPUI (`renku-gpui` / `renku-kit`), paired with a lightweight C++ Deskbar replicant (`tray/RenkuShellTray.cpp`) and Haiku Kit bridge (`cpp/renku_shell_bridge.cpp`).
+- **Event-driven updates:** Live notification updates and tray badge changes use `notification_server` push subscriptions and file/IPC watchers rather than background polling.
+- **Hardened boundaries:** Single-instance toggles use `0600` / `O_NOFOLLOW` lock files, tray add-on paths are validated against trusted directories and ownership/permission checks, Wi-Fi passwords are zeroized on cancel/submit, and SDK plugins run under strict timeouts and permission checks.
+- **SDK:** See [sdk/README.md](sdk/README.md) and [sdk/examples/](sdk/examples/) for the zero-dependency Rust SDK (`sdk/renku-shell-sdk`) and JSON/CLI extension protocol.
 
-RenkuShell ships a zero-dependency Rust SDK (`sdk/renku-shell-sdk`) and language-agnostic JSON/CLI protocol for adding custom **Control Center widgets** (`toggle`, `action`, `meter`, `slider`), **Notification Center Today widgets**, and **Notification Center customizers** (declarative `.json` rules or executable plugins with custom accents, badges, icons, pinning, filtering, and inline action buttons). See [sdk/README.md](sdk/README.md) and [sdk/examples/](sdk/examples/).
-
-Optional OS backends (gracefully degrades when running on older builds):
-- **Persistent notification history, unread badge, timed DND & per-app muting:** `notification_server` history IPC (`ltouati/Source#4`).
-- **Night Shift display tint:** `app_server` gamma LUT API (`ltouati/Source#5`).
-
----
+</details>
 
 ## License
 
