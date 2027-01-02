@@ -9,6 +9,8 @@
 
 use crate::bridge;
 use crate::i18n::Catalog;
+pub use crate::privacy_ffi::{PrivacyCapability, PrivacyDecision};
+use crate::privacy_ffi;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Read, Write};
@@ -120,6 +122,266 @@ pub fn is_valid_app_path(path: &str) -> bool {
         }
     }
     true
+}
+
+/// Validates a canonical executable path issued by `privacy_server` (may live
+/// under `/boot/system/apps/`, `/boot/system/bin/`, `/boot/home/...`, etc.).
+pub fn is_valid_system_app_path(path: &str) -> bool {
+    if path.is_empty() || path.len() >= MAX_PATH_LEN {
+        return false;
+    }
+    if !path.starts_with('/') || path.ends_with('/') {
+        return false;
+    }
+    if path.bytes().any(|b| b < 0x20 || b == 0x7F) || path.contains("//") {
+        return false;
+    }
+    for seg in path[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+/// Persistent per-(app, capability) entry returned by `privacy_server`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemPrivacyEntry {
+    pub path: String,
+    pub sha256: String,
+    pub capability: PrivacyCapability,
+    pub allowed: bool,
+    pub updated_at: u64,
+}
+
+/// Live active capture/access session returned by `privacy_server`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemActiveSession {
+    pub session_id: u64,
+    pub team: i32,
+    pub path: String,
+    pub capability: PrivacyCapability,
+    pub since: u64,
+}
+
+/// Recently denied request returned by `privacy_server`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemDeniedRequest {
+    pub team: i32,
+    pub path: String,
+    pub capability: PrivacyCapability,
+    pub hash_changed: bool,
+    pub at: u64,
+}
+
+/// Snapshot of system-wide `privacy_server` state across all 4 capabilities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemPrivacyState {
+    pub supported: bool,
+    pub enabled: bool,
+    pub entries: Vec<SystemPrivacyEntry>,
+    pub active: Vec<SystemActiveSession>,
+    pub recent_denied: Vec<SystemDeniedRequest>,
+}
+
+impl Default for SystemPrivacyState {
+    fn default() -> Self {
+        Self {
+            supported: true,
+            enabled: true,
+            entries: Vec::new(),
+            active: Vec::new(),
+            recent_denied: Vec::new(),
+        }
+    }
+}
+
+impl SystemPrivacyState {
+    pub fn entries_for(&self, cap: PrivacyCapability) -> Vec<&SystemPrivacyEntry> {
+        let mut out: Vec<&SystemPrivacyEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.capability == cap)
+            .collect();
+        out.sort_by(|a, b| {
+            let na = display_name_for_path(&a.path).to_ascii_lowercase();
+            let nb = display_name_for_path(&b.path).to_ascii_lowercase();
+            na.cmp(&nb).then_with(|| a.path.cmp(&b.path))
+        });
+        out
+    }
+
+    pub fn is_allowed(&self, cap: PrivacyCapability, path: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.capability == cap && e.path == path && e.allowed)
+    }
+
+    pub fn allowed_count_for(&self, cap: PrivacyCapability) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.capability == cap && e.allowed)
+            .count()
+    }
+
+    pub fn is_active(&self, cap: PrivacyCapability, path: &str) -> bool {
+        self.active
+            .iter()
+            .any(|a| a.capability == cap && a.path == path)
+    }
+
+    pub fn pending_denied_for(&self, cap: PrivacyCapability) -> Vec<&SystemDeniedRequest> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for req in self.recent_denied.iter().rev() {
+            if req.capability != cap {
+                continue;
+            }
+            let already_decided = self
+                .entries
+                .iter()
+                .any(|e| e.capability == cap && e.path == req.path);
+            if !req.hash_changed && already_decided {
+                continue;
+            }
+            if seen.insert(req.path.as_str()) {
+                out.push(req);
+            }
+        }
+        out
+    }
+}
+
+/// Parses `privacy_list_state_json()` output from `privacy_server`.
+pub fn parse_system_state_json(raw: &str) -> Result<SystemPrivacyState, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid privacy_server JSON: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "privacy_server state root must be an object".to_string())?;
+    let ver = obj
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "privacy_server state missing integer 'version'".to_string())?;
+    if ver != u64::from(POLICY_VERSION) {
+        return Err(format!("unsupported privacy_server state version: {ver}"));
+    }
+
+    let mut state = SystemPrivacyState::default();
+    if let Some(supported) = obj.get("supported").and_then(|v| v.as_bool()) {
+        state.supported = supported;
+    }
+    if let Some(enabled) = obj.get("enabled").and_then(|v| v.as_bool()) {
+        state.enabled = enabled;
+    }
+    if !state.supported {
+        state.enabled = false;
+    }
+
+    if let Some(arr) = obj.get("entries").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(e) = item.as_object() else { continue };
+            let Some(path) = e.get("path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !is_valid_system_app_path(path) {
+                continue;
+            }
+            let Some(cap_str) = e.get("capability").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(cap) = PrivacyCapability::from_wire_or_category(cap_str) else {
+                continue;
+            };
+            let Some(allowed) = e.get("allowed").and_then(|v| v.as_bool()) else {
+                continue;
+            };
+            let sha256 = e
+                .get("sha256")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let updated_at = e.get("updated_at").and_then(|v| v.as_u64()).unwrap_or(0);
+            state.entries.push(SystemPrivacyEntry {
+                path: path.to_string(),
+                sha256,
+                capability: cap,
+                allowed,
+                updated_at,
+            });
+        }
+    }
+
+    if let Some(arr) = obj.get("active").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(a) = item.as_object() else { continue };
+            let Some(path) = a.get("path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !is_valid_system_app_path(path) {
+                continue;
+            }
+            let Some(cap_str) = a.get("capability").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(cap) = PrivacyCapability::from_wire_or_category(cap_str) else {
+                continue;
+            };
+            let session_id = a
+                .get("session_id")
+                .or_else(|| a.get("id"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let team = a.get("team").and_then(|v| v.as_i64()).unwrap_or(-1) as i32;
+            let since = a.get("since").and_then(|v| v.as_u64()).unwrap_or(0);
+            state.active.push(SystemActiveSession {
+                session_id,
+                team,
+                path: path.to_string(),
+                capability: cap,
+                since,
+            });
+        }
+    }
+
+    if let Some(arr) = obj.get("recent_denied").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(d) = item.as_object() else { continue };
+            let Some(path) = d.get("path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !is_valid_system_app_path(path) {
+                continue;
+            }
+            let Some(cap_str) = d.get("capability").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(cap) = PrivacyCapability::from_wire_or_category(cap_str) else {
+                continue;
+            };
+            let team = d.get("team").and_then(|v| v.as_i64()).unwrap_or(-1) as i32;
+            let hash_changed = d
+                .get("hash_changed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let at = d.get("at").and_then(|v| v.as_u64()).unwrap_or(0);
+            state.recent_denied.push(SystemDeniedRequest {
+                team,
+                path: path.to_string(),
+                capability: cap,
+                hash_changed,
+                at,
+            });
+        }
+    }
+
+    Ok(state)
+}
+
+/// Fetches the current snapshot from `privacy_server` via `libprivacy.so`.
+pub fn load_system_privacy_state() -> Result<SystemPrivacyState, String> {
+    let raw = privacy_ffi::list_state_json()?;
+    parse_system_state_json(&raw)
 }
 
 /// Extracts a clean human-readable application name from its executable path.
@@ -911,5 +1173,75 @@ mod tests {
         let reloaded = load_policy(&pol_path).unwrap();
         assert!(!reloaded.is_allowed("/boot/system/apps/Cast"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_privacy_state_parses_all_four_capabilities_and_hash_changed() {
+        assert_eq!(
+            PrivacyCapability::from_wire_or_category("screen_recording"),
+            Some(PrivacyCapability::ScreenRecording)
+        );
+        assert_eq!(
+            PrivacyCapability::from_wire_or_category("screen-sharing"),
+            Some(PrivacyCapability::ScreenRecording)
+        );
+        assert_eq!(
+            PrivacyCapability::from_wire_or_category("microphone"),
+            Some(PrivacyCapability::Microphone)
+        );
+        assert_eq!(
+            PrivacyCapability::from_wire_or_category("camera"),
+            Some(PrivacyCapability::Camera)
+        );
+        assert_eq!(
+            PrivacyCapability::from_wire_or_category("clipboard_monitor"),
+            Some(PrivacyCapability::ClipboardMonitor)
+        );
+        assert!(is_valid_system_app_path("/boot/system/bin/rsl-gui"));
+        assert!(!is_valid_system_app_path("/boot/system/../etc/passwd"));
+
+        let json = r#"{
+            "version": 1,
+            "entries": [
+                {"path":"/boot/system/apps/Capture","sha256":"abc","capability":"screen_recording","allowed":true,"updated_at":100},
+                {"path":"/boot/system/apps/SoundRecorder","sha256":"def","capability":"microphone","allowed":true,"updated_at":101},
+                {"path":"/boot/system/apps/CodyCam","sha256":"ghi","capability":"camera","allowed":false,"updated_at":102},
+                {"path":"/boot/system/apps/Clipboard","sha256":"jkl","capability":"clipboard_monitor","allowed":true,"updated_at":103}
+            ],
+            "active": [
+                {"session_id":7,"team":42,"path":"/boot/system/apps/Capture","capability":"screen_recording","since":105}
+            ],
+            "recent_denied": [
+                {"team":99,"path":"/boot/system/apps/CodyCam","capability":"camera","hash_changed":true,"at":110},
+                {"team":42,"path":"/boot/system/apps/Capture","capability":"screen_recording","hash_changed":false,"at":100}
+            ]
+        }"#;
+        let state = parse_system_state_json(json).unwrap();
+        assert!(state.supported, "omitted supported flag must default to true");
+        assert!(state.enabled, "omitted enabled flag must default to true");
+        assert_eq!(state.allowed_count_for(PrivacyCapability::ScreenRecording), 1);
+
+        let paused = parse_system_state_json(r#"{"version":1,"supported":true,"enabled":false,"entries":[],"active":[],"recent_denied":[]}"#).unwrap();
+        assert!(paused.supported);
+        assert!(!paused.enabled);
+        let unsupported = parse_system_state_json(r#"{"version":1,"supported":false,"enabled":false,"entries":[],"active":[],"recent_denied":[]}"#).unwrap();
+        assert!(!unsupported.supported);
+        assert!(!unsupported.enabled);
+        let active = parse_system_state_json(r#"{"version":1,"supported":true,"enabled":true,"entries":[],"active":[],"recent_denied":[]}"#).unwrap();
+        assert!(active.supported);
+        assert!(active.enabled);
+        assert_eq!(state.allowed_count_for(PrivacyCapability::Microphone), 1);
+        assert_eq!(state.allowed_count_for(PrivacyCapability::Camera), 0);
+        assert_eq!(state.allowed_count_for(PrivacyCapability::ClipboardMonitor), 1);
+        assert!(state.is_active(PrivacyCapability::ScreenRecording, "/boot/system/apps/Capture"));
+        assert!(!state.is_active(PrivacyCapability::Microphone, "/boot/system/apps/Capture"));
+
+        // Allowed app without hash_changed is filtered from pending_denied;
+        // denied/hash_changed app stays visible.
+        assert!(state.pending_denied_for(PrivacyCapability::ScreenRecording).is_empty());
+        let cam_denied = state.pending_denied_for(PrivacyCapability::Camera);
+        assert_eq!(cam_denied.len(), 1);
+        assert!(cam_denied[0].hash_changed);
+        assert_eq!(cam_denied[0].path, "/boot/system/apps/CodyCam");
     }
 }

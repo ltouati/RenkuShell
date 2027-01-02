@@ -201,3 +201,40 @@ Ethernet Connected	Shell		イーサネット接続済み
 All caught up	Shell		すべて確認済み
 unread notification	Shell		件の未読通知
 unread notifications	Shell		件の未読通知
+Screen Recording	Privacy		画面収録
+Microphone	Privacy		マイク
+Camera	Privacy		カメラ
+Allow Once	Privacy		1回だけ許可
+Access denied	Privacy		アクセスが拒否されました
+Privacy protection paused	Privacy		プライバシー保護を一時停止中
+Privacy protection enabled	Privacy		プライバシー保護が有効になりました
+Choose which applications can capture and record your screen.	Privacy		画面のキャプチャと録画を許可するアプリケーションを選択してください。
+Choose which applications can access your microphone.	Privacy		マイクへのアクセスを許可するアプリケーションを選択してください。
+In use	Privacy		使用中
+Choose which applications can access your camera.	Privacy		カメラへのアクセスを許可するアプリケーションを選択してください。
+Choose which applications can monitor your clipboard in the background.	Privacy		バックグラウンドでクリップボードの監視を許可するアプリケーションを選択してください。
+Watching	Privacy		監視中
+Pause…	Privacy		一時停止…
+Protection Active	Privacy		保護が有効
+System update required for privacy protection	Privacy		プライバシー保護にはシステムアップデートが必要です
+Update RenkuOS to enable per-app privacy controls.	Privacy		アプリごとのプライバシー制御を有効にするには RenkuOS を更新してください。
+Enable Protection	Privacy		保護を有効にする
+Privacy protection is paused	Privacy		プライバシー保護が一時停止されています
+Applications can access your screen, microphone, camera, and clipboard without asking.	Privacy		アプリケーションは確認なしで画面、マイク、カメラ、クリップボードにアクセスできます。
+System privacy protection is not installed	Privacy		システムプライバシー保護がインストールされていません
+Applications run freely without permission prompts. Install Renku Privacy from HaikuDepot to enable per-app controls.	Privacy		アプリケーションは許可を求めずに動作します。アプリごとの制御を有効にするには HaikuDepot から Renku Privacy をインストールしてください。
+Binary changed	Privacy		アプリが変更されました
+Privacy controls require a system update	Privacy		プライバシー制御にはシステムアップデートが必要です
+Password	Privacy		パスワード
+Pause Protection	Privacy		保護を一時停止
+Pause Privacy Protection?	Privacy		プライバシー保護を一時停止しますか？
+Enter your password to temporarily pause privacy protection.	Privacy		プライバシー保護を一時停止するにはパスワードを入力してください。
+Select an installed application to allow screen recording.	Privacy		画面収録を許可するインストール済みアプリケーションを選択してください。
+Select an installed application to allow microphone access.	Privacy		マイクへのアクセスを許可するインストール済みアプリケーションを選択してください。
+Select an installed application to allow camera access.	Privacy		カメラへのアクセスを許可するインストール済みアプリケーションを選択してください。
+Select an installed application to allow clipboard monitoring.	Privacy		クリップボードの監視を許可するインストール済みアプリケーションを選択してください。
+Select an installed application to grant access.	Privacy		アクセスを許可するインストール済みアプリケーションを選択してください。
+"{app}" wants to access your microphone.	Privacy		「{app}」がマイクへのアクセスを求めています。
+"{app}" wants to access your camera.	Privacy		「{app}」がカメラへのアクセスを求めています。
+"{app}" wants to monitor your clipboard.	Privacy		「{app}」がクリップボードの監視を求めています。
+"{app}" has changed since you last allowed it. Review before granting access.	Privacy		「{app}」は前回の許可以降に変更されています。アクセスを許可する前に確認してください。

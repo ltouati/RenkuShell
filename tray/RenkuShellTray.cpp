@@ -29,6 +29,7 @@
 #include <NetworkRoster.h>
 #include <NodeMonitor.h>
 #include <OS.h>
+#include <fs_info.h>
 #include <Path.h>
 #include <PopUpMenu.h>
 #include <Roster.h>
@@ -38,6 +39,7 @@
 
 #include <atomic>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -110,6 +112,10 @@ static const uint32 kMsgDndOff = 'rsdo';
 static const uint32 kMsgOpenPluginsFolder = 'rspl';
 static const uint32 kMsgRemoveFromDeskbar = 'rsrm';
 static const uint32 kMsgControlTipReady = 'rstp';
+static const uint32 kMsgPrivacyActiveUpdated = 'rspv';
+static const uint32 kMsgOpenPrivacyPrefs = 'rspp';
+
+static const uint32 kPrivacyEventMaskActiveChanged = (1U << 1);
 
 static const bigtime_t kTrayIpcTimeout = 50000; // 50 ms bounded non-blocking timeout
 
@@ -396,6 +402,10 @@ public:
 		fLastTipRefresh(0),
 		fTipThread(-1),
 		fTipInFlight(false),
+		fPrivacyPort(-1),
+		fPrivacyThread(-1),
+		fPrivacyStop(false),
+		fPrivacyActiveMask(0),
 		fWatchingVenus(false),
 		fLastDeniedAt(0),
 		fLastPromptTime(0)
@@ -416,6 +426,10 @@ public:
 		fLastTipRefresh(0),
 		fTipThread(-1),
 		fTipInFlight(false),
+		fPrivacyPort(-1),
+		fPrivacyThread(-1),
+		fPrivacyStop(false),
+		fPrivacyActiveMask(0),
 		fWatchingVenus(false),
 		fLastDeniedAt(0),
 		fLastPromptTime(0)
@@ -424,6 +438,7 @@ public:
 
 	virtual ~RenkuShellTrayView()
 	{
+		_StopPrivacyMonitor();
 		_JoinTipThread();
 		delete fControlIcon;
 		delete fNotifIcon;
@@ -449,12 +464,14 @@ public:
 		SetViewColor(B_TRANSPARENT_COLOR);
 		SetLowColor(B_TRANSPARENT_COLOR);
 		_SubscribeNotifications(true);
+		_StartPrivacyMonitor();
 		_StartVenusCaptureWatch();
 	}
 
 	virtual void DetachedFromWindow()
 	{
 		_StopVenusCaptureWatch();
+		_StopPrivacyMonitor();
 		_SubscribeNotifications(false);
 		_JoinTipThread();
 		BView::DetachedFromWindow();
@@ -496,10 +513,28 @@ public:
 					fCachedControlTip.SetTo(tipText);
 					fLastTipRefresh = system_time();
 					if (fHoverHalf == 1)
-						SetToolTip(fCachedControlTip.String());
+						_ApplyControlToolTip();
 				}
 				break;
 			}
+			case kMsgPrivacyActiveUpdated:
+			{
+				uint32 nextMask = 0;
+				const char* summary = NULL;
+				if (message->FindUInt32("mask", &nextMask) == B_OK)
+					fPrivacyActiveMask = nextMask;
+				if (message->FindString("summary", &summary) == B_OK && summary != NULL)
+					fPrivacyActiveSummary.SetTo(summary);
+				else
+					fPrivacyActiveSummary.Truncate(0);
+				if (fHoverHalf == 1)
+					_ApplyControlToolTip();
+				Invalidate();
+				break;
+			}
+			case kMsgOpenPrivacyPrefs:
+				_LaunchPreflet("Privacy");
+				break;
 			case B_COLORS_UPDATED:
 				SetViewColor(B_TRANSPARENT_COLOR);
 				Invalidate();
@@ -619,6 +654,8 @@ public:
 				floorf((leftRect.left + leftRect.right + 1.0f - iconPx) * 0.5f),
 				floorf((leftRect.top + leftRect.bottom + 1.0f - iconPx) * 0.5f));
 			DrawBitmap(fControlIcon, pos);
+			_DrawPrivacyDots(BRect(pos.x, pos.y,
+				pos.x + iconPx - 1.0f, pos.y + iconPx - 1.0f));
 		}
 
 		// Right icon: Notification Center (3D BeOS golden bell HVIF)
@@ -923,7 +960,7 @@ private:
 			fLastTipRefresh = 0;
 		}
 		if (hoverHalf == 1) {
-			SetToolTip(fCachedControlTip.String());
+			_ApplyControlToolTip();
 			_TriggerAsyncControlTipRefresh();
 		} else if (hoverHalf == 2) {
 			BString tip(fCatalog.Tr("Notification Center"));
@@ -1135,6 +1172,7 @@ private:
 		menu->SetAsyncAutoDestruct(true);
 		_AddMenuItem(menu, fCatalog.Tr("Control Center"), kMsgOpenControlCenter);
 		_AddMenuItem(menu, fCatalog.Tr("Notification Center"), kMsgOpenNotificationCenter);
+		_AddMenuItem(menu, fCatalog.Tr("Privacy Preferences…"), kMsgOpenPrivacyPrefs);
 		_AddMenuItem(menu, fCatalog.Tr("Lock Screen"), kMsgOpenLockScreen);
 		_AddMenuItem(menu, fCatalog.Tr("Customize Control Center…"), kMsgCustomizeControls);
 		menu->AddSeparatorItem();
@@ -1249,6 +1287,308 @@ private:
 		return _IsValidTrustedAppPath(pathOut);
 	}
 
+	void _ApplyControlToolTip()
+	{
+		if (fPrivacyActiveSummary.Length() > 0) {
+			BString combined(fCachedControlTip);
+			combined << "\n" << fPrivacyActiveSummary;
+			SetToolTip(combined.String());
+		} else {
+			SetToolTip(fCachedControlTip.String());
+		}
+	}
+
+	void _DrawPrivacyDots(BRect r)
+	{
+		if (fPrivacyActiveMask == 0)
+			return;
+		// Up to 3 crisp colored dots (green=Camera, orange=Mic, purple=Screen)
+		rgb_color colors[3];
+		int count = 0;
+		if ((fPrivacyActiveMask & (1U << 2)) != 0)
+			colors[count++] = make_color(52, 199, 89, 255); // Camera (green)
+		if ((fPrivacyActiveMask & (1U << 1)) != 0)
+			colors[count++] = make_color(255, 149, 0, 255); // Microphone (orange)
+		if ((fPrivacyActiveMask & (1U << 0)) != 0)
+			colors[count++] = make_color(175, 82, 222, 255); // Screen (purple)
+		if (count == 0)
+			return;
+
+		float rad = r.Width() >= 20.0f ? 2.6f : 2.1f;
+		float step = rad * 2.0f + 1.5f;
+		float cx = r.right - rad - 0.5f;
+		float cy = r.top + rad + 0.5f;
+		for (int i = 0; i < count; ++i) {
+			BPoint c(cx - static_cast<float>(i) * step, cy);
+			SetHighColor(make_color(20, 20, 24, 230));
+			FillEllipse(c, rad + 0.8f, rad + 0.8f);
+			SetHighColor(colors[i]);
+			FillEllipse(c, rad, rad);
+		}
+	}
+
+	void _LaunchPreflet(const char* prefName)
+	{
+		if (be_roster == NULL || prefName == NULL || strchr(prefName, '/') != NULL)
+			return;
+		BString path("/boot/system/preferences/");
+		path << prefName;
+		if (!_IsSafeExecutable(path.String()))
+			return;
+		entry_ref ref;
+		if (get_ref_for_path(path.String(), &ref) == B_OK)
+			be_roster->Launch(&ref);
+	}
+
+	struct PrivacyMonitorArg {
+		BMessenger target;
+		port_id port;
+		std::atomic<bool>* stopFlag;
+	};
+
+	static void _ParseActivePrivacyJson(const char* json, uint32* outMask, BString& outSummary)
+	{
+		*outMask = 0;
+		outSummary.Truncate(0);
+		if (json == NULL)
+			return;
+		const char* active = strstr(json, "\"active\":[");
+		if (active == NULL)
+			return;
+		active += 10;
+		const char* end = strchr(active, ']');
+		if (end == NULL)
+			return;
+
+		BString camApps, micApps, scrApps;
+		const char* cur = active;
+		while (cur < end) {
+			const char* objStart = strchr(cur, '{');
+			if (objStart == NULL || objStart >= end)
+				break;
+			const char* objEnd = strchr(objStart, '}');
+			if (objEnd == NULL || objEnd > end)
+				break;
+
+			BString chunk(objStart, static_cast<int32>(objEnd - objStart + 1));
+			BString appName;
+			int32 pPos = chunk.FindFirst("\"path\":\"");
+			if (pPos >= 0) {
+				int32 pStart = pPos + 8;
+				int32 pEnd = chunk.FindFirst('"', pStart);
+				if (pEnd > pStart) {
+					BString full;
+					chunk.CopyInto(full, pStart, pEnd - pStart);
+					int32 slash = full.FindLast('/');
+					if (slash >= 0 && slash + 1 < full.Length())
+						full.CopyInto(appName, slash + 1, full.Length() - slash - 1);
+					else
+						appName = full;
+				}
+			}
+
+			if (chunk.FindFirst("\"capability\":\"camera\"") >= 0) {
+				*outMask |= (1U << 2);
+				if (appName.Length() > 0 && camApps.FindFirst(appName) < 0) {
+					if (camApps.Length() > 0) camApps << ", ";
+					camApps << appName;
+				}
+			} else if (chunk.FindFirst("\"capability\":\"microphone\"") >= 0) {
+				*outMask |= (1U << 1);
+				if (appName.Length() > 0 && micApps.FindFirst(appName) < 0) {
+					if (micApps.Length() > 0) micApps << ", ";
+					micApps << appName;
+				}
+			} else if (chunk.FindFirst("\"capability\":\"screen_recording\"") >= 0) {
+				*outMask |= (1U << 0);
+				if (appName.Length() > 0 && scrApps.FindFirst(appName) < 0) {
+					if (scrApps.Length() > 0) scrApps << ", ";
+					scrApps << appName;
+				}
+			}
+			cur = objEnd + 1;
+		}
+
+		if (camApps.Length() > 0)
+			outSummary << "Camera: " << camApps;
+		if (micApps.Length() > 0) {
+			if (outSummary.Length() > 0) outSummary << "\n";
+			outSummary << "Microphone: " << micApps;
+		}
+		if (scrApps.Length() > 0) {
+			if (outSummary.Length() > 0) outSummary << "\n";
+			outSummary << "Screen Recording: " << scrApps;
+		}
+	}
+
+	static bool _IsTrustedSystemPackageFile(const char* path)
+	{
+		struct stat st;
+		if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode))
+			return false;
+		if (st.st_uid != 0 || (st.st_mode & 0022) != 0)
+			return false;
+		struct stat sysSt;
+		if (stat("/boot/system", &sysSt) != 0 || st.st_dev != sysSt.st_dev)
+			return false;
+		fs_info fsInfo;
+		if (fs_stat_dev(st.st_dev, &fsInfo) != B_OK)
+			return false;
+		return (fsInfo.flags & B_FS_IS_READONLY) != 0;
+	}
+
+	static int32 _PrivacyMonitorWorker(void* raw)
+	{
+		PrivacyMonitorArg* arg = static_cast<PrivacyMonitorArg*>(raw);
+		if (arg == NULL)
+			return 0;
+
+		typedef status_t (*FnPing)(bigtime_t);
+		typedef status_t (*FnSubscribe)(port_id, uint32);
+		typedef status_t (*FnUnsubscribe)(port_id);
+		typedef status_t (*FnListState)(char*, size_t, size_t*);
+		typedef bool (*FnIsVerifiedServerTeam)(team_id);
+
+		static const char* const kSystemLibPrivacy = "/boot/system/lib/libprivacy.so";
+		if (!_IsTrustedSystemPackageFile(kSystemLibPrivacy)) {
+			delete arg;
+			return 0;
+		}
+		void* lib = dlopen(kSystemLibPrivacy, RTLD_LAZY | RTLD_LOCAL);
+		if (lib == NULL) {
+			delete arg;
+			return 0;
+		}
+		FnPing fnPing = reinterpret_cast<FnPing>(dlsym(lib, "privacy_ping"));
+		if (fnPing != NULL && fnPing(1000000LL) == B_UNSUPPORTED) {
+			dlclose(lib);
+			delete arg;
+			return 0;
+		}
+		FnSubscribe fnSub = reinterpret_cast<FnSubscribe>(dlsym(lib, "privacy_subscribe"));
+		FnUnsubscribe fnUnsub = reinterpret_cast<FnUnsubscribe>(dlsym(lib, "privacy_unsubscribe"));
+		FnListState fnList = reinterpret_cast<FnListState>(dlsym(lib, "privacy_list_state_json"));
+		FnIsVerifiedServerTeam fnVerifyTeam = reinterpret_cast<FnIsVerifiedServerTeam>(
+			dlsym(lib, "privacy_is_verified_server_team"));
+		if (fnSub == NULL || fnUnsub == NULL || fnList == NULL) {
+			dlclose(lib);
+			delete arg;
+			return 0;
+		}
+
+		static const size_t kJsonBufSize = 240 * 1024;
+		char* jsonBuf = new(std::nothrow) char[kJsonBufSize];
+		if (jsonBuf == NULL) {
+			dlclose(lib);
+			delete arg;
+			return 0;
+		}
+
+		auto publishSnapshot = [&]() {
+			size_t outLen = 0;
+			if (fnList(jsonBuf, kJsonBufSize, &outLen) == B_OK) {
+				uint32 mask = 0;
+				BString summary;
+				_ParseActivePrivacyJson(jsonBuf, &mask, summary);
+				BMessage msg(kMsgPrivacyActiveUpdated);
+				msg.AddUInt32("mask", mask);
+				msg.AddString("summary", summary);
+				if (arg->target.IsValid())
+					arg->target.SendMessage(&msg, static_cast<BHandler*>(NULL), kTrayIpcTimeout);
+			}
+		};
+
+		status_t initSub = fnSub(arg->port, kPrivacyEventMaskActiveChanged);
+		if (initSub == B_UNSUPPORTED) {
+			delete[] jsonBuf;
+			dlclose(lib);
+			delete arg;
+			return 0;
+		}
+		if (initSub == B_OK)
+			publishSnapshot();
+
+		char scratch[512];
+		while (!arg->stopFlag->load(std::memory_order_acquire)) {
+			port_message_info msgInfo;
+			status_t infoStatus = get_port_message_info_etc(arg->port, &msgInfo,
+				B_RELATIVE_TIMEOUT, 30000000LL);
+			if (infoStatus == B_INTERRUPTED)
+				continue;
+			if (infoStatus == B_TIMED_OUT) {
+				// Re-subscribe idempotently in case privacy_server restarted
+				if (fnSub(arg->port, kPrivacyEventMaskActiveChanged) == B_UNSUPPORTED)
+					break;
+				continue;
+			}
+			if (infoStatus != B_OK)
+				break;
+
+			int32 code = 0;
+			ssize_t n = read_port_etc(arg->port, &code, scratch, sizeof(scratch),
+				B_RELATIVE_TIMEOUT, 0);
+			if (n == B_INTERRUPTED || n == B_TIMED_OUT)
+				continue;
+			if (n < 0)
+				break;
+			if (fnVerifyTeam != NULL && !fnVerifyTeam(msgInfo.sender_team))
+				continue;
+			publishSnapshot();
+		}
+
+		fnUnsub(arg->port);
+		delete[] jsonBuf;
+		dlclose(lib);
+		delete arg;
+		return 0;
+	}
+
+	void _StartPrivacyMonitor()
+	{
+		if (fPrivacyThread >= 0)
+			return;
+		fPrivacyStop.store(false, std::memory_order_release);
+		fPrivacyPort = create_port(16, "renku_tray_privacy");
+		if (fPrivacyPort < 0)
+			return;
+		PrivacyMonitorArg* arg = new(std::nothrow) PrivacyMonitorArg{
+			BMessenger(this), fPrivacyPort, &fPrivacyStop
+		};
+		if (arg == NULL || !arg->target.IsValid()) {
+			delete arg;
+			delete_port(fPrivacyPort);
+			fPrivacyPort = -1;
+			return;
+		}
+		fPrivacyThread = spawn_thread(_PrivacyMonitorWorker, "renku_tray_privacy",
+			B_LOW_PRIORITY, arg);
+		if (fPrivacyThread < 0 || resume_thread(fPrivacyThread) != B_OK) {
+			if (fPrivacyThread >= 0)
+				kill_thread(fPrivacyThread);
+			fPrivacyThread = -1;
+			delete arg;
+			delete_port(fPrivacyPort);
+			fPrivacyPort = -1;
+		}
+	}
+
+	void _StopPrivacyMonitor()
+	{
+		fPrivacyStop.store(true, std::memory_order_release);
+		if (fPrivacyPort >= 0)
+			close_port(fPrivacyPort);
+		if (fPrivacyThread >= 0 && fPrivacyThread != find_thread(NULL)) {
+			status_t dummy = B_OK;
+			while (wait_for_thread(fPrivacyThread, &dummy) == B_INTERRUPTED) {
+			}
+		}
+		fPrivacyThread = -1;
+		if (fPrivacyPort >= 0) {
+			delete_port(fPrivacyPort);
+			fPrivacyPort = -1;
+		}
+	}
+
 	void _StartVenusCaptureWatch()
 	{
 		_CheckVenusDeniedRequest(true);
@@ -1311,6 +1651,11 @@ private:
 	bigtime_t	fLastTipRefresh;
 	thread_id	fTipThread;
 	std::atomic<bool> fTipInFlight;
+	port_id		fPrivacyPort;
+	thread_id	fPrivacyThread;
+	std::atomic<bool> fPrivacyStop;
+	uint32		fPrivacyActiveMask;
+	BString		fPrivacyActiveSummary;
 	node_ref	fVenusDirRef;
 	bool		fWatchingVenus;
 	uint64		fLastDeniedAt;

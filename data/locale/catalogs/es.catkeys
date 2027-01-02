@@ -201,3 +201,40 @@ Ethernet Connected	Shell		Ethernet conectado
 All caught up	Shell		Todo al día
 unread notification	Shell		notificación sin leer
 unread notifications	Shell		notificaciones sin leer
+Screen Recording	Privacy		Grabación de pantalla
+Microphone	Privacy		Micrófono
+Camera	Privacy		Cámara
+Allow Once	Privacy		Permitir una vez
+Access denied	Privacy		Acceso denegado
+Privacy protection paused	Privacy		Protección de privacidad pausada
+Privacy protection enabled	Privacy		Protección de privacidad activada
+Choose which applications can capture and record your screen.	Privacy		Elija qué aplicaciones pueden capturar y grabar su pantalla.
+Choose which applications can access your microphone.	Privacy		Elija qué aplicaciones pueden acceder a su micrófono.
+In use	Privacy		En uso
+Choose which applications can access your camera.	Privacy		Elija qué aplicaciones pueden acceder a su cámara.
+Choose which applications can monitor your clipboard in the background.	Privacy		Elija qué aplicaciones pueden supervisar su portapapeles en segundo plano.
+Watching	Privacy		Supervisando
+Pause…	Privacy		Pausar…
+Protection Active	Privacy		Protección activa
+System update required for privacy protection	Privacy		Actualización del sistema necesaria para la protección
+Update RenkuOS to enable per-app privacy controls.	Privacy		Actualice RenkuOS para activar los controles de privacidad por aplicación.
+Enable Protection	Privacy		Activar protección
+Privacy protection is paused	Privacy		La protección de privacidad está en pausa
+Applications can access your screen, microphone, camera, and clipboard without asking.	Privacy		Las aplicaciones pueden acceder a su pantalla, micrófono, cámara y portapapeles sin preguntar.
+System privacy protection is not installed	Privacy		La protección de privacidad no está instalada
+Applications run freely without permission prompts. Install Renku Privacy from HaikuDepot to enable per-app controls.	Privacy		Las aplicaciones funcionan libremente sin solicitudes de permiso. Instale Renku Privacy desde HaikuDepot para activar los controles por aplicación.
+Binary changed	Privacy		Aplicación modificada
+Privacy controls require a system update	Privacy		Los controles de privacidad requieren una actualización del sistema
+Password	Privacy		Contraseña
+Pause Protection	Privacy		Pausar protección
+Pause Privacy Protection?	Privacy		¿Pausar la protección de privacidad?
+Enter your password to temporarily pause privacy protection.	Privacy		Introduzca su contraseña para pausar temporalmente la protección de privacidad.
+Select an installed application to allow screen recording.	Privacy		Seleccione una aplicación instalada para permitir la grabación de pantalla.
+Select an installed application to allow microphone access.	Privacy		Seleccione una aplicación instalada para permitir el acceso al micrófono.
+Select an installed application to allow camera access.	Privacy		Seleccione una aplicación instalada para permitir el acceso a la cámara.
+Select an installed application to allow clipboard monitoring.	Privacy		Seleccione una aplicación instalada para permitir la supervisión del portapapeles.
+Select an installed application to grant access.	Privacy		Seleccione una aplicación instalada para conceder acceso.
+"{app}" wants to access your microphone.	Privacy		«{app}» desea acceder a su micrófono.
+"{app}" wants to access your camera.	Privacy		«{app}» desea acceder a su cámara.
+"{app}" wants to monitor your clipboard.	Privacy		«{app}» desea supervisar su portapapeles.
+"{app}" has changed since you last allowed it. Review before granting access.	Privacy		«{app}» ha cambiado desde la última vez que lo permitió. Revíselo antes de conceder acceso.

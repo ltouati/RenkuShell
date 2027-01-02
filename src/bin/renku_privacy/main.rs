@@ -42,15 +42,17 @@ fn parse_arg_str(args: &[String], flag: &str) -> Option<String> {
 const PRIVACY_USAGE: &str = "\
 Usage: Privacy [OPTIONS]
 
-RenkuOS Privacy preferences and screen-sharing permission prompt.
+RenkuOS Privacy preferences and permission prompt.
 
 Options:
-  --policy <PATH>               Path to screen capture policy JSON
-  --state <PATH>                Path to live capture state JSON
+  --policy <PATH>               Path to legacy screen capture policy JSON
+  --state <PATH>                Path to legacy capture state JSON
   --privacy-plugins-dir <DIR>   Override privacy preference plugins directory
   --demo-state                  Populate demo capture state
   --prompt --app <PATH>         Show permission prompt for an application
-  --category <ID>               Permission category for --prompt (default: screen-sharing)
+  --capability <CAP>            Capability (screen_recording|microphone|camera|clipboard_monitor)
+  --category <ID>               Legacy permission category for --prompt
+  --hash-changed                Show binary-modified warning banner in --prompt
   -h, --help                    Show this help message and exit";
 
 pub(crate) fn is_help_flag(args: &[String]) -> bool {
@@ -63,13 +65,19 @@ fn main() -> ExitCode {
         println!("{PRIVACY_USAGE}");
         return ExitCode::SUCCESS;
     }
-    let policy_path = parse_arg_value(&args, "--policy")
+    let explicit_policy = parse_arg_value(&args, "--policy");
+    let policy_path = explicit_policy
+        .clone()
         .unwrap_or_else(|| PathBuf::from(privacy::DEFAULT_POLICY_PATH));
     let state_path = parse_arg_value(&args, "--state")
         .unwrap_or_else(|| PathBuf::from(privacy::DEFAULT_STATE_PATH));
     let plugin_dirs_override = parse_arg_value(&args, "--privacy-plugins-dir").map(|d| vec![d]);
     let demo_state = args.iter().any(|a| a == "--demo-state");
     let prompt_mode = args.iter().any(|a| a == "--prompt");
+    let hash_changed = args.iter().any(|a| a == "--hash-changed");
+    let initial_capability = parse_arg_str(&args, "--capability")
+        .or_else(|| parse_arg_str(&args, "--category"))
+        .and_then(|s| privacy::PrivacyCapability::from_wire_or_category(&s));
 
     let scale_factor = std::env::var("RENKU_SCALE_FACTOR")
         .ok()
@@ -82,12 +90,29 @@ fn main() -> ExitCode {
             eprintln!("renku-privacy: --prompt requires --app <path>");
             return ExitCode::FAILURE;
         };
-        if !privacy::is_valid_app_path(&app_path) {
+        let prompt_nonce = std::env::var("RENKU_PRIVACY_PROMPT_NONCE")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let path_ok = if prompt_nonce.is_some() {
+            privacy::is_valid_system_app_path(&app_path)
+        } else {
+            privacy::is_valid_app_path(&app_path)
+        };
+        if !path_ok {
             eprintln!("renku-privacy: invalid application path: {app_path}");
             return ExitCode::FAILURE;
         }
-        let category_id =
-            parse_arg_str(&args, "--category").unwrap_or_else(|| "screen-sharing".to_string());
+        let category_id = parse_arg_str(&args, "--capability")
+            .or_else(|| parse_arg_str(&args, "--category"))
+            .unwrap_or_else(|| "screen_recording".to_string());
+        if explicit_policy.is_none()
+            && prompt_nonce.is_none()
+            && privacy::PrivacyCapability::from_wire_or_category(&category_id).is_some()
+            && renku_shell::privacy_ffi::is_available()
+        {
+            eprintln!("renku-privacy: --prompt requires server-issued RENKU_PRIVACY_PROMPT_NONCE");
+            return ExitCode::FAILURE;
+        }
 
         let platform = match gpui_renku::RenkuPlatform::new("application/x-vnd.RenkuOS-Privacy") {
             Ok(p) => p,
@@ -106,12 +131,14 @@ fn main() -> ExitCode {
             let m = theme.metrics();
             let font_scale = (m.plain_font / 12.0).clamp(1.0, 2.0);
             let desktop = bridge::query_desktop_layout(scale_factor);
-            let win_w = (PROMPT_BASE_WIDTH * font_scale)
+            let extra_h = if hash_changed { 44.0 } else { 0.0 };
+            let win_w = ((PROMPT_BASE_WIDTH + if prompt_nonce.is_some() { 48.0 } else { 0.0 })
+                * font_scale)
                 .round()
-                .min((desktop.screen_width - 48.0).max(380.0));
-            let win_h = (PROMPT_BASE_HEIGHT * font_scale)
+                .min((desktop.screen_width - 48.0).max(400.0));
+            let win_h = ((PROMPT_BASE_HEIGHT + extra_h) * font_scale)
                 .round()
-                .min((desktop.screen_height - 72.0).max(180.0));
+                .min((desktop.screen_height - 72.0).max(190.0));
             let origin_x = ((desktop.screen_width - win_w) * 0.5).max(24.0).round();
             let origin_y = ((desktop.screen_height - win_h) * 0.36).max(40.0).round();
             let bounds = Bounds::new(
@@ -119,11 +146,7 @@ fn main() -> ExitCode {
                 size(px(win_w), px(win_h)),
             );
 
-            let title = if category_id == "screen-sharing" {
-                catalog.tr("Screen Sharing").to_string()
-            } else {
-                catalog.tr("Privacy").to_string()
-            };
+            let title = catalog.tr("Privacy").to_string();
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -145,6 +168,8 @@ fn main() -> ExitCode {
                             policy_path,
                             plugin_dirs_override,
                             launch_settings_on_link: true,
+                            prompt_nonce,
+                            hash_changed,
                         },
                         outcome_for_app,
                         window,
@@ -158,7 +183,7 @@ fn main() -> ExitCode {
         });
 
         return match outcome.get() {
-            PromptOutcome::Allowed => ExitCode::SUCCESS,
+            PromptOutcome::Allowed | PromptOutcome::AllowedOnce => ExitCode::SUCCESS,
             PromptOutcome::Denied | PromptOutcome::OpenedSettings => ExitCode::from(2),
         };
     }
@@ -201,6 +226,12 @@ fn main() -> ExitCode {
             ..Default::default()
         };
 
+        let use_sys = explicit_policy.is_none()
+            && renku_shell::privacy_ffi::is_installed()
+            && privacy::load_system_privacy_state().is_ok();
+        let show_not_installed =
+            explicit_policy.is_none() && !renku_shell::privacy_ffi::is_installed();
+
         cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 PrivacyView::new(
@@ -213,6 +244,11 @@ fn main() -> ExitCode {
                         installed_apps_override: None,
                         plugin_dirs_override,
                         enable_live_poll: true,
+                        use_system_privacy: use_sys,
+                        show_not_installed_banner: show_not_installed,
+                        initial_capability,
+                        system_state_override: None,
+                        set_enabled_override: None,
                     },
                     window,
                     cx,

@@ -46,6 +46,8 @@ pub enum ShellIcon {
     ScreenMirroring,
     Calendar,
     Clipboard,
+    Microphone,
+    Camera,
 }
 
 impl ShellIcon {
@@ -75,6 +77,8 @@ impl ShellIcon {
             "cast" | "airplay" | "mirror" | "screen_mirroring" => Self::ScreenMirroring,
             "calendar" | "event" | "schedule" => Self::Calendar,
             "clipboard" | "paste" | "copy" => Self::Clipboard,
+            "microphone" | "mic" => Self::Microphone,
+            "camera" | "cam" | "webcam" => Self::Camera,
             _ => Self::Bolt,
         }
     }
@@ -322,6 +326,8 @@ pub fn draw_icon_canvas(icon: ShellIcon, size_px: u32, fg: u32, bg: u32) -> AaCa
         ShellIcon::ScreenMirroring => draw_screen_mirroring(&mut c, s, fg, bg),
         ShellIcon::Calendar => draw_calendar(&mut c, s, fg),
         ShellIcon::Clipboard => draw_clipboard(&mut c, s, fg, bg),
+        ShellIcon::Microphone => draw_microphone(&mut c, s, fg),
+        ShellIcon::Camera => draw_camera(&mut c, s, fg, bg),
     }
 
     c
@@ -881,6 +887,92 @@ fn draw_clipboard(c: &mut AaCanvas, s: f32, fg: u32, bg: u32) {
     c.stroke_line(s * 0.33, s * 0.75, s * 0.55, s * 0.75, stroke, fg);
 }
 
+fn draw_microphone(c: &mut AaCanvas, s: f32, fg: u32) {
+    let stroke = (s * 0.095).clamp(1.1, 2.2);
+    // Capsule body
+    stroke_rounded_rect(
+        c,
+        RoundedRectSpec {
+            x0: s * 0.36,
+            y0: s * 0.14,
+            x1: s * 0.64,
+            y1: s * 0.56,
+            radius: s * 0.14,
+            width: stroke,
+            color: fg,
+        },
+    );
+    // Pickup U-bracket arc below capsule
+    let cx = s * 0.50;
+    let cy = s * 0.48;
+    let r = s * 0.24;
+    let steps = 16;
+    for i in 0..steps {
+        let a0 = (i as f32 / steps as f32) * PI;
+        let a1 = ((i + 1) as f32 / steps as f32) * PI;
+        c.stroke_line(
+            cx + r * a0.cos(),
+            cy + r * a0.sin(),
+            cx + r * a1.cos(),
+            cy + r * a1.sin(),
+            stroke,
+            fg,
+        );
+    }
+    // Stand stem and base
+    c.stroke_line(cx, cy + r, cx, s * 0.86, stroke, fg);
+    c.stroke_line(s * 0.32, s * 0.86, s * 0.68, s * 0.86, stroke, fg);
+}
+
+fn draw_camera(c: &mut AaCanvas, s: f32, fg: u32, bg: u32) {
+    let stroke = (s * 0.095).clamp(1.1, 2.2);
+    let r = (s * 0.11).clamp(1.4, 2.8);
+    // Camera body
+    stroke_rounded_rect(
+        c,
+        RoundedRectSpec {
+            x0: s * 0.14,
+            y0: s * 0.28,
+            x1: s * 0.86,
+            y1: s * 0.82,
+            radius: r,
+            width: stroke,
+            color: fg,
+        },
+    );
+    // Top viewfinder bump
+    fill_rect(c, s * 0.34, s * 0.16, s * 0.66, s * 0.30, bg);
+    stroke_rounded_rect(
+        c,
+        RoundedRectSpec {
+            x0: s * 0.35,
+            y0: s * 0.17,
+            x1: s * 0.65,
+            y1: s * 0.31,
+            radius: (s * 0.06).clamp(1.0, 2.0),
+            width: stroke,
+            color: fg,
+        },
+    );
+    // Lens ring
+    let cx = s * 0.50;
+    let cy = s * 0.55;
+    let lr = s * 0.15;
+    let steps = 20;
+    for i in 0..steps {
+        let a0 = (i as f32 / steps as f32) * 2.0 * PI;
+        let a1 = ((i + 1) as f32 / steps as f32) * 2.0 * PI;
+        c.stroke_line(
+            cx + lr * a0.cos(),
+            cy + lr * a0.sin(),
+            cx + lr * a1.cos(),
+            cy + lr * a1.sin(),
+            stroke,
+            fg,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -934,6 +1026,8 @@ mod tests {
             ShellIcon::ScreenMirroring,
             ShellIcon::Calendar,
             ShellIcon::Clipboard,
+            ShellIcon::Microphone,
+            ShellIcon::Camera,
         ];
         for icon in icons {
             let canvas = draw_icon_canvas(icon, 20, 0xffffff, 0x336698);

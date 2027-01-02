@@ -201,3 +201,40 @@ Ethernet Connected	Shell		Ethernet Connected
 All caught up	Shell		All caught up
 unread notification	Shell		unread notification
 unread notifications	Shell		unread notifications
+Screen Recording	Privacy		Screen Recording
+Microphone	Privacy		Microphone
+Camera	Privacy		Camera
+Allow Once	Privacy		Allow Once
+Access denied	Privacy		Access denied
+Privacy protection paused	Privacy		Privacy protection paused
+Privacy protection enabled	Privacy		Privacy protection enabled
+Choose which applications can capture and record your screen.	Privacy		Choose which applications can capture and record your screen.
+Choose which applications can access your microphone.	Privacy		Choose which applications can access your microphone.
+In use	Privacy		In use
+Choose which applications can access your camera.	Privacy		Choose which applications can access your camera.
+Choose which applications can monitor your clipboard in the background.	Privacy		Choose which applications can monitor your clipboard in the background.
+Watching	Privacy		Watching
+Pause…	Privacy		Pause…
+Protection Active	Privacy		Protection Active
+System update required for privacy protection	Privacy		System update required for privacy protection
+Update RenkuOS to enable per-app privacy controls.	Privacy		Update RenkuOS to enable per-app privacy controls.
+Enable Protection	Privacy		Enable Protection
+Privacy protection is paused	Privacy		Privacy protection is paused
+Applications can access your screen, microphone, camera, and clipboard without asking.	Privacy		Applications can access your screen, microphone, camera, and clipboard without asking.
+System privacy protection is not installed	Privacy		System privacy protection is not installed
+Applications run freely without permission prompts. Install Renku Privacy from HaikuDepot to enable per-app controls.	Privacy		Applications run freely without permission prompts. Install Renku Privacy from HaikuDepot to enable per-app controls.
+Binary changed	Privacy		Binary changed
+Privacy controls require a system update	Privacy		Privacy controls require a system update
+Password	Privacy		Password
+Pause Protection	Privacy		Pause Protection
+Pause Privacy Protection?	Privacy		Pause Privacy Protection?
+Enter your password to temporarily pause privacy protection.	Privacy		Enter your password to temporarily pause privacy protection.
+Select an installed application to allow screen recording.	Privacy		Select an installed application to allow screen recording.
+Select an installed application to allow microphone access.	Privacy		Select an installed application to allow microphone access.
+Select an installed application to allow camera access.	Privacy		Select an installed application to allow camera access.
+Select an installed application to allow clipboard monitoring.	Privacy		Select an installed application to allow clipboard monitoring.
+Select an installed application to grant access.	Privacy		Select an installed application to grant access.
+"{app}" wants to access your microphone.	Privacy		"{app}" wants to access your microphone.
+"{app}" wants to access your camera.	Privacy		"{app}" wants to access your camera.
+"{app}" wants to monitor your clipboard.	Privacy		"{app}" wants to monitor your clipboard.
+"{app}" has changed since you last allowed it. Review before granting access.	Privacy		"{app}" has changed since you last allowed it. Review before granting access.

@@ -18,6 +18,7 @@ pub mod notification_anim;
 pub mod notifications;
 pub mod plugins;
 pub mod privacy;
+pub mod privacy_ffi;
 pub mod shell_anim;
 pub mod shortcuts;
 pub mod status;

@@ -12,8 +12,8 @@ use gpui::{
 use renku_kit::{
     B_DARKEN_2_TINT, ButtonStyle, ControlState, HaikuTheme, ScrollBarState, TextInputKeyResult,
     TextInputState, renku_button, renku_button_with_state, renku_checkbox, renku_group_frame,
-    renku_separator, renku_separator_vertical, renku_text_control, renku_vertical_scrollbar,
-    tint_color,
+    renku_password_control, renku_separator, renku_separator_vertical, renku_text_control,
+    renku_vertical_scrollbar, tint_color,
 };
 use renku_shell::bridge;
 use renku_shell::i18n::Catalog;
@@ -22,9 +22,10 @@ use renku_shell::media_thumb::bgra_to_render_image;
 use renku_shell::plugins::{self, PrivacyPluginCategory};
 use renku_shell::privacy::{
     self, ActiveCaptureSession, CaptureRuntimeState, DeniedCaptureRequest, InstalledApp,
-    ScreenCapturePolicy, display_name_for_path, format_relative_time, location_for_path,
-    location_label,
+    PrivacyCapability, ScreenCapturePolicy, SystemPrivacyState, display_name_for_path,
+    format_relative_time, location_for_path, location_label,
 };
+use renku_shell::privacy_ffi;
 use renku_shell::status::{blend_rgb, contrast_on, current_unix_secs, ensure_white_text_accent};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -39,7 +40,6 @@ type FileStamp = (Option<SystemTime>, u64, u64);
 pub const BASE_WINDOW_WIDTH: f32 = 700.0;
 pub const BASE_WINDOW_HEIGHT: f32 = 470.0;
 
-#[derive(Debug, Clone)]
 pub struct PrivacyConfig {
     pub policy_path: PathBuf,
     pub state_path: PathBuf,
@@ -47,11 +47,16 @@ pub struct PrivacyConfig {
     pub installed_apps_override: Option<Vec<InstalledApp>>,
     pub plugin_dirs_override: Option<Vec<PathBuf>>,
     pub enable_live_poll: bool,
+    pub use_system_privacy: bool,
+    pub show_not_installed_banner: bool,
+    pub initial_capability: Option<PrivacyCapability>,
+    pub system_state_override: Option<SystemPrivacyState>,
+    pub set_enabled_override: Option<Rc<dyn Fn(bool, &str) -> Result<(), String>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ActivePrivacyCategory {
-    ScreenSharing,
+    System(PrivacyCapability),
     Plugin(String),
 }
 
@@ -68,6 +73,7 @@ struct DisplayAppRow {
 struct DisplayDeniedRow {
     path: String,
     at_sec: u64,
+    hash_changed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +91,7 @@ pub struct PrivacyView {
     pub(crate) plugin_categories: Vec<PrivacyPluginCategory>,
     pub(crate) policy: ScreenCapturePolicy,
     pub(crate) runtime_state: CaptureRuntimeState,
+    pub(crate) system_state: SystemPrivacyState,
     pub(crate) selected_path: Option<String>,
     pub(crate) scrollbar: ScrollBarState,
     pub(crate) scrollbar_travel_px: f32,
@@ -95,6 +102,10 @@ pub struct PrivacyView {
     pub(crate) picker_selected_path: Option<String>,
     pub(crate) picker_scrollbar: ScrollBarState,
     pub(crate) picker_scrollbar_travel_px: f32,
+
+    pub(crate) pause_modal_open: bool,
+    pub(crate) pause_password: TextInputState,
+    pub(crate) pause_error: Option<String>,
 
     pub(crate) feedback: Option<FeedbackBanner>,
     pub(crate) icon_cache: HashMap<String, Option<Arc<RenderImage>>>,
@@ -115,26 +126,76 @@ impl PrivacyView {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
-        let (policy, initial_feedback) = match privacy::load_policy(&config.policy_path) {
-            Ok(p) => (p, None),
-            Err(err) => (
-                // Fail closed on corrupted or unsafe policy files: never auto-grant defaults.
-                ScreenCapturePolicy {
-                    version: privacy::POLICY_VERSION,
-                    apps: Vec::new(),
-                },
-                Some(FeedbackBanner {
-                    text: format!("{}: {err}", catalog.tr("Could not read settings")),
-                    is_error: true,
-                }),
-            ),
+        let (policy, system_state, initial_feedback) = if config.use_system_privacy {
+            if let Some(ref st) = config.system_state_override {
+                (
+                    ScreenCapturePolicy {
+                        version: privacy::POLICY_VERSION,
+                        apps: Vec::new(),
+                    },
+                    st.clone(),
+                    None,
+                )
+            } else {
+                match privacy::load_system_privacy_state() {
+                    Ok(st) => (
+                        ScreenCapturePolicy {
+                            version: privacy::POLICY_VERSION,
+                            apps: Vec::new(),
+                        },
+                        st,
+                        None,
+                    ),
+                    Err(err) => (
+                        ScreenCapturePolicy {
+                            version: privacy::POLICY_VERSION,
+                            apps: Vec::new(),
+                        },
+                        SystemPrivacyState::default(),
+                        Some(FeedbackBanner {
+                            text: format!("{}: {err}", catalog.tr("Could not read settings")),
+                            is_error: true,
+                        }),
+                    ),
+                }
+            }
+        } else {
+            match privacy::load_policy(&config.policy_path) {
+                Ok(p) => (p, SystemPrivacyState::default(), None),
+                Err(err) => (
+                    // Fail closed on corrupted or unsafe policy files: never auto-grant defaults.
+                    ScreenCapturePolicy {
+                        version: privacy::POLICY_VERSION,
+                        apps: Vec::new(),
+                    },
+                    SystemPrivacyState::default(),
+                    Some(FeedbackBanner {
+                        text: format!("{}: {err}", catalog.tr("Could not read settings")),
+                        is_error: true,
+                    }),
+                ),
+            }
         };
         let runtime_state = if config.demo_state {
             demo_runtime_state()
         } else {
             privacy::load_capture_state(&config.state_path)
         };
-        let selected_path = policy.apps.first().map(|e| e.path.clone());
+        let initial_cap = if config.use_system_privacy {
+            config
+                .initial_capability
+                .unwrap_or(PrivacyCapability::ScreenRecording)
+        } else {
+            PrivacyCapability::ScreenRecording
+        };
+        let selected_path = if config.use_system_privacy {
+            system_state
+                .entries_for(initial_cap)
+                .first()
+                .map(|e| e.path.clone())
+        } else {
+            policy.apps.first().map(|e| e.path.clone())
+        };
         let last_policy_stamp = file_stamp(&config.policy_path);
         let last_state_stamp = file_stamp(&config.state_path);
         let plugin_categories = match &config.plugin_dirs_override {
@@ -147,10 +208,11 @@ impl PrivacyView {
             catalog,
             config,
             focus_handle,
-            active_category: ActivePrivacyCategory::ScreenSharing,
+            active_category: ActivePrivacyCategory::System(initial_cap),
             plugin_categories,
             policy,
             runtime_state,
+            system_state,
             selected_path,
             scrollbar: ScrollBarState::new(),
             scrollbar_travel_px: 120.0,
@@ -160,6 +222,9 @@ impl PrivacyView {
             picker_selected_path: None,
             picker_scrollbar: ScrollBarState::new(),
             picker_scrollbar_travel_px: 120.0,
+            pause_modal_open: false,
+            pause_password: TextInputState::new_password(),
+            pause_error: None,
             feedback: initial_feedback,
             icon_cache: HashMap::new(),
             stale_images: Vec::new(),
@@ -203,6 +268,17 @@ impl PrivacyView {
             changed = true;
         }
 
+        if self.config.use_system_privacy {
+            if let Ok(next_state) = privacy::load_system_privacy_state() {
+                if next_state != self.system_state {
+                    self.system_state = next_state;
+                    self.sync_selection();
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+
         let pol_stamp = file_stamp(&self.config.policy_path);
         if pol_stamp != self.last_policy_stamp {
             self.last_policy_stamp = pol_stamp;
@@ -237,8 +313,16 @@ impl PrivacyView {
 
     fn current_entry_paths(&self) -> Vec<String> {
         match &self.active_category {
-            ActivePrivacyCategory::ScreenSharing => {
-                self.policy.apps.iter().map(|e| e.path.clone()).collect()
+            ActivePrivacyCategory::System(cap) => {
+                if self.config.use_system_privacy {
+                    self.system_state
+                        .entries_for(*cap)
+                        .into_iter()
+                        .map(|e| e.path.clone())
+                        .collect()
+                } else {
+                    self.policy.apps.iter().map(|e| e.path.clone()).collect()
+                }
             }
             ActivePrivacyCategory::Plugin(id) => self
                 .plugin_categories
@@ -251,7 +335,13 @@ impl PrivacyView {
 
     fn is_allowed_in_active_category(&self, path: &str) -> bool {
         match &self.active_category {
-            ActivePrivacyCategory::ScreenSharing => self.policy.is_allowed(path),
+            ActivePrivacyCategory::System(cap) => {
+                if self.config.use_system_privacy {
+                    self.system_state.is_allowed(*cap, path)
+                } else {
+                    self.policy.is_allowed(path)
+                }
+            }
             ActivePrivacyCategory::Plugin(id) => self
                 .plugin_categories
                 .iter()
@@ -262,7 +352,9 @@ impl PrivacyView {
 
     fn active_category_allows_add(&self) -> bool {
         match &self.active_category {
-            ActivePrivacyCategory::ScreenSharing => true,
+            ActivePrivacyCategory::System(_) => {
+                !self.config.use_system_privacy || self.system_state.supported
+            }
             ActivePrivacyCategory::Plugin(_) => {
                 self.active_plugin().is_none_or(|p| p.allow_add_app)
             }
@@ -356,6 +448,40 @@ impl PrivacyView {
         }
     }
 
+    fn apply_system_policy_set(
+        &mut self,
+        cap: PrivacyCapability,
+        path: &str,
+        allowed: bool,
+        success_message: String,
+    ) {
+        match privacy_ffi::set_policy(path, cap, allowed) {
+            Ok(()) => {
+                if let Ok(reloaded) = privacy::load_system_privacy_state() {
+                    self.system_state = reloaded;
+                } else {
+                    self.system_state
+                        .recent_denied
+                        .retain(|d| !(d.capability == cap && d.path == path));
+                }
+                self.selected_path = Some(path.to_string());
+                if let Some(idx) = self.selected_index() {
+                    self.scrollbar.ensure_visible(idx);
+                }
+                self.feedback = Some(FeedbackBanner {
+                    text: success_message,
+                    is_error: false,
+                });
+            }
+            Err(err) => {
+                self.feedback = Some(FeedbackBanner {
+                    text: format!("{}: {err}", self.catalog.tr("Could not save settings")),
+                    is_error: true,
+                });
+            }
+        }
+    }
+
     pub(crate) fn toggle_app(&mut self, path: &str, cx: &mut Context<Self>) {
         if let ActivePrivacyCategory::Plugin(id) = self.active_category.clone() {
             let next_allowed = !self.is_allowed_in_active_category(path);
@@ -369,6 +495,23 @@ impl PrivacyView {
             self.apply_plugin_action(&id, action, path, msg);
             cx.notify();
             return;
+        }
+        if self.config.use_system_privacy {
+            if !self.system_state.supported {
+                return;
+            }
+            if let ActivePrivacyCategory::System(cap) = self.active_category {
+                let next_allowed = !self.system_state.is_allowed(cap, path);
+                let name = display_name_for_path(path);
+                let msg = if next_allowed {
+                    format!("{} — {name}", self.catalog.tr("Access allowed"))
+                } else {
+                    format!("{} — {name}", self.catalog.tr("Access revoked"))
+                };
+                self.apply_system_policy_set(cap, path, next_allowed, msg);
+                cx.notify();
+                return;
+            }
         }
         let prev_policy = self.policy.clone();
         let prev_selected = self.selected_path.clone();
@@ -407,6 +550,18 @@ impl PrivacyView {
             cx.notify();
             return;
         }
+        if self.config.use_system_privacy {
+            if !self.system_state.supported {
+                return;
+            }
+            if let ActivePrivacyCategory::System(cap) = self.active_category {
+                let name = display_name_for_path(path);
+                let msg = format!("{} — {name}", self.catalog.tr("Access allowed"));
+                self.apply_system_policy_set(cap, path, true, msg);
+                cx.notify();
+                return;
+            }
+        }
         let prev_policy = self.policy.clone();
         let prev_selected = self.selected_path.clone();
         let prev_denied = self.runtime_state.recent_denied.clone();
@@ -416,6 +571,81 @@ impl PrivacyView {
                 self.runtime_state.recent_denied.retain(|d| d.path != path);
                 let name = display_name_for_path(path);
                 let msg = format!("{} — {name}", self.catalog.tr("Screen sharing allowed"));
+                if !self.persist_policy(msg) {
+                    self.policy = prev_policy;
+                    self.selected_path = prev_selected;
+                    self.runtime_state.recent_denied = prev_denied;
+                } else if let Some(idx) = self.selected_index() {
+                    self.scrollbar.ensure_visible(idx);
+                }
+                cx.notify();
+            }
+            Err(err) => {
+                self.feedback = Some(FeedbackBanner {
+                    text: err,
+                    is_error: true,
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn deny_denied_app(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let ActivePrivacyCategory::Plugin(id) = self.active_category.clone() {
+            let name = display_name_for_path(path);
+            let msg = format!("{} — {name}", self.catalog.tr("Access denied"));
+            self.apply_plugin_action(&id, "revoke", path, msg);
+            cx.notify();
+            return;
+        }
+        if self.config.use_system_privacy {
+            if !self.system_state.supported {
+                return;
+            }
+            if let ActivePrivacyCategory::System(cap) = self.active_category {
+                let name = display_name_for_path(path);
+                let msg = format!("{} — {name}", self.catalog.tr("Access denied"));
+                if self.config.system_state_override.is_some() {
+                    self.system_state
+                        .recent_denied
+                        .retain(|d| !(d.capability == cap && d.path == path));
+                    if let Some(existing) = self
+                        .system_state
+                        .entries
+                        .iter_mut()
+                        .find(|e| e.capability == cap && e.path == path)
+                    {
+                        existing.allowed = false;
+                    } else {
+                        self.system_state.entries.push(privacy::SystemPrivacyEntry {
+                            path: path.to_string(),
+                            sha256: String::new(),
+                            capability: cap,
+                            allowed: false,
+                            updated_at: 0,
+                        });
+                    }
+                    self.selected_path = Some(path.to_string());
+                    self.feedback = Some(FeedbackBanner {
+                        text: msg,
+                        is_error: false,
+                    });
+                } else {
+                    self.apply_system_policy_set(cap, path, false, msg);
+                }
+                cx.notify();
+                return;
+            }
+        }
+        let prev_policy = self.policy.clone();
+        let prev_selected = self.selected_path.clone();
+        let prev_denied = self.runtime_state.recent_denied.clone();
+        match self.policy.set_allowed(path, false) {
+            Ok(_) => {
+                self.selected_path = Some(path.to_string());
+                self.runtime_state.recent_denied.retain(|d| d.path != path);
+                let name = display_name_for_path(path);
+                let msg = format!("{} — {name}", self.catalog.tr("Access denied"));
                 if !self.persist_policy(msg) {
                     self.policy = prev_policy;
                     self.selected_path = prev_selected;
@@ -448,6 +678,34 @@ impl PrivacyView {
             self.apply_plugin_action(&id, "remove", &path, msg);
             cx.notify();
             return;
+        }
+        if self.config.use_system_privacy {
+            if !self.system_state.supported {
+                return;
+            }
+            if let ActivePrivacyCategory::System(cap) = self.active_category {
+                match privacy_ffi::remove_policy(&path, cap) {
+                    Ok(()) => {
+                        if let Ok(reloaded) = privacy::load_system_privacy_state() {
+                            self.system_state = reloaded;
+                        }
+                        self.sync_selection();
+                        let name = display_name_for_path(&path);
+                        self.feedback = Some(FeedbackBanner {
+                            text: format!("{} — {name}", self.catalog.tr("Removed")),
+                            is_error: false,
+                        });
+                    }
+                    Err(err) => {
+                        self.feedback = Some(FeedbackBanner {
+                            text: format!("{}: {err}", self.catalog.tr("Could not save settings")),
+                            is_error: true,
+                        });
+                    }
+                }
+                cx.notify();
+                return;
+            }
         }
         let prev_policy = self.policy.clone();
         let prev_selected = self.selected_path.clone();
@@ -490,6 +748,88 @@ impl PrivacyView {
         self.picker_open = false;
         self.picker_query.clear();
         self.picker_selected_path = None;
+        cx.notify();
+    }
+
+    pub(crate) fn open_pause_modal(&mut self, cx: &mut Context<Self>) {
+        if !self.config.use_system_privacy || !self.system_state.enabled {
+            return;
+        }
+        self.pause_password.zeroize_clear();
+        self.pause_error = None;
+        self.pause_modal_open = true;
+        self.pause_password.ensure_caret_blink(true, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_pause_modal(&mut self, cx: &mut Context<Self>) {
+        self.pause_modal_open = false;
+        self.pause_password.zeroize_clear();
+        self.pause_password.ensure_caret_blink(false, cx);
+        self.pause_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn submit_pause_password(&mut self, cx: &mut Context<Self>) {
+        let mut password = self.pause_password.text().to_string();
+        let res = if let Some(ref handler) = self.config.set_enabled_override {
+            handler(false, &password)
+        } else {
+            privacy_ffi::set_enabled(false, &password)
+        };
+        privacy_ffi::zeroize_string(&mut password);
+        self.pause_password.zeroize_clear();
+
+        match res {
+            Ok(()) => {
+                self.pause_modal_open = false;
+                self.pause_password.ensure_caret_blink(false, cx);
+                self.pause_error = None;
+                self.system_state.enabled = false;
+                if self.config.system_state_override.is_none() {
+                    if let Ok(reloaded) = privacy::load_system_privacy_state() {
+                        self.system_state = reloaded;
+                    }
+                }
+                self.feedback = Some(FeedbackBanner {
+                    text: self.catalog.tr("Privacy protection paused").to_string(),
+                    is_error: false,
+                });
+            }
+            Err(err) => {
+                self.pause_error = Some(err);
+                self.pause_password.ensure_caret_blink(true, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn enable_protection(&mut self, cx: &mut Context<Self>) {
+        let res = if let Some(ref handler) = self.config.set_enabled_override {
+            handler(true, "")
+        } else {
+            privacy_ffi::set_enabled(true, "")
+        };
+        match res {
+            Ok(()) => {
+                self.system_state.enabled = true;
+                if self.config.system_state_override.is_none() {
+                    if let Ok(reloaded) = privacy::load_system_privacy_state() {
+                        self.system_state = reloaded;
+                    }
+                }
+                self.feedback = Some(FeedbackBanner {
+                    text: self.catalog.tr("Privacy protection enabled").to_string(),
+                    is_error: false,
+                });
+            }
+            Err(err) => {
+                self.feedback = Some(FeedbackBanner {
+                    text: format!("{}: {err}", self.catalog.tr("Could not save settings")),
+                    is_error: true,
+                });
+            }
+        }
         cx.notify();
     }
 
@@ -581,6 +921,29 @@ impl PrivacyView {
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
+        if self.pause_modal_open {
+            match key {
+                "escape" => {
+                    self.close_pause_modal(cx);
+                    return;
+                }
+                "enter" => {
+                    self.submit_pause_password(cx);
+                    return;
+                }
+                _ => {}
+            }
+            let res = self.pause_password.handle_key_down(ev, cx);
+            if res == TextInputKeyResult::TextChanged {
+                self.pause_error = None;
+                self.pause_password.ensure_caret_blink(true, cx);
+                cx.notify();
+            } else if res == TextInputKeyResult::CursorMoved {
+                self.pause_password.ensure_caret_blink(true, cx);
+                cx.notify();
+            }
+            return;
+        }
         if self.picker_open {
             match key {
                 "escape" => {
@@ -748,7 +1111,6 @@ impl Render for PrivacyView {
         let err_fg = if is_dark { 0xff6b63 } else { 0xb52424 };
 
         let now_sec = current_unix_secs().max(0) as u64;
-        let is_screen_sharing = self.active_category == ActivePrivacyCategory::ScreenSharing;
         let active_plugin_clone = self.active_plugin().cloned();
 
         let (header_title, header_desc, allow_add_app, live_badge_label, display_rows, pending_denied): (
@@ -783,6 +1145,7 @@ impl Render for PrivacyView {
                 .map(|d| DisplayDeniedRow {
                     path: d.path.clone(),
                     at_sec: d.at_sec,
+                    hash_changed: false,
                 })
                 .collect();
             (
@@ -793,6 +1156,65 @@ impl Render for PrivacyView {
                 rows,
                 denied,
             )
+        } else if self.config.use_system_privacy {
+            let cap = match self.active_category {
+                ActivePrivacyCategory::System(c) => c,
+                ActivePrivacyCategory::Plugin(_) => PrivacyCapability::ScreenRecording,
+            };
+            let rows = self
+                .system_state
+                .entries_for(cap)
+                .into_iter()
+                .map(|e| DisplayAppRow {
+                    path: e.path.clone(),
+                    name: display_name_for_path(&e.path),
+                    subtitle: location_label(location_for_path(&e.path), &self.catalog),
+                    allowed: e.allowed,
+                    active: self.system_state.is_active(cap, &e.path),
+                })
+                .collect();
+            let denied = self
+                .system_state
+                .pending_denied_for(cap)
+                .into_iter()
+                .take(4)
+                .map(|d| DisplayDeniedRow {
+                    path: d.path.clone(),
+                    at_sec: d.at,
+                    hash_changed: d.hash_changed,
+                })
+                .collect();
+            let (title, desc, badge) = match cap {
+                PrivacyCapability::ScreenRecording => (
+                    self.catalog.tr("Screen Recording").to_string(),
+                    self.catalog
+                        .tr("Choose which applications can capture and record your screen.")
+                        .to_string(),
+                    self.catalog.tr("Capturing now").to_string(),
+                ),
+                PrivacyCapability::Microphone => (
+                    self.catalog.tr("Microphone").to_string(),
+                    self.catalog
+                        .tr("Choose which applications can access your microphone.")
+                        .to_string(),
+                    self.catalog.tr("In use").to_string(),
+                ),
+                PrivacyCapability::Camera => (
+                    self.catalog.tr("Camera").to_string(),
+                    self.catalog
+                        .tr("Choose which applications can access your camera.")
+                        .to_string(),
+                    self.catalog.tr("In use").to_string(),
+                ),
+                PrivacyCapability::ClipboardMonitor => (
+                    self.catalog.tr("Clipboard").to_string(),
+                    self.catalog
+                        .tr("Choose which applications can monitor your clipboard in the background.")
+                        .to_string(),
+                    self.catalog.tr("Watching").to_string(),
+                ),
+            };
+            (title, desc, self.system_state.supported, badge, rows, denied)
         } else {
             let rows = self
                 .policy
@@ -814,6 +1236,7 @@ impl Render for PrivacyView {
                 .map(|d| DisplayDeniedRow {
                     path: d.path.clone(),
                     at_sec: d.at_sec,
+                    hash_changed: false,
                 })
                 .collect();
             (
@@ -931,15 +1354,59 @@ impl Render for PrivacyView {
                     .child(SharedString::from(
                         self.catalog.tr("Privacy").to_uppercase(),
                     )),
-            )
-            .child(make_sidebar_row(
+            );
+
+        if self.config.use_system_privacy {
+            let sys_caps = [
+                (
+                    "screen-sharing",
+                    self.catalog.tr("Screen Recording"),
+                    ShellIcon::ScreenMirroring,
+                    PrivacyCapability::ScreenRecording,
+                ),
+                (
+                    "microphone",
+                    self.catalog.tr("Microphone"),
+                    ShellIcon::Microphone,
+                    PrivacyCapability::Microphone,
+                ),
+                (
+                    "camera",
+                    self.catalog.tr("Camera"),
+                    ShellIcon::Camera,
+                    PrivacyCapability::Camera,
+                ),
+                (
+                    "clipboard",
+                    self.catalog.tr("Clipboard"),
+                    ShellIcon::Clipboard,
+                    PrivacyCapability::ClipboardMonitor,
+                ),
+            ];
+            for (id_key, label, icon, cap) in sys_caps {
+                let selected = self.active_category == ActivePrivacyCategory::System(cap);
+                let count = self.system_state.allowed_count_for(cap);
+                sidebar = sidebar.child(make_sidebar_row(
+                    id_key.to_string(),
+                    label.to_string(),
+                    icon,
+                    count,
+                    selected,
+                    ActivePrivacyCategory::System(cap),
+                ));
+            }
+        } else {
+            let is_screen_sharing =
+                self.active_category == ActivePrivacyCategory::System(PrivacyCapability::ScreenRecording);
+            sidebar = sidebar.child(make_sidebar_row(
                 "screen-sharing".to_string(),
                 self.catalog.tr("Screen Sharing").to_string(),
                 ShellIcon::ScreenMirroring,
                 screen_allowed_count,
                 is_screen_sharing,
-                ActivePrivacyCategory::ScreenSharing,
+                ActivePrivacyCategory::System(PrivacyCapability::ScreenRecording),
             ));
+        }
 
         for plug in &self.plugin_categories {
             let selected = self.active_category == ActivePrivacyCategory::Plugin(plug.id.clone());
@@ -954,23 +1421,221 @@ impl Render for PrivacyView {
         }
 
         // --- Right pane header ---
-        let header = div()
+        let mut header_row = div()
+            .w_full()
             .flex()
-            .flex_col()
-            .gap(px((4.0 * font_scale).round()))
+            .items_start()
+            .justify_between()
+            .gap(px(gap_sm))
             .child(
                 div()
-                    .text_size(px(m.plain_font + 3.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(panel_text))
-                    .child(SharedString::from(header_title)),
-            )
-            .child(
-                div()
-                    .text_size(px(m.sub_font))
-                    .text_color(rgb(muted_panel))
-                    .child(SharedString::from(header_desc)),
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .gap(px((4.0 * font_scale).round()))
+                    .child(
+                        div()
+                            .text_size(px(m.plain_font + 3.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(panel_text))
+                            .child(SharedString::from(header_title)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(m.sub_font))
+                            .text_color(rgb(muted_panel))
+                            .child(SharedString::from(header_desc)),
+                    ),
             );
+
+        if self.config.use_system_privacy
+            && self.system_state.supported
+            && self.system_state.enabled
+        {
+            let dot_sz = (7.0 * font_scale).round();
+            let pause_ent = cx.entity().downgrade();
+            let pause_btn = self.track_rect(
+                "btn-pause-protection",
+                renku_button(
+                    &self.theme,
+                    self.catalog.tr("Pause…"),
+                    ButtonStyle::Standard,
+                    move |_: &MouseDownEvent, _win, app| {
+                        let _ = pause_ent.update(app, |this, cx| {
+                            this.open_pause_modal(cx);
+                        });
+                    },
+                ),
+            );
+            header_row = header_row.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(gap_sm))
+                    .child(
+                        div()
+                            .px(px((8.0 * font_scale).round()))
+                            .py(px((3.0 * font_scale).round()))
+                            .rounded(px(10.0))
+                            .bg(rgb(live_pill_bg))
+                            .flex()
+                            .items_center()
+                            .gap(px((5.0 * font_scale).round()))
+                            .child(
+                                div()
+                                    .w(px(dot_sz))
+                                    .h(px(dot_sz))
+                                    .rounded(px(dot_sz * 0.5))
+                                    .bg(rgb(live_green)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(m.sub_font))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(live_green))
+                                    .child(SharedString::from(
+                                        self.catalog.tr("Protection Active").to_string(),
+                                    )),
+                            ),
+                    )
+                    .child(pause_btn),
+            );
+        }
+        let header = header_row;
+
+        // --- Optional Global Protection Unsupported / Paused / Not Installed Banners ---
+        let mut status_banner: Option<Div> = None;
+        if self.config.use_system_privacy && !self.system_state.supported {
+            let info_bg = if is_dark { 0x3a3224 } else { 0xfdf6e4 };
+            let info_border = if is_dark { 0x6b5835 } else { 0xd9c28a };
+            let card = div()
+                .w_full()
+                .rounded(px(4.0))
+                .bg(rgb(info_bg))
+                .border_1()
+                .border_color(rgb(info_border))
+                .px(px((12.0 * font_scale).round()))
+                .py(px((9.0 * font_scale).round()))
+                .flex()
+                .flex_col()
+                .gap(px((2.0 * font_scale).round()))
+                .child(
+                    div()
+                        .text_size(px(m.plain_font))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(panel_text))
+                        .child(SharedString::from(
+                            self.catalog
+                                .tr("System update required for privacy protection")
+                                .to_string(),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(m.sub_font))
+                        .text_color(rgb(muted_panel))
+                        .child(SharedString::from(
+                            self.catalog
+                                .tr("Update RenkuOS to enable per-app privacy controls.")
+                                .to_string(),
+                        )),
+                );
+            status_banner = Some(self.track_rect("unsupported-os-banner", div().w_full().child(card)));
+        } else if self.config.use_system_privacy && !self.system_state.enabled {
+            let enable_ent = cx.entity().downgrade();
+            let enable_btn = self.track_rect(
+                "btn-enable-protection",
+                renku_button(
+                    &self.theme,
+                    self.catalog.tr("Enable Protection"),
+                    ButtonStyle::Primary,
+                    move |_: &MouseDownEvent, _win, app| {
+                        let _ = enable_ent.update(app, |this, cx| {
+                            this.enable_protection(cx);
+                        });
+                    },
+                ),
+            );
+            let card = div()
+                .w_full()
+                .rounded(px(4.0))
+                .bg(rgb(warn_bg))
+                .border_1()
+                .border_color(rgb(warn_border))
+                .px(px((12.0 * font_scale).round()))
+                .py(px((9.0 * font_scale).round()))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(gap_md))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .gap(px((2.0 * font_scale).round()))
+                        .child(
+                            div()
+                                .text_size(px(m.plain_font))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(panel_text))
+                                .child(SharedString::from(
+                                    self.catalog
+                                        .tr("Privacy protection is paused")
+                                        .to_string(),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(m.sub_font))
+                                .text_color(rgb(muted_panel))
+                                .child(SharedString::from(
+                                    self.catalog
+                                        .tr("Applications can access your screen, microphone, camera, and clipboard without asking.")
+                                        .to_string(),
+                                )),
+                        ),
+                )
+                .child(div().flex_shrink_0().child(enable_btn));
+            status_banner = Some(self.track_rect("paused-banner", div().w_full().child(card)));
+        } else if self.config.show_not_installed_banner {
+            let info_bg = if is_dark { 0x2b333d } else { 0xeef4fb };
+            let info_border = if is_dark { 0x455568 } else { 0xb7cde6 };
+            let card = div()
+                .w_full()
+                .rounded(px(4.0))
+                .bg(rgb(info_bg))
+                .border_1()
+                .border_color(rgb(info_border))
+                .px(px((12.0 * font_scale).round()))
+                .py(px((9.0 * font_scale).round()))
+                .flex()
+                .flex_col()
+                .gap(px((2.0 * font_scale).round()))
+                .child(
+                    div()
+                        .text_size(px(m.plain_font))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(panel_text))
+                        .child(SharedString::from(
+                            self.catalog
+                                .tr("System privacy protection is not installed")
+                                .to_string(),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(m.sub_font))
+                        .text_color(rgb(muted_panel))
+                        .child(SharedString::from(
+                            self.catalog
+                                .tr("Applications run freely without permission prompts. Install Renku Privacy from HaikuDepot to enable per-app controls.")
+                                .to_string(),
+                        )),
+                );
+            status_banner = Some(self.track_rect("not-installed-banner", div().w_full().child(card)));
+        }
 
         // --- Optional progressive-disclosure "Recently blocked" banner ---
         let mut denied_section: Option<Div> = None;
@@ -1000,8 +1665,32 @@ impl Render for PrivacyView {
                 let req_path = req.path.clone();
                 let name = display_name_for_path(&req.path);
                 let rel = format_relative_time(now_sec, req.at_sec, &self.catalog);
-                let sub = format!("{} · {rel}", self.catalog.tr("Blocked"));
+                let sub = if req.hash_changed {
+                    format!("{} · {rel}", self.catalog.tr("Binary changed"))
+                } else {
+                    format!("{} · {rel}", self.catalog.tr("Blocked"))
+                };
                 let cached_icon = self.icon_cache.get(&req.path).cloned().flatten();
+                let deny_ent = cx.entity().downgrade();
+                let deny_path = req_path.clone();
+                let deny_btn = self.track_rect(
+                    format!("deny-denied:{req_path}"),
+                    renku_button(
+                        &self.theme,
+                        self.catalog.tr("Don't Allow"),
+                        ButtonStyle::Standard,
+                        move |_: &MouseDownEvent, _win, app| {
+                            let _ = deny_ent.update(app, |this, cx| {
+                                this.deny_denied_app(&deny_path, cx);
+                            });
+                        },
+                    ),
+                );
+                let allow_style = if self.config.use_system_privacy && !self.system_state.enabled {
+                    ButtonStyle::Standard
+                } else {
+                    ButtonStyle::Primary
+                };
                 let allow_ent = cx.entity().downgrade();
                 let allow_path = req_path.clone();
                 let allow_btn = self.track_rect(
@@ -1009,7 +1698,7 @@ impl Render for PrivacyView {
                     renku_button(
                         &self.theme,
                         self.catalog.tr("Allow"),
-                        ButtonStyle::Primary,
+                        allow_style,
                         move |_: &MouseDownEvent, _win, app| {
                             let _ = allow_ent.update(app, |this, cx| {
                                 this.allow_denied_app(&allow_path, cx);
@@ -1059,7 +1748,15 @@ impl Render for PrivacyView {
                                         ),
                                 ),
                         )
-                        .child(allow_btn),
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px((6.0 * font_scale).round()))
+                                .child(deny_btn)
+                                .child(allow_btn),
+                        ),
                 );
             }
             denied_section = Some(card);
@@ -1080,6 +1777,13 @@ impl Render for PrivacyView {
         let end = (start + visible_rows).min(total_apps);
 
         let list_body = if total_apps == 0 {
+            let empty_title = if self.config.use_system_privacy && !self.system_state.supported {
+                self.catalog
+                    .tr("Privacy controls require a system update")
+                    .to_string()
+            } else {
+                self.catalog.tr("No applications allowed").to_string()
+            };
             let mut empty_col = div()
                 .flex_1()
                 .h_full()
@@ -1095,9 +1799,7 @@ impl Render for PrivacyView {
                         .text_size(px(m.plain_font + 1.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(doc_text))
-                        .child(SharedString::from(
-                            self.catalog.tr("No applications allowed").to_string(),
-                        )),
+                        .child(SharedString::from(empty_title)),
                 );
             if allow_add_app {
                 let add_ent = cx.entity().downgrade();
@@ -1378,6 +2080,10 @@ impl Render for PrivacyView {
             .gap(px(gap_md))
             .child(header);
 
+        if let Some(banner) = status_banner {
+            right_pane = right_pane.child(banner);
+        }
+
         if let Some(card) = denied_section {
             right_pane = right_pane.child(card);
         }
@@ -1436,11 +2142,155 @@ impl Render for PrivacyView {
             ));
         }
 
+        // --- Optional Password Confirmation Modal to Pause Protection ---
+        if self.pause_modal_open {
+            root = root.child(self.render_pause_modal(is_dark, font_scale, err_fg, cx));
+        }
+
         root
     }
 }
 
 impl PrivacyView {
+    fn render_pause_modal(
+        &mut self,
+        is_dark: bool,
+        font_scale: f32,
+        err_fg: u32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let m = self.theme.metrics();
+        let panel_bg = self.theme.panel_bg;
+        let panel_text = self.theme.panel_text;
+        let muted_panel = blend_rgb(panel_text, panel_bg, 0.36);
+        let border_col = if is_dark {
+            0x545454
+        } else {
+            tint_color(panel_bg, B_DARKEN_2_TINT)
+        };
+        let modal_w = (400.0 * font_scale).round();
+
+        let pw_input = renku_password_control(
+            &self.theme,
+            &self.pause_password,
+            self.catalog.tr("Password"),
+            m.plain_font,
+            true,
+            None,
+        );
+
+        let cancel_ent = cx.entity().downgrade();
+        let cancel_btn = self.track_rect(
+            "pause-cancel",
+            renku_button(
+                &self.theme,
+                self.catalog.tr("Cancel"),
+                ButtonStyle::Standard,
+                move |_: &MouseDownEvent, _win, app| {
+                    let _ = cancel_ent.update(app, |this, cx| {
+                        this.close_pause_modal(cx);
+                    });
+                },
+            ),
+        );
+
+        let confirm_ent = cx.entity().downgrade();
+        let confirm_btn = self.track_rect(
+            "pause-confirm",
+            renku_button(
+                &self.theme,
+                self.catalog.tr("Pause Protection"),
+                ButtonStyle::Primary,
+                move |_: &MouseDownEvent, _win, app| {
+                    let _ = confirm_ent.update(app, |this, cx| {
+                        this.submit_pause_password(cx);
+                    });
+                },
+            ),
+        );
+
+        let mut dialog = div()
+            .w(px(modal_w))
+            .bg(rgb(panel_bg))
+            .border_1()
+            .border_color(rgb(border_col))
+            .rounded(px(4.0))
+            .p(px((16.0 * font_scale).round()))
+            .flex()
+            .flex_col()
+            .gap(px((10.0 * font_scale).round()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px((4.0 * font_scale).round()))
+                    .child(
+                        div()
+                            .text_size(px(m.plain_font + 2.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(panel_text))
+                            .child(SharedString::from(
+                                self.catalog
+                                    .tr("Pause Privacy Protection?")
+                                    .to_string(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(m.sub_font))
+                            .text_color(rgb(muted_panel))
+                            .child(SharedString::from(
+                                self.catalog
+                                    .tr("Enter your password to temporarily pause privacy protection.")
+                                    .to_string(),
+                            )),
+                    ),
+            )
+            .child(pw_input);
+
+        if let Some(ref err_text) = self.pause_error {
+            dialog = dialog.child(self.track_rect(
+                "pause-error",
+                div()
+                    .text_size(px(m.sub_font))
+                    .text_color(rgb(err_fg))
+                    .child(SharedString::from(err_text.clone())),
+            ));
+        }
+
+        dialog = dialog.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px((8.0 * font_scale).round()))
+                .child(cancel_btn)
+                .child(confirm_btn),
+        );
+
+        let dismiss_ent = cx.entity().downgrade();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(0x0000_0048))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, move |_, _win, app: &mut App| {
+                let _ = dismiss_ent.update(app, |this, cx| {
+                    this.close_pause_modal(cx);
+                });
+            })
+            .child(dialog)
+    }
+
     fn render_picker_modal(
         &mut self,
         is_dark: bool,
@@ -1666,6 +2516,25 @@ impl PrivacyView {
             ),
         );
 
+        let picker_subtitle = match self.active_category {
+            ActivePrivacyCategory::System(PrivacyCapability::ScreenRecording) => self
+                .catalog
+                .tr("Select an installed application to allow screen recording."),
+            ActivePrivacyCategory::System(PrivacyCapability::Microphone) => self
+                .catalog
+                .tr("Select an installed application to allow microphone access."),
+            ActivePrivacyCategory::System(PrivacyCapability::Camera) => self
+                .catalog
+                .tr("Select an installed application to allow camera access."),
+            ActivePrivacyCategory::System(PrivacyCapability::ClipboardMonitor) => self
+                .catalog
+                .tr("Select an installed application to allow clipboard monitoring."),
+            ActivePrivacyCategory::Plugin(_) => self
+                .catalog
+                .tr("Select an installed application to grant access."),
+        }
+        .to_string();
+
         let dialog = div()
             .w(px(modal_w))
             .bg(rgb(panel_bg))
@@ -1698,11 +2567,7 @@ impl PrivacyView {
                         div()
                             .text_size(px(m.sub_font))
                             .text_color(rgb(muted_panel))
-                            .child(SharedString::from(
-                                self.catalog
-                                    .tr("Select an installed application to allow screen sharing.")
-                                    .to_string(),
-                            )),
+                            .child(SharedString::from(picker_subtitle)),
                     ),
             )
             .child(search_input)

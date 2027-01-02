@@ -201,3 +201,40 @@ Ethernet Connected	Shell		Ethernet connecté
 All caught up	Shell		Tout est lu
 unread notification	Shell		notification non lue
 unread notifications	Shell		notifications non lues
+Screen Recording	Privacy		Enregistrement d’écran
+Microphone	Privacy		Microphone
+Camera	Privacy		Caméra
+Allow Once	Privacy		Autoriser une fois
+Access denied	Privacy		Accès refusé
+Privacy protection paused	Privacy		Protection de la confidentialité en pause
+Privacy protection enabled	Privacy		Protection de la confidentialité activée
+Choose which applications can capture and record your screen.	Privacy		Choisissez les applications autorisées à capturer et enregistrer votre écran.
+Choose which applications can access your microphone.	Privacy		Choisissez les applications autorisées à accéder à votre microphone.
+In use	Privacy		En cours d’utilisation
+Choose which applications can access your camera.	Privacy		Choisissez les applications autorisées à accéder à votre caméra.
+Choose which applications can monitor your clipboard in the background.	Privacy		Choisissez les applications autorisées à surveiller votre presse-papiers en arrière-plan.
+Watching	Privacy		Surveillance
+Pause…	Privacy		Mettre en pause…
+Protection Active	Privacy		Protection active
+System update required for privacy protection	Privacy		Mise à jour du système requise pour la protection
+Update RenkuOS to enable per-app privacy controls.	Privacy		Mettez à jour RenkuOS pour activer les contrôles de confidentialité par application.
+Enable Protection	Privacy		Activer la protection
+Privacy protection is paused	Privacy		La protection de la confidentialité est en pause
+Applications can access your screen, microphone, camera, and clipboard without asking.	Privacy		Les applications peuvent accéder à votre écran, microphone, caméra et presse-papiers sans demander.
+System privacy protection is not installed	Privacy		La protection de la confidentialité n’est pas installée
+Applications run freely without permission prompts. Install Renku Privacy from HaikuDepot to enable per-app controls.	Privacy		Les applications fonctionnent librement sans demande d’autorisation. Installez Renku Privacy depuis HaikuDepot pour activer les contrôles par application.
+Binary changed	Privacy		Exécutable modifié
+Privacy controls require a system update	Privacy		Les contrôles de confidentialité nécessitent une mise à jour
+Password	Privacy		Mot de passe
+Pause Protection	Privacy		Mettre en pause
+Pause Privacy Protection?	Privacy		Mettre la protection en pause ?
+Enter your password to temporarily pause privacy protection.	Privacy		Saisissez votre mot de passe pour suspendre temporairement la protection.
+Select an installed application to allow screen recording.	Privacy		Sélectionnez une application installée pour autoriser l’enregistrement d’écran.
+Select an installed application to allow microphone access.	Privacy		Sélectionnez une application installée pour autoriser l’accès au microphone.
+Select an installed application to allow camera access.	Privacy		Sélectionnez une application installée pour autoriser l’accès à la caméra.
+Select an installed application to allow clipboard monitoring.	Privacy		Sélectionnez une application installée pour autoriser la surveillance du presse-papiers.
+Select an installed application to grant access.	Privacy		Sélectionnez une application installée pour accorder l’accès.
+"{app}" wants to access your microphone.	Privacy		« {app} » souhaite accéder à votre microphone.
+"{app}" wants to access your camera.	Privacy		« {app} » souhaite accéder à votre caméra.
+"{app}" wants to monitor your clipboard.	Privacy		« {app} » souhaite surveiller votre presse-papiers.
+"{app}" has changed since you last allowed it. Review before granting access.	Privacy		« {app} » a été modifié depuis votre dernière autorisation. Vérifiez avant d’accorder l’accès.

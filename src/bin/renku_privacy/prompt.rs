@@ -19,7 +19,8 @@ use renku_shell::i18n::Catalog;
 use renku_shell::icons::{ShellIcon, icon_image};
 use renku_shell::media_thumb::bgra_to_render_image;
 use renku_shell::plugins::{self, PrivacyPluginCategory};
-use renku_shell::privacy::{self, display_name_for_path};
+use renku_shell::privacy::{self, PrivacyCapability, PrivacyDecision, display_name_for_path};
+use renku_shell::privacy_ffi;
 use renku_shell::status::blend_rgb;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -29,11 +30,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub const PROMPT_BASE_WIDTH: f32 = 456.0;
-pub const PROMPT_BASE_HEIGHT: f32 = 196.0;
+pub const PROMPT_BASE_HEIGHT: f32 = 216.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptOutcome {
     Allowed,
+    AllowedOnce,
     Denied,
     OpenedSettings,
 }
@@ -45,12 +47,15 @@ pub struct PrivacyPromptConfig {
     pub policy_path: PathBuf,
     pub plugin_dirs_override: Option<Vec<PathBuf>>,
     pub launch_settings_on_link: bool,
+    pub prompt_nonce: Option<String>,
+    pub hash_changed: bool,
 }
 
 pub struct PrivacyPromptView {
     theme: HaikuTheme,
     catalog: Catalog,
     config: PrivacyPromptConfig,
+    system_cap: Option<PrivacyCapability>,
     plugin: Option<PrivacyPluginCategory>,
     focus_handle: FocusHandle,
     app_icon: Option<Arc<RenderImage>>,
@@ -71,7 +76,8 @@ impl PrivacyPromptView {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
-        let plugin = if config.category_id == "screen-sharing" {
+        let system_cap = PrivacyCapability::from_wire_or_category(&config.category_id);
+        let plugin = if system_cap.is_some() {
             None
         } else {
             let list = match &config.plugin_dirs_override {
@@ -91,6 +97,7 @@ impl PrivacyPromptView {
             theme,
             catalog,
             config,
+            system_cap,
             plugin,
             focus_handle,
             app_icon,
@@ -102,28 +109,87 @@ impl PrivacyPromptView {
 
     pub fn window_title(&self) -> String {
         if let Some(ref plug) = self.plugin {
-            plug.title.clone()
-        } else {
-            self.catalog.tr("Screen Sharing").to_string()
+            return plug.title.clone();
+        }
+        match self.system_cap {
+            Some(PrivacyCapability::ScreenRecording) => {
+                self.catalog.tr("Screen Recording").to_string()
+            }
+            Some(PrivacyCapability::Microphone) => self.catalog.tr("Microphone").to_string(),
+            Some(PrivacyCapability::Camera) => self.catalog.tr("Camera").to_string(),
+            Some(PrivacyCapability::ClipboardMonitor) => {
+                self.catalog.tr("Clipboard").to_string()
+            }
+            None => self.catalog.tr("Privacy").to_string(),
         }
     }
 
     fn headline(&self) -> String {
         let app_name = display_name_for_path(&self.config.app_path);
         if let Some(ref plug) = self.plugin {
-            self.catalog
+            return self
+                .catalog
                 .tr("\"{app}\" wants to access {category}.")
                 .replace("{app}", &app_name)
-                .replace("{category}", &plug.title)
-        } else {
-            self.catalog
+                .replace("{category}", &plug.title);
+        }
+        match self.system_cap {
+            Some(PrivacyCapability::ScreenRecording) => self
+                .catalog
                 .tr("\"{app}\" wants to capture and share your screen.")
+                .replace("{app}", &app_name),
+            Some(PrivacyCapability::Microphone) => self
+                .catalog
+                .tr("\"{app}\" wants to access your microphone.")
+                .replace("{app}", &app_name),
+            Some(PrivacyCapability::Camera) => self
+                .catalog
+                .tr("\"{app}\" wants to access your camera.")
+                .replace("{app}", &app_name),
+            Some(PrivacyCapability::ClipboardMonitor) => self
+                .catalog
+                .tr("\"{app}\" wants to monitor your clipboard.")
+                .replace("{app}", &app_name),
+            None => self
+                .catalog
+                .tr("\"{app}\" wants to access {category}.")
                 .replace("{app}", &app_name)
+                .replace("{category}", &self.config.category_id),
         }
     }
 
-    fn apply_decision(&mut self, allow: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let result = if let Some(ref plug) = self.plugin {
+    fn capability_icon(&self) -> ShellIcon {
+        if let Some(ref plug) = self.plugin {
+            return plug.icon;
+        }
+        match self.system_cap {
+            Some(PrivacyCapability::ScreenRecording) => ShellIcon::ScreenMirroring,
+            Some(PrivacyCapability::Microphone) => ShellIcon::Microphone,
+            Some(PrivacyCapability::Camera) => ShellIcon::Camera,
+            Some(PrivacyCapability::ClipboardMonitor) => ShellIcon::Clipboard,
+            None => ShellIcon::Lock,
+        }
+    }
+
+    fn apply_decision(
+        &mut self,
+        decision: PrivacyDecision,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let allow = decision != PrivacyDecision::Deny;
+        let result = if let Some(ref nonce) = self.config.prompt_nonce {
+            privacy_ffi::resolve_prompt_or_persist(
+                nonce,
+                &self.config.app_path,
+                self.system_cap,
+                decision,
+                privacy_ffi::resolve_prompt,
+                privacy_ffi::set_policy,
+            )
+        } else if let Some(cap) = self.system_cap.filter(|_| privacy_ffi::is_available()) {
+            privacy_ffi::set_policy(&self.config.app_path, cap, allow)
+        } else if let Some(ref plug) = self.plugin {
             let action = if allow { "allow" } else { "revoke" };
             plugins::run_privacy_plugin_action(&plug.plugin_path, action, &self.config.app_path)
                 .map(|_| ())
@@ -143,10 +209,10 @@ impl PrivacyPromptView {
 
         match result {
             Ok(()) => {
-                self.outcome.set(if allow {
-                    PromptOutcome::Allowed
-                } else {
-                    PromptOutcome::Denied
+                self.outcome.set(match decision {
+                    PrivacyDecision::Allow => PromptOutcome::Allowed,
+                    PrivacyDecision::AllowOnce => PromptOutcome::AllowedOnce,
+                    PrivacyDecision::Deny => PromptOutcome::Denied,
                 });
                 window.remove_window();
                 cx.quit();
@@ -162,8 +228,15 @@ impl PrivacyPromptView {
     }
 
     fn open_privacy_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ref nonce) = self.config.prompt_nonce {
+            let _ = privacy_ffi::resolve_prompt(nonce, PrivacyDecision::Deny);
+        }
         if self.config.launch_settings_on_link {
-            let _ = Command::new("/boot/system/preferences/Privacy").spawn();
+            let mut cmd = Command::new("/boot/system/preferences/Privacy");
+            if let Some(cap) = self.system_cap {
+                cmd.arg("--capability").arg(cap.as_wire_name());
+            }
+            let _ = cmd.spawn();
         }
         self.outcome.set(PromptOutcome::OpenedSettings);
         window.remove_window();
@@ -171,10 +244,10 @@ impl PrivacyPromptView {
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match ev.keystroke.key.as_str() {
-            "enter" => self.apply_decision(true, window, cx),
-            "escape" => self.apply_decision(false, window, cx),
-            _ => {}
+        // Never bind Enter to Allow: an unexpected permission dialog popping
+        // up while the user is typing could be accidentally approved.
+        if ev.keystroke.key.as_str() == "escape" {
+            self.apply_decision(PrivacyDecision::Deny, window, cx);
         }
     }
 
@@ -218,12 +291,10 @@ impl Render for PrivacyPromptView {
         let panel_text = self.theme.panel_text;
         let muted = blend_rgb(panel_text, panel_bg, 0.36);
         let err_fg = if is_dark { 0xff6b63 } else { 0xb52424 };
+        let warn_bg = if is_dark { 0x3a3224 } else { 0xfdf6e4 };
+        let warn_border = if is_dark { 0x6b5835 } else { 0xd9c28a };
 
-        let fallback_icon = self
-            .plugin
-            .as_ref()
-            .map(|p| p.icon)
-            .unwrap_or(ShellIcon::ScreenMirroring);
+        let fallback_icon = self.capability_icon();
         let icon_el = if let Some(ref img_handle) = self.app_icon {
             div()
                 .w(px(icon_px))
@@ -258,13 +329,20 @@ impl Render for PrivacyPromptView {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px((6.0 * font_scale).round()))
+            .gap(px((5.0 * font_scale).round()))
             .child(
                 div()
                     .text_size(px(m.plain_font + 2.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(panel_text))
                     .child(SharedString::from(self.headline())),
+            )
+            .child(
+                div()
+                    .text_size(px((m.sub_font - 0.5).max(10.0)))
+                    .text_color(rgb(muted))
+                    .truncate()
+                    .child(SharedString::from(self.config.app_path.clone())),
             )
             .child(
                 div()
@@ -276,6 +354,27 @@ impl Render for PrivacyPromptView {
                             .to_string(),
                     )),
             );
+
+        if self.config.hash_changed {
+            let app_name = display_name_for_path(&self.config.app_path);
+            let warn_msg = self
+                .catalog
+                .tr("\"{app}\" has changed since you last allowed it. Review before granting access.")
+                .replace("{app}", &app_name);
+            text_col = text_col.child(
+                div()
+                    .w_full()
+                    .rounded(px(4.0))
+                    .bg(rgb(warn_bg))
+                    .border_1()
+                    .border_color(rgb(warn_border))
+                    .px(px((8.0 * font_scale).round()))
+                    .py(px((6.0 * font_scale).round()))
+                    .text_size(px(m.sub_font))
+                    .text_color(rgb(panel_text))
+                    .child(SharedString::from(warn_msg)),
+            );
+        }
 
         if let Some(ref err) = self.error_text {
             text_col = text_col.child(
@@ -310,7 +409,7 @@ impl Render for PrivacyPromptView {
                 ButtonStyle::Standard,
                 move |_: &MouseDownEvent, win, app| {
                     let _ = deny_ent.update(app, |this, cx| {
-                        this.apply_decision(false, win, cx);
+                        this.apply_decision(PrivacyDecision::Deny, win, cx);
                     });
                 },
             ),
@@ -325,11 +424,36 @@ impl Render for PrivacyPromptView {
                 ButtonStyle::Primary,
                 move |_: &MouseDownEvent, win, app| {
                     let _ = allow_ent.update(app, |this, cx| {
-                        this.apply_decision(true, win, cx);
+                        this.apply_decision(PrivacyDecision::Allow, win, cx);
                     });
                 },
             ),
         );
+
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap(px(gap_sm))
+            .child(deny_btn);
+
+        if self.config.prompt_nonce.is_some() {
+            let once_ent = cx.entity().downgrade();
+            let once_btn = self.track_rect(
+                "prompt-allow-once",
+                renku_button(
+                    &self.theme,
+                    self.catalog.tr("Allow Once"),
+                    ButtonStyle::Standard,
+                    move |_: &MouseDownEvent, win, app| {
+                        let _ = once_ent.update(app, |this, cx| {
+                            this.apply_decision(PrivacyDecision::AllowOnce, win, cx);
+                        });
+                    },
+                ),
+            );
+            actions = actions.child(once_btn);
+        }
+        actions = actions.child(allow_btn);
 
         div()
             .id("privacy-prompt-root")
@@ -366,14 +490,7 @@ impl Render for PrivacyPromptView {
                             .justify_between()
                             .gap(px(gap_sm))
                             .child(settings_btn)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(gap_sm))
-                                    .child(deny_btn)
-                                    .child(allow_btn),
-                            ),
+                            .child(actions),
                     ),
             )
     }
