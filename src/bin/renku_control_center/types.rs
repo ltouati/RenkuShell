@@ -200,6 +200,8 @@ pub(crate) struct ControlCenterView {
     pub(crate) popover_height: f32,
     #[cfg(test)]
     pub(crate) test_rects: std::rc::Rc<std::cell::RefCell<HashMap<String, gpui::Bounds<gpui::Pixels>>>>,
+    #[cfg(test)]
+    pub(crate) pause_live_sync: bool,
 }
 
 impl Drop for ControlCenterView {

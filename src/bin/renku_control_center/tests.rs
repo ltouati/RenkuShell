@@ -168,6 +168,7 @@ fn escape_in_subpanes_returns_to_main_and_escape_on_main_quits() {
                 .timer(Duration::from_millis(60))
                 .await;
             let _ = handle.update(cx, |view, _, cx| {
+                view.pause_live_sync = true;
                 view.pane_sync_gen = view.pane_sync_gen.wrapping_add(1);
                 view.status.network_kind = NetworkKind::Wifi;
                 view.status.wifi_connected = true;

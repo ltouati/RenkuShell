@@ -158,6 +158,8 @@ impl ControlCenterView {
                 * (theme.metrics().plain_font / 12.0).clamp(1.0, 2.0),
             #[cfg(test)]
             test_rects: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+            #[cfg(test)]
+            pause_live_sync: false,
         };
         view.load_initial_state(initial_pane, cx);
         view.start_live_system_sync(cx);
@@ -182,6 +184,10 @@ impl ControlCenterView {
         cx.spawn(async move |weak, cx| {
             let mut incoming = status_bg.await;
             let _ = weak.update(cx, |this, cx| {
+                #[cfg(test)]
+                if this.pause_live_sync {
+                    return;
+                }
                 let guards = this.current_drag_guards();
                 incoming.dark_mode = this.theme.is_dark();
                 let diff = live_sync::reconcile_status(&mut this.status, incoming, &guards);
@@ -210,6 +216,10 @@ impl ControlCenterView {
 
             let widgets = widgets_bg.await;
             let _ = weak.update(cx, |this, cx| {
+                #[cfg(test)]
+                if this.pause_live_sync {
+                    return;
+                }
                 let guards = this.current_drag_guards();
                 this.reconcile_incoming_widgets(widgets, &guards.widget_ids);
                 if let Some(mut saved) = this.raw_saved_layout.take() {
@@ -329,6 +339,10 @@ impl ControlCenterView {
 
                 let alive = weak
                     .update(cx, |this, cx| {
+                        #[cfg(test)]
+                        if this.pause_live_sync {
+                            return;
+                        }
                         let guards = this.current_drag_guards();
                         incoming.dark_mode = this.theme.is_dark();
 
