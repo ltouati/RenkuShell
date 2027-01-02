@@ -5,7 +5,7 @@
 # Auto-update RenkuOS desktop & service .hpkg packages (RenkuDeskbar, RenkuShell,
 # RenkuLockScreen, RenkuMissionControl, RenkuSpotLight, RenkuQuickLook, RenkuPreview, RenkuCast,
 # RenkuCapture, RenkuConsole, RenkuNotes, RenkuAirPrint, RenkuMdns, RenkuDrop,
-# RenkuPasswords, RenkuCalendar, RenkuClipboard, Remote Desktop) from GitHub Releases, and optionally delegate to `rsl-auto-update`
+# RenkuPasswords, RenkuCalendar, RenkuClipboard, RenkuPrivacy, Remote Desktop) from GitHub Releases, and optionally delegate to `rsl-auto-update`
 # for Virtualization/RSL/Venus.
 #
 # Dependencies: bash, curl, sha256sum, pkgman, grep, sed, awk (all built into RenkuOS).
@@ -51,6 +51,7 @@ COMPONENT_SPECS=(
     "passwords|${RENKU_PASSWORDS_REPO:-ltouati/RenkuPasswords}|renku_passwords|RenkuPasswords|passwords"
     "calendar|${RENKU_CALENDAR_REPO:-ltouati/RenkuCalendar}|renku_calendar|RenkuCalendar|calendar"
     "clipboard|${RENKU_CLIPBOARD_REPO:-ltouati/RenkuClipboard}|renku_clipboard|RenkuClipboard|clipboard"
+    "privacy|${RENKU_PRIVACY_REPO:-ltouati/RenkuPrivacy}|renku_privacy|RenkuPrivacy|privacy"
     "remote-desktop|${RENKU_REMOTE_DESKTOP_REPO:-ltouati/HaikuRemoteDesktop}|HaikuRemoteDesktop|Remote Desktop|remote-desktop"
 )
 
@@ -84,7 +85,7 @@ Usage: renku-auto-update [options]
 Checks GitHub Releases for all RenkuOS desktop & service packages (RenkuDeskbar,
 RenkuShell, RenkuLockScreen, RenkuMissionControl, RenkuSpotLight, RenkuQuickLook, RenkuPreview,
 RenkuCast, RenkuCapture, RenkuConsole, RenkuNotes, RenkuAirPrint, RenkuMdns,
-RenkuDrop, RenkuPasswords, RenkuCalendar, RenkuClipboard, Remote Desktop), verifies SHA-256 checksums, installs updates atomically via
+RenkuDrop, RenkuPasswords, RenkuCalendar, RenkuClipboard, RenkuPrivacy, Remote Desktop), verifies SHA-256 checksums, installs updates atomically via
 \`pkgman install -R -y\`, and cleanly restarts updated desktop/launch services.
 
 Options:
@@ -667,6 +668,7 @@ restart_updated_services() {
     local mdns_updated="$6"
     local airprint_updated="$7"
     local remote_desktop_updated="${8:-0}"
+    local privacy_updated="${9:-0}"
 
     if [[ "$NO_RESTART" -eq 1 ]]; then
         log "Skipping service restart (--no-restart)."
@@ -691,6 +693,9 @@ restart_updated_services() {
     fi
     if [[ "$airprint_updated" -eq 1 ]]; then
         restart_launch_service "renku_airprintd"
+    fi
+    if [[ "$privacy_updated" -eq 1 ]]; then
+        restart_launch_service "x-vnd.RenkuOS-privacy_server"
     fi
 
     local wait_secs=0
@@ -805,6 +810,7 @@ run_once() {
     local mdns_updated=0
     local airprint_updated=0
     local remote_desktop_updated=0
+    local privacy_updated=0
 
     local spec cid repo prefix display group
     for spec in "${COMPONENT_SPECS[@]}"; do
@@ -876,6 +882,7 @@ run_once() {
             quicklook) quicklook_updated=1 ;;
             mdns) mdns_updated=1 ;;
             airprint) airprint_updated=1 ;;
+            privacy) privacy_updated=1 ;;
             remote-desktop) remote_desktop_updated=1 ;;
         esac
     done
@@ -901,7 +908,7 @@ run_once() {
                 summary="${summary:+${summary}, }${lbl}"
             done
             log "Updated: ${summary}"
-            restart_updated_services "$deskbar_updated" "$shell_updated" "$mc_updated" "$spotlight_updated" "$quicklook_updated" "$mdns_updated" "$airprint_updated" "$remote_desktop_updated"
+            restart_updated_services "$deskbar_updated" "$shell_updated" "$mc_updated" "$spotlight_updated" "$quicklook_updated" "$mdns_updated" "$airprint_updated" "$remote_desktop_updated" "$privacy_updated"
             notify_user "Updated: ${summary}"
         else
             log "ERROR: pkgman install failed; leaving state tags unchanged."

@@ -312,6 +312,7 @@ seed_all_releases() {
   seed_release "$sb" "ltouati/RenkuPasswords" "v0.1.0" "renku_passwords" "passwords-0.1.0"
   seed_release "$sb" "ltouati/RenkuCalendar" "v0.1.0" "renku_calendar" "calendar-0.1.0"
   seed_release "$sb" "ltouati/RenkuClipboard" "v0.1.0" "renku_clipboard" "clipboard-0.1.0"
+  seed_release "$sb" "ltouati/RenkuPrivacy" "v0.1.0" "renku_privacy" "privacy-0.1.0"
   seed_release "$sb" "ltouati/HaikuRemoteDesktop" "v1.0.4" "HaikuRemoteDesktop" "rd-1.0.4"
 }
 
@@ -424,6 +425,7 @@ touch "$SB/pkgs/renku_drop-0.1.0-1-x86_64.hpkg"
 touch "$SB/pkgs/renku_passwords-0.1.0-1-x86_64.hpkg"
 touch "$SB/pkgs/renku_calendar-0.1.0-1-x86_64.hpkg"
 touch "$SB/pkgs/renku_clipboard-0.1.0-1-x86_64.hpkg"
+touch "$SB/pkgs/renku_privacy-0.1.0-1-x86_64.hpkg"
 touch "$SB/pkgs/haikuremotedesktop-1.0.4-1-x86_64.hpkg"
 OUT="$(run_updater "$SB")"
 assert_contains "$OUT" "ahead" "reports newer local renku_spotlight as ahead"
@@ -629,12 +631,12 @@ else
   fail "SIGTERM left stale lock dir behind"
 fi
 
-echo "=== Test 15: New desktop & service components (notes, airprint, mdns, drop, passwords, calendar, clipboard, remote-desktop) ==="
+echo "=== Test 15: New desktop & service components (notes, airprint, mdns, drop, passwords, calendar, clipboard, privacy, remote-desktop) ==="
 SB="$(setup_sandbox)"; ALL_SANDBOXES+=("$SB")
 seed_all_releases "$SB"
 touch "$SB/pkgs/renku_notes-0.1.0-1-x86_64.hpkg"
 touch "$SB/pkgs/haikuremotedesktop-1.0.3-1-x86_64.hpkg"
-OUT="$(MOCK_REMOTE_DESKTOP_RUNNING=1 run_updater "$SB" --only notes,airprint,mdns,drop,passwords,calendar,clipboard,remote-desktop)"
+OUT="$(MOCK_REMOTE_DESKTOP_RUNNING=1 run_updater "$SB" --only notes,airprint,mdns,drop,passwords,calendar,clipboard,privacy,remote-desktop)"
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   [[ -f "$SB/logs/rd_restarted" ]] && break
   sleep 0.05
@@ -647,6 +649,7 @@ assert_contains "$PKGMAN_LINE" "renku_drop-0.1.0-1-x86_64.hpkg" "installs renku_
 assert_contains "$PKGMAN_LINE" "renku_passwords-0.1.0-1-x86_64.hpkg" "installs renku_passwords 0.1.0"
 assert_contains "$PKGMAN_LINE" "renku_calendar-0.1.0-1-x86_64.hpkg" "installs renku_calendar 0.1.0"
 assert_contains "$PKGMAN_LINE" "renku_clipboard-0.1.0-1-x86_64.hpkg" "installs renku_clipboard 0.1.0"
+assert_contains "$PKGMAN_LINE" "renku_privacy-0.1.0-1-x86_64.hpkg" "installs renku_privacy 0.1.0"
 assert_contains "$PKGMAN_LINE" "HaikuRemoteDesktop-1.0.4-1-x86_64.hpkg" "upgrades lowercase haikuremotedesktop 1.0.3 to HaikuRemoteDesktop 1.0.4"
 assert_eq "$(cat "$SB/state/auto-update-notes.tag")" "v0.1.1" "records notes state tag"
 assert_eq "$(cat "$SB/state/auto-update-airprint.tag")" "v0.1.0" "records airprint state tag"
@@ -655,10 +658,12 @@ assert_eq "$(cat "$SB/state/auto-update-drop.tag")" "v0.1.0" "records drop state
 assert_eq "$(cat "$SB/state/auto-update-passwords.tag")" "v0.1.0" "records passwords state tag"
 assert_eq "$(cat "$SB/state/auto-update-calendar.tag")" "v0.1.0" "records calendar state tag"
 assert_eq "$(cat "$SB/state/auto-update-clipboard.tag")" "v0.1.0" "records clipboard state tag"
+assert_eq "$(cat "$SB/state/auto-update-privacy.tag")" "v0.1.0" "records privacy state tag"
 assert_eq "$(cat "$SB/state/auto-update-remote-desktop.tag")" "v1.0.4" "records remote-desktop state tag"
 ACTIONS="$(cat "$SB/logs/actions.log")"
 assert_contains "$ACTIONS" "launch_roster restart renku_mdnsd" "restarts renku_mdnsd service on mdns update"
 assert_contains "$ACTIONS" "launch_roster restart renku_airprintd" "restarts renku_airprintd service on airprint update"
+assert_contains "$ACTIONS" "launch_roster restart x-vnd.RenkuOS-privacy_server" "restarts x-vnd.RenkuOS-privacy_server service on privacy update"
 assert_contains "$ACTIONS" "hey application/x-vnd.Haiku-ScreenCaster quit" "quits running Remote Desktop server on update"
 assert_contains "$ACTIONS" "HaikuRemoteDesktop " "relaunches Remote Desktop server when it was running"
 BOGUS_ERR="$(run_updater "$SB" --only bogus 2>&1 || true)"
@@ -669,6 +674,7 @@ assert_contains "$BOGUS_ERR" "drop" "unknown component error lists drop"
 assert_contains "$BOGUS_ERR" "passwords" "unknown component error lists passwords"
 assert_contains "$BOGUS_ERR" "calendar" "unknown component error lists calendar"
 assert_contains "$BOGUS_ERR" "clipboard" "unknown component error lists clipboard"
+assert_contains "$BOGUS_ERR" "privacy" "unknown component error lists privacy"
 assert_contains "$BOGUS_ERR" "remote-desktop" "unknown component error lists remote-desktop"
 
 echo ""
