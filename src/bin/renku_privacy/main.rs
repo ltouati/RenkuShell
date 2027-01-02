@@ -39,8 +39,30 @@ fn parse_arg_str(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
+const PRIVACY_USAGE: &str = "\
+Usage: Privacy [OPTIONS]
+
+RenkuOS Privacy preferences and screen-sharing permission prompt.
+
+Options:
+  --policy <PATH>               Path to screen capture policy JSON
+  --state <PATH>                Path to live capture state JSON
+  --privacy-plugins-dir <DIR>   Override privacy preference plugins directory
+  --demo-state                  Populate demo capture state
+  --prompt --app <PATH>         Show permission prompt for an application
+  --category <ID>               Permission category for --prompt (default: screen-sharing)
+  -h, --help                    Show this help message and exit";
+
+pub(crate) fn is_help_flag(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| a == "-h" || a == "--help")
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if is_help_flag(&args) {
+        println!("{PRIVACY_USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let policy_path = parse_arg_value(&args, "--policy")
         .unwrap_or_else(|| PathBuf::from(privacy::DEFAULT_POLICY_PATH));
     let state_path = parse_arg_value(&args, "--state")

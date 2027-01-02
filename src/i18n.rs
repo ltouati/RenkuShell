@@ -30,16 +30,7 @@ impl Catalog {
         }
     }
     pub fn from_system_locale() -> Self {
-        let locale = std::env::var("LC_ALL")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("LC_MESSAGES")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            })
-            .or_else(|| std::env::var("LANG").ok().filter(|v| !v.trim().is_empty()))
-            .unwrap_or_else(|| "en_US.UTF-8".to_string());
+        let locale = renku_kit::detect_system_locale(None);
         Self::for_locale(&locale)
     }
 
@@ -94,9 +85,19 @@ impl Catalog {
     }
 }
 
-/// Cleans raw jargon (`RSL`, `H264`, redundant instructional filler) and
-/// translates common external SDK widget & notification strings cleanly
-/// through the active RenkuShell `Catalog`.
+fn is_raw_tcp_port_segment(seg: &str) -> bool {
+    let Some(digits) = seg.strip_prefix(':') else {
+        return false;
+    };
+    !digits.is_empty()
+        && digits.len() <= 5
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<u16>().is_ok()
+}
+
+/// Cleans raw jargon (`RSL`, `H264`, raw `:PORT` numbers, redundant
+/// instructional filler) and translates common external SDK widget &
+/// notification strings cleanly through the active RenkuShell `Catalog`.
 pub fn localize_sdk_text(raw: &str, catalog: &Catalog) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -121,7 +122,7 @@ pub fn localize_sdk_text(raw: &str, catalog: &Catalog) -> String {
     let parts: Vec<String> = cleaned
         .split(" · ")
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !is_raw_tcp_port_segment(s))
         .map(|seg| {
             let tr = catalog.tr(seg);
             if tr != seg {
@@ -279,5 +280,70 @@ mod tests {
         assert_eq!(cat.lang(), "en");
         let cat2 = Catalog::for_locale("fr/../../../tmp/evil");
         assert_eq!(cat2.lang(), "en");
+    }
+
+    #[test]
+    fn detects_haiku_hmf1_locale_settings_into_catalog() {
+        let mut hmf1 = Vec::new();
+        hmf1.extend_from_slice(b"HMF1");
+        hmf1.extend_from_slice(&[0u8; 16]);
+        hmf1.extend_from_slice(b"language\0");
+        hmf1.extend_from_slice(&[0u8; 4]);
+        hmf1.extend_from_slice(b"fr_FR\0");
+        let lang = renku_kit::parse_haiku_locale_settings(&hmf1).expect("HMF1 language parsed");
+        assert_eq!(lang, "fr");
+        let cat = Catalog::for_locale(&lang);
+        assert_eq!(cat.tr("Quick Save"), "Réception auto");
+
+        let sys_lang = renku_kit::detect_system_locale(None);
+        assert_eq!(Catalog::from_system_locale().lang(), sys_lang);
+    }
+
+    #[test]
+    fn all_five_locales_have_zero_notification_server_jargon_and_cover_tray_keys() {
+        let plain_key = "Notification history is unavailable. Restart your computer to enable it.";
+        let required_new = [
+            plain_key,
+            "Customize Control Center…",
+            "Until Evening (19:00)",
+            "Open Plugins Folder",
+            "Remove from Deskbar",
+            "Wi-Fi Connected",
+            "Ethernet Connected",
+            "All caught up",
+            "unread notification",
+            "unread notifications",
+            "Ready",
+        ];
+        for (lang, raw) in [
+            ("en", EN_CATKEYS),
+            ("fr", FR_CATKEYS),
+            ("de", DE_CATKEYS),
+            ("es", ES_CATKEYS),
+            ("ja", JA_CATKEYS),
+        ] {
+            assert!(
+                !raw.contains("notification_server"),
+                "{lang}.catkeys must not contain internal daemon jargon 'notification_server'"
+            );
+            let cat = Catalog::parse_catkeys(raw);
+            for key in required_new {
+                assert!(
+                    cat.entries.contains_key(key),
+                    "{lang}.catkeys missing required key: {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn localize_sdk_text_strips_raw_tcp_port_and_localizes_ready() {
+        let en = Catalog::for_locale("en_US.UTF-8");
+        let fr = Catalog::for_locale("fr_FR.UTF-8");
+        assert_eq!(localize_sdk_text("Ready · :8443", &en), "Ready");
+        assert_eq!(localize_sdk_text("Ready · :8443", &fr), "Prêt");
+        assert_eq!(localize_sdk_text("Live · :8443", &fr), "En direct");
+        assert_eq!(localize_sdk_text("1 client · :8443", &fr), "1 client");
+        assert_eq!(localize_sdk_text("Until 19:00", &en), "Until 19:00");
     }
 }

@@ -132,7 +132,7 @@ Unmute	Shell		Activar
 Dismiss Group	Shell		Borrar grupo
 Today	Shell		Hoy
 Notification History Unavailable	Shell		Historial de notificaciones no disponible
-Update notification_server or reboot to enable persistent history.	Shell		Actualice notification_server o reinicie para activar el historial.
+Notification history is unavailable. Restart your computer to enable it.	Shell		El historial de notificaciones no está disponible. Reinicie su ordenador para activarlo.
 Cast	Shell		Transmitir
 Remote Desktop	Shell		Escritorio remoto
 Linux VM	Shell		Linux
@@ -191,3 +191,13 @@ min ago	Shell		min
 hr ago	Shell		h
 d ago	Shell		d
 Lock Screen	LockScreen		Pantalla de bloqueo
+Ready	Shell		Listo
+Customize Control Center…	Shell		Personalizar Centro de control…
+Until Evening (19:00)	Shell		Hasta la tarde (19:00)
+Open Plugins Folder	Shell		Abrir carpeta de complementos
+Remove from Deskbar	Shell		Quitar de la Deskbar
+Wi-Fi Connected	Shell		Wi-Fi conectado
+Ethernet Connected	Shell		Ethernet conectado
+All caught up	Shell		Todo al día
+unread notification	Shell		notificación sin leer
+unread notifications	Shell		notificaciones sin leer

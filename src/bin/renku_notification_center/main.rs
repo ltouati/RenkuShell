@@ -25,9 +25,28 @@ use renku_shell::instance::{ToggleAction, dismiss_if_running, pid_file_for, togg
 use renku_shell::shell_anim::WindowSlideController;
 use std::process::ExitCode;
 
+const NOTIFICATION_CENTER_USAGE: &str = "\
+Usage: NotificationCenter [OPTIONS]
+
+RenkuOS persistent Notification Center drawer.
+
+Options:
+  --keep-open          Keep drawer open when focus leaves
+  --preview-sample     Show sample notifications when history is empty
+  -h, --help           Show this help message and exit";
+
+pub(crate) fn is_help_flag(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| a == "-h" || a == "--help")
+}
+
 fn main() -> ExitCode {
-    let keep_open = std::env::args().any(|a| a == "--keep-open");
-    let preview_sample = std::env::args().any(|a| a == "--preview-sample");
+    let args: Vec<String> = std::env::args().collect();
+    if is_help_flag(&args) {
+        println!("{NOTIFICATION_CENTER_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let keep_open = args.iter().any(|a| a == "--keep-open");
+    let preview_sample = args.iter().any(|a| a == "--preview-sample");
     let pid_path = pid_file_for("notification-center");
     let (action, _guard) = toggle_acquire(pid_path);
     match action {

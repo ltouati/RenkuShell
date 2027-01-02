@@ -230,6 +230,7 @@ mod sys {
         pub fn renku_shell_signal_venus_reload() -> i32;
         pub fn renku_shell_watcher_start() -> i32;
         pub fn renku_shell_watcher_take_events() -> u32;
+        pub fn renku_shell_watcher_wait_events(timeout_ms: u32) -> u32;
         pub fn renku_shell_watcher_stop() -> i32;
         pub fn renku_shell_notif_observer_start() -> i32;
         pub fn renku_shell_notif_observer_generation() -> u64;
@@ -639,6 +640,23 @@ pub fn system_watcher_take_events() -> crate::live_sync::SystemEvents {
     }
     #[cfg(not(target_os = "haiku"))]
     {
+        crate::live_sync::SystemEvents::NONE
+    }
+}
+
+/// Waits up to `timeout` for a native OS watcher push event on Haiku (waking
+/// immediately on any event or on `system_watcher_stop()`). On non-Haiku
+/// hosts this returns immediately with `SystemEvents::NONE`.
+pub fn system_watcher_wait_events(timeout: std::time::Duration) -> crate::live_sync::SystemEvents {
+    #[cfg(target_os = "haiku")]
+    {
+        let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        // SAFETY: Blocks on kernel semaphore deleted cleanly on watcher stop.
+        crate::live_sync::SystemEvents(unsafe { sys::renku_shell_watcher_wait_events(timeout_ms) })
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = timeout;
         crate::live_sync::SystemEvents::NONE
     }
 }

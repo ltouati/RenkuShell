@@ -5,9 +5,9 @@ use crate::types::{
     ActivePane, BASE_POPOVER_HEIGHT, BASE_POPOVER_WIDTH, ControlCenterConfig, ControlCenterView,
 };
 use gpui::{
-    AppContext, Application, Bounds, KeyDownEvent, Keystroke, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, WindowBounds,
-    WindowOptions, px, size,
+    AppContext, Application, Bounds, ClipboardItem, KeyDownEvent, Keystroke, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point,
+    WindowBounds, WindowOptions, px, size,
 };
 use gpui_renku::RenkuPlatform;
 use renku_kit::HaikuTheme;
@@ -849,4 +849,173 @@ fn sliders_mute_toggle_dnd_presets_and_sdk_widget_click_work_end_to_end() {
 
     assert!(passed.get());
     let _ = fs::remove_dir_all(&tmp);
+}
+
+fn mod_key(key: &str, modifiers: Modifiers) -> PlatformInput {
+    PlatformInput::KeyDown(KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers,
+            key: key.to_string(),
+            key_char: None,
+        },
+        is_held: false,
+        prefer_character_input: false,
+    })
+}
+
+#[test]
+fn wifi_password_prompt_supports_haiku_alt_v_paste_and_alt_a_select_all() {
+    let tmp = std::env::temp_dir().join(format!("renku-cc-altv-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
+    let layout_path = tmp.join("layout.json");
+
+    let platform = RenkuPlatform::new_headless_software(10_000);
+    let passed = Rc::new(Cell::new(false));
+    let passed_app = passed.clone();
+
+    Application::with_platform(platform).run(move |cx| {
+        let bounds = Bounds::centered(
+            None,
+            size(px(BASE_POPOVER_WIDTH), px(BASE_POPOVER_HEIGHT)),
+            cx,
+        );
+        let passed_win = passed_app.clone();
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let theme = HaikuTheme::light();
+                let catalog = Catalog::for_locale("en");
+                cx.new(|cx| {
+                    let mut v = ControlCenterView::new(
+                        theme,
+                        catalog,
+                        ControlCenterConfig {
+                            dismiss_on_blur: false,
+                            popover_width: BASE_POPOVER_WIDTH,
+                            initial_pane: ActivePane::Wifi,
+                            layout_path: Some(layout_path),
+                        },
+                        window,
+                        cx,
+                    );
+                    v.wifi_networks = vec![WifiNetwork {
+                        ssid: "CorpNet".to_string(),
+                        bssid: "aa:bb:cc:dd:ee:ff".to_string(),
+                        signal: 84,
+                        encrypted: true,
+                        connected: false,
+                        auth_label: "WPA2".to_string(),
+                    }];
+                    v.wifi_password_ssid = Some("CorpNet".to_string());
+                    v
+                })
+            },
+        );
+
+        cx.spawn(async move |cx| {
+            let handle = open_task.await.unwrap();
+            let any_win: gpui::AnyWindowHandle = handle.into();
+            settle_draw(cx, any_win).await;
+
+            // Haiku native Alt+V pastes clipboard text into Wi-Fi password field.
+            cx.update(|cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string("HaikuPass1".to_string()));
+            });
+            dispatch(
+                cx,
+                any_win,
+                mod_key(
+                    "v",
+                    Modifiers {
+                        alt: true,
+                        ..Modifiers::default()
+                    },
+                ),
+            );
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.wifi_password_input.text(), "HaikuPass1");
+            });
+
+            // Haiku native Alt+A selects all, then Alt+V replaces the password.
+            dispatch(
+                cx,
+                any_win,
+                mod_key(
+                    "a",
+                    Modifiers {
+                        alt: true,
+                        ..Modifiers::default()
+                    },
+                ),
+            );
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.wifi_password_input.selected_text(), "HaikuPass1");
+            });
+
+            cx.update(|cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string("Replaced99".to_string()));
+            });
+            dispatch(
+                cx,
+                any_win,
+                mod_key(
+                    "v",
+                    Modifiers {
+                        alt: true,
+                        ..Modifiers::default()
+                    },
+                ),
+            );
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.wifi_password_input.text(), "Replaced99");
+            });
+
+            // Ctrl+V also continues to paste.
+            dispatch(
+                cx,
+                any_win,
+                mod_key(
+                    "v",
+                    Modifiers {
+                        control: true,
+                        ..Modifiers::default()
+                    },
+                ),
+            );
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.wifi_password_input.text(), "Replaced99Replaced99");
+            });
+
+            passed_win.set(true);
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+
+    assert!(passed.get());
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_help_flag_detection_handles_short_and_long_flags() {
+    assert!(crate::is_help_flag(&[
+        "ControlCenter".to_string(),
+        "--help".to_string()
+    ]));
+    assert!(crate::is_help_flag(&[
+        "ControlCenter".to_string(),
+        "-h".to_string()
+    ]));
+    assert!(!crate::is_help_flag(&[
+        "ControlCenter".to_string(),
+        "--pane=wifi".to_string()
+    ]));
+    assert!(crate::CONTROL_CENTER_USAGE.contains("--pane="));
+    assert!(crate::CONTROL_CENTER_USAGE.contains("--keep-open"));
 }

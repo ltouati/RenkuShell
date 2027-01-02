@@ -263,22 +263,30 @@ impl NotificationCenterView {
     fn start_live_sync(&mut self, cx: &mut Context<Self>) {
         // Subscribe to unified native RenkuOS push events (notifications, DND,
         // ACPI AC adapter, network, audio, app lifecycle, SDK Today widgets)
-        // plus gentle active-open reconciliation for battery/Wi-Fi/clock/Today.
-        bridge::system_watcher_start();
+        // and wait event-driven with a coarse idle fallback (2s) so an open
+        // drawer never spins at 5 Hz while exit animations stay responsive.
+        let watcher_active = bridge::system_watcher_start();
         cx.spawn(async move |weak, cx| {
             let mut last_status_sync = Instant::now();
             let mut last_widget_sync = Instant::now();
             let init_dt = bridge::current_local_datetime();
             let mut last_hm = (init_dt.hour, init_dt.minute, init_dt.day);
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(200))
-                    .await;
+            while let Ok(has_exits_before) =
+                weak.read_with(cx, |this, _| this.exit_queue.has_active())
+            {
+                let wait_interval = live_sync::live_sync_wait_interval(has_exits_before);
+                let mut events = if watcher_active {
+                    cx.background_executor()
+                        .spawn(async move { bridge::system_watcher_wait_events(wait_interval) })
+                        .await
+                } else {
+                    cx.background_executor().timer(wait_interval).await;
+                    bridge::system_watcher_take_events()
+                };
                 if weak.upgrade().is_none() {
                     break;
                 }
 
-                let mut events = bridge::system_watcher_take_events();
                 let cur_dt = bridge::current_local_datetime();
                 let cur_hm = (cur_dt.hour, cur_dt.minute, cur_dt.day);
                 let clock_changed = cur_hm != last_hm;
@@ -286,7 +294,7 @@ impl NotificationCenterView {
                     last_hm = cur_hm;
                 }
 
-                if last_status_sync.elapsed() >= Duration::from_secs(2) {
+                if last_status_sync.elapsed() >= live_sync::STATUS_PERIODIC_REFRESH {
                     events.0 |= SystemEvents::PERIODIC.0;
                 }
                 let has_exits = weak

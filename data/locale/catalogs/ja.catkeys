@@ -132,7 +132,7 @@ Unmute	Shell		ミュート解除
 Dismiss Group	Shell		グループを消去
 Today	Shell		今日
 Notification History Unavailable	Shell		通知履歴を利用できません
-Update notification_server or reboot to enable persistent history.	Shell		通知履歴を有効にするには notification_server を更新または再起動してください。
+Notification history is unavailable. Restart your computer to enable it.	Shell		通知履歴を利用できません。有効にするにはコンピュータを再起動してください。
 Cast	Shell		キャスト
 Remote Desktop	Shell		リモートデスクトップ
 Linux VM	Shell		Linux VM
@@ -191,3 +191,13 @@ min ago	Shell		分前
 hr ago	Shell		時間前
 d ago	Shell		日前
 Lock Screen	LockScreen		ロック画面
+Ready	Shell		準備完了
+Customize Control Center…	Shell		コントロールセンターをカスタマイズ…
+Until Evening (19:00)	Shell		夕方まで (19:00)
+Open Plugins Folder	Shell		プラグインフォルダを開く
+Remove from Deskbar	Shell		Deskbar から削除
+Wi-Fi Connected	Shell		Wi-Fi 接続済み
+Ethernet Connected	Shell		イーサネット接続済み
+All caught up	Shell		すべて確認済み
+unread notification	Shell		件の未読通知
+unread notifications	Shell		件の未読通知

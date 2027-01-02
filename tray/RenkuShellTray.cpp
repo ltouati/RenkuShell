@@ -38,6 +38,7 @@
 
 #include <atomic>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <new>
@@ -111,6 +112,271 @@ static const uint32 kMsgRemoveFromDeskbar = 'rsrm';
 static const uint32 kMsgControlTipReady = 'rstp';
 
 static const bigtime_t kTrayIpcTimeout = 50000; // 50 ms bounded non-blocking timeout
+
+
+// Lightweight localization helper reading LC_ALL/LC_MESSAGES/LANG or Haiku's
+// HMF1 `Locale settings` and loading RenkuOS-Shell `.catkeys` with embedded
+// English fallback (zero extra shared libraries, zero C++ exceptions).
+class TrayCatalog {
+public:
+	TrayCatalog()
+		:
+		fLoaded(false)
+	{
+		fLang[0] = '\0';
+	}
+
+	bool Refresh()
+	{
+		char nextLang[8];
+		_DetectLocale(nextLang);
+		if (fLoaded && strcmp(fLang, nextLang) == 0)
+			return false;
+
+		fEntries.MakeEmpty();
+		strlcpy(fLang, nextLang, sizeof(fLang));
+		fLoaded = true;
+
+		if (strcmp(fLang, "en") != 0) {
+			BString sysPath;
+			sysPath.SetToFormat(
+				"/boot/system/data/locale/catalogs/application/x-vnd.RenkuOS-Shell/%s.catkeys",
+				fLang);
+			_LoadCatkeysFile(sysPath.String());
+
+			BPath userData;
+			if (find_directory(B_USER_DATA_DIRECTORY, &userData) == B_OK
+				&& userData.Append("locale/catalogs/application/x-vnd.RenkuOS-Shell") == B_OK) {
+				BString fileName;
+				fileName.SetToFormat("%s.catkeys", fLang);
+				if (userData.Append(fileName.String()) == B_OK)
+					_LoadCatkeysFile(userData.Path());
+			}
+		}
+		return true;
+	}
+
+	const char* Tr(const char* key) const
+	{
+		if (key == NULL)
+			return "";
+		const char* translated = NULL;
+		if (fEntries.FindString(key, &translated) == B_OK
+			&& translated != NULL && translated[0] != '\0') {
+			return translated;
+		}
+		return key;
+	}
+
+private:
+	static bool _IsAsciiLower(unsigned char c)
+	{
+		return c >= 'a' && c <= 'z';
+	}
+
+	static bool _IsAsciiUpper(unsigned char c)
+	{
+		return c >= 'A' && c <= 'Z';
+	}
+
+	static bool _IsAsciiAlnum(unsigned char c)
+	{
+		return _IsAsciiLower(c) || _IsAsciiUpper(c) || (c >= '0' && c <= '9');
+	}
+
+	static bool _SanitizeLang(const char* raw, char out[8])
+	{
+		strlcpy(out, "en", 8);
+		if (raw == NULL)
+			return false;
+		while (*raw == ' ' || *raw == '\t')
+			++raw;
+		char buf[8];
+		size_t n = 0;
+		while (*raw != '\0' && *raw != '_' && *raw != '.' && *raw != '@'
+			&& *raw != '-' && *raw != ' ' && *raw != '\t') {
+			unsigned char c = static_cast<unsigned char>(*raw++);
+			if (_IsAsciiUpper(c))
+				c = static_cast<unsigned char>(c - 'A' + 'a');
+			if (!_IsAsciiLower(c) || n >= 3)
+				return false;
+			buf[n++] = static_cast<char>(c);
+		}
+		if (n < 2 || n > 3)
+			return false;
+		buf[n] = '\0';
+		strlcpy(out, buf, 8);
+		return true;
+	}
+
+	static bool _ReadBoundedRegularFile(const char* path, size_t maxBytes,
+		char* buf, size_t* outLen)
+	{
+		if (path == NULL || buf == NULL || outLen == NULL || maxBytes == 0)
+			return false;
+		int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		if (fd < 0)
+			return false;
+		struct stat st;
+		memset(&st, 0, sizeof(st));
+		if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)
+			|| st.st_size <= 0 || static_cast<size_t>(st.st_size) > maxBytes) {
+			close(fd);
+			return false;
+		}
+		size_t total = 0;
+		while (total < maxBytes) {
+			ssize_t n = read(fd, buf + total, maxBytes - total);
+			if (n < 0) {
+				if (errno == EINTR)
+					continue;
+				close(fd);
+				return false;
+			}
+			if (n == 0)
+				break;
+			total += static_cast<size_t>(n);
+		}
+		close(fd);
+		buf[total] = '\0';
+		*outLen = total;
+		return total > 0;
+	}
+
+	static bool _ParseHaikuLocaleSettings(const unsigned char* bytes, size_t len,
+		char out[8])
+	{
+		if (bytes == NULL || len < 16 || memcmp(bytes, "HMF1", 4) != 0)
+			return false;
+		static const char kNeedle[] = "language";
+		const size_t needleLen = sizeof(kNeedle); // includes NUL
+		size_t pos = len;
+		for (size_t i = 0; i + needleLen <= len; ++i) {
+			if (memcmp(bytes + i, kNeedle, needleLen) == 0) {
+				pos = i;
+				break;
+			}
+		}
+		if (pos == len)
+			return false;
+		const unsigned char* tail = bytes + pos + needleLen;
+		size_t tailLen = len - (pos + needleLen);
+		size_t scanLimit = tailLen < 32 ? tailLen : 32;
+		for (size_t start = 0; start < scanLimit; ++start) {
+			const unsigned char* slice = tail + start;
+			size_t rem = tailLen - start;
+			size_t maxEnd = rem < 32 ? rem : 32;
+			size_t end = 0;
+			while (end < maxEnd && slice[end] != 0)
+				++end;
+			if (end >= 2 && end <= 16
+				&& _IsAsciiLower(slice[0]) && _IsAsciiLower(slice[1])) {
+				bool valid = true;
+				for (size_t j = 0; j < end; ++j) {
+					unsigned char c = slice[j];
+					if (!_IsAsciiAlnum(c) && c != '_' && c != '-') {
+						valid = false;
+						break;
+					}
+				}
+				if (valid) {
+					char tag[20];
+					memcpy(tag, slice, end);
+					tag[end] = '\0';
+					if (_SanitizeLang(tag, out))
+						return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	static void _DetectLocale(char out[8])
+	{
+		strlcpy(out, "en", 8);
+		static const char* const kEnvVars[] = { "LC_ALL", "LC_MESSAGES", "LANG" };
+		for (size_t i = 0; i < sizeof(kEnvVars) / sizeof(kEnvVars[0]); ++i) {
+			const char* val = getenv(kEnvVars[i]);
+			if (val != NULL) {
+				const char* p = val;
+				while (*p == ' ' || *p == '\t')
+					++p;
+				if (*p != '\0') {
+					_SanitizeLang(p, out);
+					return;
+				}
+			}
+		}
+
+		BString homeSettings;
+		const char* home = getenv("HOME");
+		if (home != NULL && home[0] == '/' && strstr(home, "..") == NULL) {
+			homeSettings.SetTo(home);
+			homeSettings << "/config/settings/Locale settings";
+		}
+		const char* candidates[2] = {
+			homeSettings.Length() > 0 ? homeSettings.String() : NULL,
+			"/boot/home/config/settings/Locale settings"
+		};
+		char* buf = new(std::nothrow) char[16385];
+		if (buf == NULL)
+			return;
+		for (size_t i = 0; i < 2; ++i) {
+			if (candidates[i] == NULL)
+				continue;
+			size_t len = 0;
+			if (_ReadBoundedRegularFile(candidates[i], 16384, buf, &len)
+				&& _ParseHaikuLocaleSettings(
+					reinterpret_cast<const unsigned char*>(buf), len, out)) {
+				break;
+			}
+		}
+		delete[] buf;
+	}
+
+	void _LoadCatkeysFile(const char* path)
+	{
+		char* buf = new(std::nothrow) char[65537];
+		if (buf == NULL)
+			return;
+		size_t len = 0;
+		if (!_ReadBoundedRegularFile(path, 65536, buf, &len)) {
+			delete[] buf;
+			return;
+		}
+		size_t lineIdx = 0;
+		char* cursor = buf;
+		while (*cursor != '\0') {
+			char* lineEnd = strchr(cursor, '\n');
+			if (lineEnd != NULL)
+				*lineEnd = '\0';
+			if (lineIdx > 0 && *cursor != '\0') {
+				size_t lineLen = strlen(cursor);
+				if (lineLen > 0 && cursor[lineLen - 1] == '\r')
+					cursor[lineLen - 1] = '\0';
+				char* tab1 = strchr(cursor, '\t');
+				char* tab2 = tab1 != NULL ? strchr(tab1 + 1, '\t') : NULL;
+				char* tab3 = tab2 != NULL ? strchr(tab2 + 1, '\t') : NULL;
+				if (tab1 != NULL && tab2 != NULL && tab3 != NULL) {
+					*tab1 = '\0';
+					const char* key = cursor;
+					const char* val = tab3 + 1;
+					if (key[0] != '\0' && val[0] != '\0')
+						fEntries.SetString(key, val);
+				}
+			}
+			++lineIdx;
+			if (lineEnd == NULL)
+				break;
+			cursor = lineEnd + 1;
+		}
+		delete[] buf;
+	}
+
+	bool		fLoaded;
+	char		fLang[8];
+	BMessage	fEntries;
+};
 
 
 class _EXPORT RenkuShellTrayView : public BView {
@@ -504,7 +770,7 @@ private:
 		return ok;
 	}
 
-	static bool _ReadBatterySummary(BString& out)
+	static bool _ReadBatterySummary(BString& out, const TrayCatalog& catalog)
 	{
 		DIR* dir = opendir("/dev/power/acpi_battery");
 		if (dir == NULL)
@@ -536,8 +802,13 @@ private:
 					bool charging = _ReadAcOnline(&acOnline)
 						? (acOnline && (info.state & 0x01) == 0)
 						: ((info.state & 0x02) != 0);
-					out.SetToFormat("Battery %u%%%s", static_cast<unsigned>(pct),
-						charging ? " (Charging)" : "");
+					if (charging) {
+						out.SetToFormat("%s %u%% (%s)", catalog.Tr("Battery"),
+							static_cast<unsigned>(pct), catalog.Tr("Charging"));
+					} else {
+						out.SetToFormat("%s %u%%", catalog.Tr("Battery"),
+							static_cast<unsigned>(pct));
+					}
 					found = true;
 				}
 			}
@@ -549,7 +820,7 @@ private:
 		return found;
 	}
 
-	static bool _ReadNetworkSummary(BString& out)
+	static bool _ReadNetworkSummary(BString& out, const TrayCatalog& catalog)
 	{
 		BNetworkRoster& roster = BNetworkRoster::Default();
 		BNetworkInterface iface;
@@ -564,11 +835,11 @@ private:
 					|| strstr(name, "wlan") != NULL
 					|| strstr(name, "iwl") != NULL
 					|| strstr(name, "air") != NULL);
-				out.SetTo(isWifi ? "Wi-Fi Connected" : "Ethernet Connected");
+				out.SetTo(catalog.Tr(isWifi ? "Wi-Fi Connected" : "Ethernet Connected"));
 				return true;
 			}
 		}
-		out.SetTo("Offline");
+		out.SetTo(catalog.Tr("Offline"));
 		return false;
 	}
 
@@ -581,12 +852,15 @@ private:
 	{
 		TipWorkerArg* arg = static_cast<TipWorkerArg*>(raw);
 		if (arg != NULL) {
-			BString tip("Control Center\n");
+			TrayCatalog catalog;
+			catalog.Refresh();
+			BString tip(catalog.Tr("Control Center"));
+			tip << "\n";
 			BString net;
-			_ReadNetworkSummary(net);
+			_ReadNetworkSummary(net, catalog);
 			tip << net;
 			BString bat;
-			if (_ReadBatterySummary(bat))
+			if (_ReadBatterySummary(bat, catalog))
 				tip << " · " << bat;
 			BMessage reply(kMsgControlTipReady);
 			reply.AddString("tip", tip);
@@ -643,11 +917,17 @@ private:
 
 	void _UpdateToolTip(int hoverHalf)
 	{
+		bool localeChanged = fCatalog.Refresh();
+		if (localeChanged) {
+			fCachedControlTip.SetTo(fCatalog.Tr("Control Center"));
+			fLastTipRefresh = 0;
+		}
 		if (hoverHalf == 1) {
 			SetToolTip(fCachedControlTip.String());
 			_TriggerAsyncControlTipRefresh();
 		} else if (hoverHalf == 2) {
-			BString tip("Notification Center\n");
+			BString tip(fCatalog.Tr("Notification Center"));
+			tip << "\n";
 			if (fDnd) {
 				if (fDndUntil > 0) {
 					int64 nowSec = static_cast<int64>(time(NULL));
@@ -659,26 +939,27 @@ private:
 								rem = kMaxDisplayRemSecs;
 							int mins = static_cast<int>((rem + 59) / 60);
 							if (mins >= 60) {
-								tip << "Do Not Disturb (" << (mins / 60) << "h "
-									<< (mins % 60) << "m left)";
+								tip << fCatalog.Tr("Do Not Disturb") << " (" << (mins / 60)
+									<< "h " << (mins % 60) << "m " << fCatalog.Tr("left") << ")";
 							} else {
-								tip << "Do Not Disturb (" << mins << "m left)";
+								tip << fCatalog.Tr("Do Not Disturb") << " (" << mins << "m "
+									<< fCatalog.Tr("left") << ")";
 							}
 						} else {
-							tip << "Do Not Disturb";
+							tip << fCatalog.Tr("Do Not Disturb");
 						}
 					} else {
-						tip << "Do Not Disturb";
+						tip << fCatalog.Tr("Do Not Disturb");
 					}
 				} else {
-					tip << "Do Not Disturb";
+					tip << fCatalog.Tr("Do Not Disturb");
 				}
 			} else if (fUnreadCount > 0) {
-				tip << fUnreadCount
-					<< (fUnreadCount == 1 ? " unread notification"
-						: " unread notifications");
+				tip << fUnreadCount << " "
+					<< fCatalog.Tr(fUnreadCount == 1 ? "unread notification"
+						: "unread notifications");
 			} else {
-				tip << "All caught up";
+				tip << fCatalog.Tr("All caught up");
 			}
 			SetToolTip(tip.String());
 		} else {
@@ -847,32 +1128,33 @@ private:
 
 	void _ShowContextMenu(BPoint screenWhere)
 	{
+		fCatalog.Refresh();
 		BPopUpMenu* menu = new(std::nothrow) BPopUpMenu("RenkuShellTrayMenu", false, false);
 		if (menu == NULL)
 			return;
 		menu->SetAsyncAutoDestruct(true);
-		_AddMenuItem(menu, "Control Center", kMsgOpenControlCenter);
-		_AddMenuItem(menu, "Notification Center", kMsgOpenNotificationCenter);
-		_AddMenuItem(menu, "Lock Screen", kMsgOpenLockScreen);
-		_AddMenuItem(menu, "Customize Control Center…", kMsgCustomizeControls);
+		_AddMenuItem(menu, fCatalog.Tr("Control Center"), kMsgOpenControlCenter);
+		_AddMenuItem(menu, fCatalog.Tr("Notification Center"), kMsgOpenNotificationCenter);
+		_AddMenuItem(menu, fCatalog.Tr("Lock Screen"), kMsgOpenLockScreen);
+		_AddMenuItem(menu, fCatalog.Tr("Customize Control Center…"), kMsgCustomizeControls);
 		menu->AddSeparatorItem();
 
-		BMenu* dndMenu = new(std::nothrow) BMenu("Do Not Disturb");
+		BMenu* dndMenu = new(std::nothrow) BMenu(fCatalog.Tr("Do Not Disturb"));
 		if (dndMenu != NULL) {
-			_AddMenuItem(dndMenu, "For 1 Hour", kMsgDndOneHour);
-			_AddMenuItem(dndMenu, "Until Evening (19:00)", kMsgDndUntilEvening);
-			_AddMenuItem(dndMenu, "Until Turned Off", kMsgDndIndefinite,
+			_AddMenuItem(dndMenu, fCatalog.Tr("For 1 Hour"), kMsgDndOneHour);
+			_AddMenuItem(dndMenu, fCatalog.Tr("Until Evening (19:00)"), kMsgDndUntilEvening);
+			_AddMenuItem(dndMenu, fCatalog.Tr("Until Turned Off"), kMsgDndIndefinite,
 				fDnd && fDndUntil <= 0);
 			dndMenu->AddSeparatorItem();
-			_AddMenuItem(dndMenu, "Turn Off", kMsgDndOff, !fDnd);
+			_AddMenuItem(dndMenu, fCatalog.Tr("Turn Off"), kMsgDndOff, !fDnd);
 			dndMenu->SetTargetForItems(this);
 			if (!menu->AddItem(dndMenu))
 				delete dndMenu;
 		}
 
 		menu->AddSeparatorItem();
-		_AddMenuItem(menu, "Open Plugins Folder", kMsgOpenPluginsFolder);
-		_AddMenuItem(menu, "Remove from Deskbar", kMsgRemoveFromDeskbar);
+		_AddMenuItem(menu, fCatalog.Tr("Open Plugins Folder"), kMsgOpenPluginsFolder);
+		_AddMenuItem(menu, fCatalog.Tr("Remove from Deskbar"), kMsgRemoveFromDeskbar);
 		menu->SetTargetForItems(this);
 		menu->Go(screenWhere, true, true, true);
 	}
@@ -1034,6 +1316,7 @@ private:
 	uint64		fLastDeniedAt;
 	BString		fLastPromptedApp;
 	bigtime_t	fLastPromptTime;
+	TrayCatalog	fCatalog;
 };
 
 

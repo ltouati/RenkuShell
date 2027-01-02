@@ -278,24 +278,31 @@ impl ControlCenterView {
 
     /// Subscribes to native RenkuOS hardware/server push notifications
     /// (ACPI AC adapter plug/unplug, network/WLAN, audio mixer/outputs,
-    /// notification/DND, app lifecycle, filesystem/widget changes) plus a
-    /// gentle active-open reconciliation tick so every tile, slider, sub-pane,
-    /// and SDK widget stays live automatically while the popover is visible.
+    /// notification/DND, app lifecycle, filesystem/widget changes) and waits
+    /// event-driven on the native watcher with a coarse idle fallback (2s) so
+    /// idle open popovers never spin at 5 Hz while scans remain responsive.
     fn start_live_system_sync(&mut self, cx: &mut Context<Self>) {
-        bridge::system_watcher_start();
+        let watcher_active = bridge::system_watcher_start();
         cx.spawn(async move |weak, cx| {
             let mut last_status_sync = Instant::now();
             let mut last_widget_sync = Instant::now();
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(200))
-                    .await;
+            while let Ok(active_scan) =
+                weak.read_with(cx, |this, _| this.wifi_scanning || this.bt_scanning)
+            {
+                let wait_interval = live_sync::live_sync_wait_interval(active_scan);
+                let mut events = if watcher_active {
+                    cx.background_executor()
+                        .spawn(async move { bridge::system_watcher_wait_events(wait_interval) })
+                        .await
+                } else {
+                    cx.background_executor().timer(wait_interval).await;
+                    bridge::system_watcher_take_events()
+                };
                 if weak.upgrade().is_none() {
                     break;
                 }
 
-                let mut events = bridge::system_watcher_take_events();
-                if last_status_sync.elapsed() >= Duration::from_millis(1500) {
+                if last_status_sync.elapsed() >= live_sync::STATUS_PERIODIC_REFRESH {
                     events.0 |= SystemEvents::PERIODIC.0;
                 }
                 if events.is_empty() {
@@ -1422,7 +1429,13 @@ impl ControlCenterView {
     }
 
     fn append_wifi_password(&mut self, text: &str) {
-        let capped = cap_wifi_password_append(self.wifi_password_input.text().len(), text);
+        let selected_len = self.wifi_password_input.selected_text().len();
+        let effective_len = self
+            .wifi_password_input
+            .text()
+            .len()
+            .saturating_sub(selected_len);
+        let capped = cap_wifi_password_append(effective_len, text);
         if !capped.is_empty() {
             self.wifi_password_input
                 .insert_sanitized_single_line(&capped);
@@ -1560,13 +1573,24 @@ impl ControlCenterView {
                     cx.notify();
                     return;
                 }
-                "v" if event.keystroke.modifiers.control || event.keystroke.modifiers.platform => {
+                "v" if event.keystroke.modifiers.control
+                    || event.keystroke.modifiers.platform
+                    || event.keystroke.modifiers.alt =>
+                {
                     if let Some(item) = cx.read_from_clipboard()
                         && let Some(text) = item.text()
                     {
                         self.append_wifi_password(&text);
                         cx.notify();
                     }
+                    return;
+                }
+                "a" if event.keystroke.modifiers.control
+                    || event.keystroke.modifiers.platform
+                    || event.keystroke.modifiers.alt =>
+                {
+                    self.wifi_password_input.select_all();
+                    cx.notify();
                     return;
                 }
                 _ => {

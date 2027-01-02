@@ -70,6 +70,28 @@ pub struct StatusSyncResult {
 /// Minimum cadence for periodic SDK widget refresh while a surface is open.
 pub const WIDGET_PERIODIC_REFRESH: Duration = Duration::from_secs(3);
 
+/// Responsive cadence when an active transient operation is in flight
+/// (e.g., Wi-Fi/Bluetooth scan or notification card exit animation).
+pub const ACTIVE_SYNC_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Coarse idle reconciliation cadence while a shell popover/drawer is open
+/// and waiting for native OS watcher push events.
+pub const IDLE_SYNC_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Periodic system telemetry reconciliation interval while a surface is open.
+pub const STATUS_PERIODIC_REFRESH: Duration = Duration::from_secs(2);
+
+/// Returns the wait interval for a shell live-sync loop: fast while an active
+/// transient operation is in flight, coarse while idle so open surfaces do not
+/// spin at 5 Hz.
+pub const fn live_sync_wait_interval(active_transition: bool) -> Duration {
+    if active_transition {
+        ACTIVE_SYNC_INTERVAL
+    } else {
+        IDLE_SYNC_INTERVAL
+    }
+}
+
 const FLOAT_EPS: f32 = 1e-3;
 
 fn float_differs(a: f32, b: f32) -> bool {
@@ -416,5 +438,12 @@ mod tests {
             SystemEvents::PERIODIC,
             Duration::from_secs(3)
         ));
+    }
+
+    #[test]
+    fn live_sync_wait_interval_is_coarse_when_idle_and_fast_during_active_transitions() {
+        assert!(live_sync_wait_interval(false) >= Duration::from_secs(1));
+        assert!(live_sync_wait_interval(true) <= Duration::from_millis(300));
+        assert!(live_sync_wait_interval(false) > live_sync_wait_interval(true));
     }
 }

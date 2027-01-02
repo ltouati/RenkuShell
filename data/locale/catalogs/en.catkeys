@@ -132,7 +132,7 @@ Unmute	Shell		Unmute
 Dismiss Group	Shell		Dismiss Group
 Today	Shell		Today
 Notification History Unavailable	Shell		Notification History Unavailable
-Update notification_server or reboot to enable persistent history.	Shell		Update notification_server or reboot to enable persistent history.
+Notification history is unavailable. Restart your computer to enable it.	Shell		Notification history is unavailable. Restart your computer to enable it.
 Cast	Shell		Cast
 Remote Desktop	Shell		Remote Desktop
 Linux VM	Shell		Linux VM
@@ -191,3 +191,13 @@ min ago	Shell		min ago
 hr ago	Shell		hr ago
 d ago	Shell		d ago
 Lock Screen	LockScreen		Lock Screen
+Ready	Shell		Ready
+Customize Control Center…	Shell		Customize Control Center…
+Until Evening (19:00)	Shell		Until Evening (19:00)
+Open Plugins Folder	Shell		Open Plugins Folder
+Remove from Deskbar	Shell		Remove from Deskbar
+Wi-Fi Connected	Shell		Wi-Fi Connected
+Ethernet Connected	Shell		Ethernet Connected
+All caught up	Shell		All caught up
+unread notification	Shell		unread notification
+unread notifications	Shell		unread notifications

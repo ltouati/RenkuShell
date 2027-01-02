@@ -682,3 +682,21 @@ fn permission_prompt_allow_and_deny_persist_for_screen_sharing_and_sdk_plugin() 
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_help_flag_detection_handles_short_and_long_flags() {
+    assert!(crate::is_help_flag(&[
+        "Privacy".to_string(),
+        "--help".to_string()
+    ]));
+    assert!(crate::is_help_flag(&[
+        "Privacy".to_string(),
+        "-h".to_string()
+    ]));
+    assert!(!crate::is_help_flag(&[
+        "Privacy".to_string(),
+        "--demo-state".to_string()
+    ]));
+    assert!(crate::PRIVACY_USAGE.contains("--prompt"));
+    assert!(crate::PRIVACY_USAGE.contains("--policy"));
+}

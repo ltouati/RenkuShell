@@ -32,8 +32,27 @@ use renku_shell::plugins;
 use renku_shell::shell_anim::WindowSlideController;
 use std::process::ExitCode;
 
+const CONTROL_CENTER_USAGE: &str = "\
+Usage: ControlCenter [OPTIONS]
+
+RenkuOS Control Center popover.
+
+Options:
+  --keep-open          Keep popover open when focus leaves
+  --pane=<NAME>        Open directly to a pane (wifi, bluetooth, sound,
+                       display, battery, dnd, customize)
+  -h, --help           Show this help message and exit";
+
+pub(crate) fn is_help_flag(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| a == "-h" || a == "--help")
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if is_help_flag(&args) {
+        println!("{CONTROL_CENTER_USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let keep_open = args.iter().any(|a| a == "--keep-open");
     let initial_pane = if args.iter().any(|a| a == "--pane=wifi") {
         ActivePane::Wifi

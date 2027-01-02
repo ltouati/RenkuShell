@@ -710,7 +710,7 @@ impl Render for NotificationCenterView {
                             .text_color(rgb(if is_dark { 0xfef3c7 } else { 0x78350f }))
                             .child(SharedString::from(
                                 self.catalog
-                                    .tr("Update notification_server or reboot to enable persistent history.")
+                                    .tr("Notification history is unavailable. Restart your computer to enable it.")
                                     .to_string(),
                             )),
                     ),

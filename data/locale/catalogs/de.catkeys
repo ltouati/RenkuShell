@@ -132,7 +132,7 @@ Unmute	Shell		Aktivieren
 Dismiss Group	Shell		Gruppe löschen
 Today	Shell		Heute
 Notification History Unavailable	Shell		Mitteilungsverlauf nicht verfügbar
-Update notification_server or reboot to enable persistent history.	Shell		Aktualisieren Sie notification_server oder starten Sie neu.
+Notification history is unavailable. Restart your computer to enable it.	Shell		Der Mitteilungsverlauf ist nicht verfügbar. Starten Sie Ihren Computer neu, um ihn zu aktivieren.
 Cast	Shell		Übertragen
 Remote Desktop	Shell		Fernzugriff
 Linux VM	Shell		Linux-VM
@@ -191,3 +191,13 @@ min ago	Shell		Min.
 hr ago	Shell		Std.
 d ago	Shell		Tg.
 Lock Screen	LockScreen		Sperrbildschirm
+Ready	Shell		Bereit
+Customize Control Center…	Shell		Kontrollzentrum anpassen…
+Until Evening (19:00)	Shell		Bis heute Abend (19:00)
+Open Plugins Folder	Shell		Plugin-Ordner öffnen
+Remove from Deskbar	Shell		Aus Deskbar entfernen
+Wi-Fi Connected	Shell		WLAN verbunden
+Ethernet Connected	Shell		Ethernet verbunden
+All caught up	Shell		Alles gelesen
+unread notification	Shell		ungelesene Mitteilung
+unread notifications	Shell		ungelesene Mitteilungen

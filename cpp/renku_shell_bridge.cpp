@@ -1072,6 +1072,18 @@ static const uint32_t kEvWidgets = 1u << 5;
 static std::mutex gWatcherMutex;
 static std::atomic<uint64_t> gNotifObsGen{0};
 static std::atomic<uint32_t> gWatcherEvents{0};
+static std::atomic<sem_id> gWatcherEventSem{-1};
+
+static void
+signal_watcher_events(uint32_t bits)
+{
+	uint32_t prev = gWatcherEvents.fetch_or(bits, std::memory_order_acq_rel);
+	if (prev == 0) {
+		sem_id sem = gWatcherEventSem.load(std::memory_order_acquire);
+		if (sem >= 0)
+			release_sem_etc(sem, 1, B_DO_NOT_RESCHEDULE);
+	}
+}
 
 class ShellSystemWatcherLooper : public BLooper {
 public:
@@ -1090,10 +1102,10 @@ public:
 		switch (msg->what) {
 			case kNotifStateChanged:
 				gNotifObsGen.fetch_add(1, std::memory_order_release);
-				gWatcherEvents.fetch_or(kEvNotifications, std::memory_order_release);
+				signal_watcher_events(kEvNotifications);
 				return;
 			case B_NETWORK_MONITOR:
-				gWatcherEvents.fetch_or(kEvNetwork, std::memory_order_release);
+				signal_watcher_events(kEvNetwork);
 				return;
 			case B_MEDIA_NEW_PARAMETER_VALUE:
 			case B_MEDIA_WEB_CHANGED:
@@ -1102,14 +1114,14 @@ public:
 			case B_MEDIA_NODE_DELETED:
 			case B_MEDIA_SERVER_STARTED:
 			case B_MEDIA_SERVER_QUIT:
-				gWatcherEvents.fetch_or(kEvAudio, std::memory_order_release);
+				signal_watcher_events(kEvAudio);
 				return;
 			case B_SOME_APP_LAUNCHED:
 			case B_SOME_APP_QUIT:
-				gWatcherEvents.fetch_or(kEvApps, std::memory_order_release);
+				signal_watcher_events(kEvApps);
 				return;
 			case B_NODE_MONITOR:
-				gWatcherEvents.fetch_or(kEvWidgets | kEvPower, std::memory_order_release);
+				signal_watcher_events(kEvWidgets | kEvPower);
 				return;
 			default:
 				BLooper::MessageReceived(msg);
@@ -1165,7 +1177,7 @@ ac_watch_thread_fn(void* data)
 		if ((fds[0].revents & POLLIN) != 0) {
 			uint8_t statusByte = 0;
 			(void)read(acFd, &statusByte, 1);
-			gWatcherEvents.fetch_or(kEvPower, std::memory_order_release);
+			signal_watcher_events(kEvPower);
 		}
 		if ((fds[0].revents & (POLLHUP | POLLERR)) != 0)
 			break;
@@ -1199,11 +1211,22 @@ renku_shell_watcher_start(void)
 		return 0;
 	}
 
+	sem_id sem = create_sem(0, "renku_watcher_ev");
+	if (sem >= 0)
+		gWatcherEventSem.store(sem, std::memory_order_release);
+
 	auto* looper = new (std::nothrow) ShellSystemWatcherLooper();
-	if (looper == nullptr)
+	if (looper == nullptr) {
+		sem_id old = gWatcherEventSem.exchange(-1, std::memory_order_acq_rel);
+		if (old >= 0)
+			delete_sem(old);
 		return -1;
+	}
 	if (looper->Run() < 0) {
 		delete looper;
+		sem_id old = gWatcherEventSem.exchange(-1, std::memory_order_acq_rel);
+		if (old >= 0)
+			delete_sem(old);
 		return -2;
 	}
 
@@ -1292,6 +1315,22 @@ renku_shell_watcher_take_events(void)
 	return gWatcherEvents.exchange(0, std::memory_order_acq_rel);
 }
 
+uint32_t
+renku_shell_watcher_wait_events(uint32_t timeout_ms)
+{
+	uint32_t immediate = gWatcherEvents.exchange(0, std::memory_order_acq_rel);
+	if (immediate != 0)
+		return immediate;
+
+	sem_id sem = gWatcherEventSem.load(std::memory_order_acquire);
+	if (sem < 0)
+		return 0;
+
+	bigtime_t timeoutUs = static_cast<bigtime_t>(timeout_ms) * 1000LL;
+	(void)acquire_sem_etc(sem, 1, B_RELATIVE_TIMEOUT, timeoutUs);
+	return gWatcherEvents.exchange(0, std::memory_order_acq_rel);
+}
+
 int32_t
 renku_shell_watcher_stop(void)
 {
@@ -1300,6 +1339,10 @@ renku_shell_watcher_stop(void)
 		return 0;
 	if (--gWatcherRefCount > 0)
 		return 0;
+
+	sem_id sem = gWatcherEventSem.exchange(-1, std::memory_order_acq_rel);
+	if (sem >= 0)
+		delete_sem(sem);
 
 	if (gAcWatchThread >= 0) {
 		if (gAcStopPipe[1] >= 0) {

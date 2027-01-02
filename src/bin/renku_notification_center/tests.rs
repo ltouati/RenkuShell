@@ -672,3 +672,21 @@ fn filter_tabs_group_expand_dismiss_mute_unmute_clear_dnd_and_today_toggle() {
 
     assert!(passed.get());
 }
+
+#[test]
+fn cli_help_flag_detection_handles_short_and_long_flags() {
+    assert!(crate::is_help_flag(&[
+        "NotificationCenter".to_string(),
+        "--help".to_string()
+    ]));
+    assert!(crate::is_help_flag(&[
+        "NotificationCenter".to_string(),
+        "-h".to_string()
+    ]));
+    assert!(!crate::is_help_flag(&[
+        "NotificationCenter".to_string(),
+        "--preview-sample".to_string()
+    ]));
+    assert!(crate::NOTIFICATION_CENTER_USAGE.contains("--keep-open"));
+    assert!(crate::NOTIFICATION_CENTER_USAGE.contains("--preview-sample"));
+}
